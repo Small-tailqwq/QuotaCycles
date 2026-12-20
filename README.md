@@ -1,0 +1,54 @@
+# QuotaCycles
+
+在 Windows 托盘里查看 Codex、Claude Code 和 Antigravity 的用量与重置倒计时，按实际额度窗口比较每个模型的 Token、API 等值美元和 Codex Credits。
+
+**[下载 Windows x64 便携版](https://github.com/Small-tailqwq/QuotaCycles/releases/latest/download/QuotaCycles-v1.0.0-win-x64.zip)** · [版本说明与 SHA-256 校验](https://github.com/Small-tailqwq/QuotaCycles/releases/latest)
+
+## 快速使用
+
+1. 下载 Release 中的 win-x64.zip，完整解压到可写目录，双击 QuotaCycles.exe。无需安装 Node.js。便携版未签名。
+2. 在对应官方客户端登录。首次启动需要索引本机记录，数据加载完成后再查看整期估算。
+3. 点击「套餐配额」里的「周期明细」，选择服务和周期。点击「模型使用」中的服务名可筛选模型。
+
+**联网条件**　Codex 和 Claude 的在线额度请求只使用 Windows 系统为目标地址指定的本机 HTTP 代理（localhost、127.0.0.1 或 [::1]）。直连规则、仅 SOCKS 代理和非本机代理都不会用于这些请求。未配置支持的代理时，仍可使用本机日志或已有缓存。此限制仅适用于本应用发出的 Codex 和 Claude 额度请求。
+
+## 怎么读这些数字
+
+| 功能 | 计算方式 |
+| --- | --- |
+| Codex 周期 | 从下次重置时间减去官方窗口长度。新周期提前开始时截断上期，同一窗口允许 10 秒时间波动。 |
+| API 等值美元 | 按本机逐请求的标准 API 费率折算，适用时计入长上下文加价。 |
+| Credits | 按 [OpenAI 公布的 Standard 费率](https://help.openai.com/en/articles/12642688) 估算，未计 Fast、Ultrafast 或活动倍率。缓存占比是缓存读取消耗的 Credits 占总估算 Credits 的比例。 |
+| Skydive | 从本机活动时间戳推算时长。Pro 100 按每周 300 分钟估算占比，先从共享已用比例中扣除，再推算整周 Codex 额度。缺少活动历史时保留原估算。 |
+| 整周估算 | 本机累计用量除以有效已用比例，达到 5% 后显示。剩余按共享额度剩余比例估算。 |
+
+显示值用于比较工作负载。跨设备、切换账号、ChatGPT Work 共享消耗、静默监听、日志缺失和百分比取整都会影响结果。订阅的剩余额度和实际扣款请以服务商为准。周窗口和短窗口可能重叠。
+
+## 数据与隐私
+
+- 配置和索引保存在 Windows 的 %APPDATA%/QuotaCycles。便携版也会在此目录写入数据。切勿公开上传此目录。
+- Codex 读取本机日志和登录状态，通过 OpenAI 接口查询配额。Claude 优先使用 statusLine，必要时读取已有登录凭据向 Anthropic 请求用量。不会替你刷新 Claude 凭据。
+- Antigravity 优先使用官方 agy CLI，也支持已运行客户端的 local RPC。Antigravity integration does not use Google OAuth, refresh tokens, Google cloud usage endpoints, or offline database fallback directly.
+- Skydive 只查询本地 history_items 表的 created 时间。间隔不超过 60 秒的事件合为一段，保留活动区间用于重算。没有可用历史时无法还原精确监听时长。
+- 本机周期明细从运行时开始积累，每类最多保留 52 期。关闭期间可能漏记重置。重建索引会清空周期明细。本版本未打包可选的任务栏助手。
+
+## 从源码运行
+
+建议使用 Windows x64、Node.js 24 和 npm。开发环境依赖版本见 package-lock.json。发布的便携包使用 Electron 44.7.0 x64。
+
+```powershell
+npm ci
+npm run build
+npm run test:cycles
+npm start
+```
+
+如需独立回放本机 Codex 日志，可以在编译后执行以下命令。输出包含个人用量，请保留在本机。该命令不会写入应用配置。
+
+```powershell
+node scripts/replay.cjs codex-history.local.json
+```
+
+## 来源
+
+本项目基于 [jeongwookie/WhereMyTokens](https://github.com/jeongwookie/WhereMyTokens/tree/b858239e5fbea1a2164b8dcc1d5195ad16dc360e) 1.26.0 独立修改，保留 [MIT 许可与原作者署名](LICENSE)。上游文档和部分界面仍沿用 WhereMyTokens 名称。QuotaCycles 为社区工具，与各服务商无隶属关系。

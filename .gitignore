@@ -1,0 +1,38 @@
+node_modules/
+dist/
+release/
+taskbar-helper/bin/
+taskbar-helper/obj/
+scripts/test-support/taskbar-layout/bin/
+scripts/test-support/taskbar-layout/obj/
+assets/screenshot.png
+assets/icon.png
+assets/icon-128.png
+assets/icon-256.png
+*.log
+*.html
+gitleaks-report*.json
+privacy-scan*.json
+.DS_Store
+Thumbs.db
+
+# 로컬 협업 문서 (Claude + 정욱)
+AGENTS.md
+CLAUDE.md
+RELEASE.md
+TODO.md
+
+# 로컬 AI/브라우저 도구 설정 (커밋 제외)
+.claude/settings.local.json
+.codex/
+.lazyweb/
+.playwright-mcp/
+.mcp.json
+
+# 로컬 에이전트 워크플로우 스크래치 문서 (spec/plan/review, 커밋 제외)
+docs/superpowers/
+
+!src/renderer/index.html
+*.local.json
+*.sqlite*
+*.jsonl
