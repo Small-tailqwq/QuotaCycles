@@ -1,5 +1,7 @@
 # QuotaCycles
 
+> 原作为 [jeongwookie/WhereMyTokens](https://github.com/jeongwookie/WhereMyTokens)。QuotaCycles 由 [Small-tailqwq](https://github.com/Small-tailqwq) 独立维护，属于非官方衍生版。 [原作版本](https://github.com/jeongwookie/WhereMyTokens/tree/b858239e5fbea1a2164b8dcc1d5195ad16dc360e) · [MIT 许可](LICENSE)
+
 在 Windows 托盘里查看 Codex、Claude Code 和 Antigravity 的用量与重置倒计时，按实际额度窗口比较每个模型的 Token、API 等值美元和 Codex Credits。
 
 **[下载 Windows x64 便携版](https://github.com/Small-tailqwq/QuotaCycles/releases/latest/download/QuotaCycles-v1.0.0-win-x64.zip)** · [版本说明与 SHA-256 校验](https://github.com/Small-tailqwq/QuotaCycles/releases/latest)
