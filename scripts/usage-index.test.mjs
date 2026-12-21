@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { zstdCompressSync } from 'node:zlib';
+import { listJsonlFiles } from '../dist/main/providers/shared/sourceFiles.js';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -1333,4 +1335,61 @@ test('parser upgrade invalidates historical readiness until the upgrade queue co
  assert.equal((await index.queryUsage({grain:'month'})).coverage.state,'incomplete');
  await index.refreshSource(upgraded,{scan:async()=>batch(1,[])});
  assert.equal((await index.queryUsage({grain:'month'})).coverage.state,'complete');await index.close();
+});
+
+test('Codex archive rotation keeps decoded offsets, one identity and one contribution per request', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-rotate-'));
+  const file = path.join(dir, 'rollout-2026-01-10T00-00-00-01234567-1234-1234-1234-123456789abc.jsonl');
+  const archive = file + '.zst';
+  const now = Date.parse('2026-01-10T01:00:00Z');
+  const index = new DefaultUsageIndex(new SqliteUsageIndexStorage(':memory:'), () => now);
+  t.after(async () => {
+    await index.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const record = n => codexTokenLine(new Date(now - 10000 + n).toISOString(), 100, 40, 20) + '\r\n';
+  const initial = codexLine('session_meta', new Date(now - 20000).toISOString(),
+    { id: 'rotated', model: 'gpt-6.3-astra' }) + '\n' + record(1)
+    + codexLine('event_msg', new Date(now - 9000).toISOString(), { type: 'turn_aborted' }) + '\n';
+  const source = filePath => buildCodexUsageIndexSource({}, { filePath });
+  const scan = filePath => {
+    const { descriptor, scanner } = source(filePath);
+    return index.refreshSource(descriptor, scanner);
+  };
+  fs.writeFileSync(file, initial);
+  assert.equal((await scan(file)).scannedEntries, 1);
+  fs.writeFileSync(archive, zstdCompressSync(initial));
+  assert.equal(source(file).descriptor.sourceId, source(archive).descriptor.sourceId);
+  assert.equal((await scan(archive)).scannedEntries, 0);
+  assert.equal((await scan(archive)).status, 'unchanged');
+  fs.writeFileSync(archive, zstdCompressSync(initial + record(2)));
+  assert.equal((await scan(archive)).scannedEntries, 1);
+  fs.writeFileSync(archive, 'broken archive');
+  await assert.rejects(scan(archive));
+  fs.writeFileSync(file, initial + record(2) + record(3));
+  assert.equal((await scan(file)).scannedEntries, 1);
+  const query = await index.queryUsage({ grain: 'month' });
+  assert.equal(query.aggregate.requestCount, 3);
+  assert.equal(query.aggregate.totalTokens, 360);
+});
+
+test('archive-only discovery indexes the last line without a newline and respects project attribution', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-archive-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const name = 'rollout-2026-07-16T00-00-00-12345678-1234-1234-1234-123456789abc.jsonl.zst';
+  const file = path.join(dir, name);
+  const timestamp = '2026-07-16T01:00:00Z';
+  const lines = [codexLine('session_meta', timestamp, {id:'archived', model:'gpt-6.3-astra', cwd:dir}),
+    codexLine('response_item', timestamp, { type: 'message', role:'user', content: 'x'.repeat(300000) }),
+    codexTokenLine(timestamp,100,40,20)];
+  const input = lines.join('\n');
+  fs.writeFileSync(file, zstdCompressSync(input));
+  assert.deepEqual(listJsonlFiles(dir), []);
+  assert.deepEqual(listJsonlFiles(dir, Infinity, false, true), [file]);
+  const { descriptor, scanner } = buildCodexUsageIndexSource({}, {filePath:file});
+  const batch = await scanner.scan({mode:'rebuild',source:descriptor,checkpoint:null,previousSessionProjection:null});
+  assert.equal(batch.checkpoint.byteOffset, Buffer.byteLength(input));
+  assert.equal(batch.entries.length, 1);
+  assert.equal(batch.entries[0].cacheReadTokens, 40);
+  assert.ok(batch.projectKeys?.length);
 });

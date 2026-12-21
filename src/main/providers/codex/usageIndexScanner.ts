@@ -18,6 +18,7 @@ import type {
 } from '../../usageIndex';
 import { codexQuotaEntries } from './quota';
 import { codexUsageDecision, newCodexAccountingState, type CodexAccountingState } from './accounting';
+import { beginArchiveScan, isCodexArchive, scanArchiveLines } from './archive';
 import { beginFileScan, checkpointFingerprint, usageTimestamp } from '../shared/fileCheckpoint';
 import { validUsageRevision } from '../../usageIndex/executionIdentity';
 import {
@@ -137,7 +138,9 @@ export function createCodexUsageIndexScanner(
           if (JSON.parse(checkpoint.resumeState)?.accounting?.version !== 4) checkpoint = { ...checkpoint, resumeState: undefined };
         } catch { checkpoint = { ...checkpoint, resumeState: undefined }; }
       }
-      const start = beginFileScan(filePath, { ...plan, checkpoint }, now, options.endOffsetExclusive, options.onValidationBytesRead);
+      const packed = isCodexArchive(filePath);
+      const begin = packed ? beginArchiveScan : beginFileScan;
+      const start = await begin(filePath, { ...plan, checkpoint }, now, options.endOffsetExclusive, options.onValidationBytesRead);
       const resume = start.resume;
       const accounting: CodexAccountingState = resume?.accounting?.version === 4
         ? resume.accounting : newCodexAccountingState(start.generation);
@@ -155,7 +158,7 @@ export function createCodexUsageIndexScanner(
       const localIdentities = new Set<string>();
       const identitySource = (key: string): string | undefined => localIdentities.has(key) ? plan.source.sourceId : plan.identitySource?.(key);
 
-      await scanJsonlLines(filePath, start.startOffset, options.onPayloadBytesRead, (line, offsetAfterLine) => {
+      const onLine = (line: string, offsetAfterLine: number) => {
         checkpointOffset = offsetAfterLine;
         let object: Record<string, unknown>;
         try { object = JSON.parse(line); } catch { return; }
@@ -240,11 +243,20 @@ export function createCodexUsageIndexScanner(
         for (const key of TOOL_ACTIVITY_KEYS) snapshot.activityBreakdown[key] += pending.toolCounts[key];
         pending = newPendingTurn();
         lastUsageTimestamp = Math.max(lastUsageTimestamp, entry.timestampMs);
-      }, start.endOffset);
+      };
+
+      let fingerprint: string;
+      if (packed) {
+        const result = await scanArchiveLines(filePath, start, onLine, options.onPayloadBytesRead);
+        checkpointOffset = result.byteOffset;
+        fingerprint = result.fingerprint;
+      } else {
+        await scanJsonlLines(filePath, start.startOffset, options.onPayloadBytesRead, onLine, start.endOffset);
+        fingerprint = checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead);
+      }
 
       return {
-        checkpoint: { byteOffset: checkpointOffset,
-          fingerprint: checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead),
+        checkpoint: { byteOffset: checkpointOffset, fingerprint,
           generation: start.generation, fallbackTimestampMs: start.fallbackTimestampMs,
           resumeState: JSON.stringify({ version: 2, accounting, snapshot, pending, lastValidTimestampMs }),
           ...(rawModel ? { rawModel } : {}) },

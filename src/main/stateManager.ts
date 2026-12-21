@@ -74,6 +74,7 @@ import {
   getClaudeCompatibilityCredentialMarker,
   invalidateClaudeCompatibilityUsageCache,
 } from './providers/claude/readOnlyUsage';
+import { isCodexArchive } from './providers/codex/archive';
 import { CodexProviderQuotaSnapshot, isCodexQuotaSnapshot } from './providers/codex/quota';
 import {
   buildUsageVisibilityFilter,
@@ -2184,6 +2185,10 @@ export class StateManager {
 
     this.watcher = chokidar.watch(watchTargets, { ignoreInitial: true });
     this.watcher.on('add', (filePath: string) => {
+      if (isCodexArchive(filePath)) {
+        this.scheduleHistoryWarmup(1500, true);
+        return;
+      }
       if (this.isClaudeCredentialsFile(filePath)) {
         this.scheduleClaudeCredentialRefresh();
         return;
@@ -2195,6 +2200,10 @@ export class StateManager {
       }
     });
     this.watcher.on('unlink', (filePath: string) => {
+      if (isCodexArchive(filePath)) {
+        this.scheduleHistoryWarmup(1500, true);
+        return;
+      }
       if (this.isClaudeCredentialsFile(filePath)) {
         this.scheduleClaudeCredentialRefresh();
         return;
@@ -2207,6 +2216,10 @@ export class StateManager {
       this.debouncedFastRefresh();
     });
     this.watcher.on('change', (filePath: string) => {
+      if (isCodexArchive(filePath)) {
+        this.scheduleHistoryWarmup(1500, true);
+        return;
+      }
       if (this.isClaudeCredentialsFile(filePath)) {
         this.scheduleClaudeCredentialRefresh();
         return;
@@ -2388,7 +2401,11 @@ export class StateManager {
       const codexAccount = this.codexAccountForSettings(settings);
       const allTimeSessions = this.countAllTimeUsageSessions(settings);
       const showHistoryWarmupBanner = allowStartupBudget && !initialRefreshDone && partialHistoryScan;
-      const historyWarmupStartsAt = partialHistoryScan
+      // Do not spin on a damaged archive. A filesystem change or the next
+      // periodic scan will retry it without blocking unrelated sources.
+      const failedOnly = this.usageIndexCoverage.failedSourceCount > 0
+        && this.usageIndexCoverage.pendingSourceCount === 0 && !loaded.sourceListPartial;
+      const historyWarmupStartsAt = partialHistoryScan && !failedOnly
         ? this.scheduleHistoryWarmup(
             showHistoryWarmupBanner ? StateManager.STARTUP_WARMUP_DELAY_MS : StateManager.FOREGROUND_WARMUP_DELAY_MS,
             true,
@@ -2805,7 +2822,7 @@ export class StateManager {
         sourcesByPath.set(normalizeFileKey(source.filePath), source);
       }
 
-      const sourceList = includeFullHistory || (includeIndexedFullHistory && !!provider.usageIndexSource)
+      const sourceList = provider.id === 'codex' || includeFullHistory || (includeIndexedFullHistory && !!provider.usageIndexSource)
         ? provider.listAllSources(ctx)
         : provider.listRecentSources(ctx, this.startupLimitForProvider(provider.id));
       sourceListPartial = sourceListPartial || sourceList.truncated;
@@ -2821,11 +2838,16 @@ export class StateManager {
         source: ProviderSource;
         indexedSource: { descriptor: UsageSourceDescriptor; scanner: UsageSourceScanner };
       }> = [];
+      const preparedIds = new Set<string>();
       let providerPreparationPartial = false;
       for (const source of sources) {
         if (!fs.existsSync(source.filePath)) continue;
         try {
-          preparedSources.push({ source, indexedSource: provider.usageIndexSource(ctx, source) });
+          const indexedSource = provider.usageIndexSource(ctx, source);
+          // A priority path and its archive can refer to the same source.
+          if (preparedIds.has(indexedSource.descriptor.sourceId)) continue;
+          preparedIds.add(indexedSource.descriptor.sourceId);
+          preparedSources.push({ source, indexedSource });
         } catch {
           providerPreparationPartial = true;
           scanPartial = true;

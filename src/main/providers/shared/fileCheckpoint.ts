@@ -40,6 +40,16 @@ export function beginFileScan(
 ): FileScanStart {
   const size = fs.statSync(filePath).size;
   const endOffset = Math.min(size, endOffsetExclusive ?? plan.source.version.size ?? size);
+  return resolveFileScan(plan, nowMs, endOffset,
+    offset => checkpointFingerprint(filePath, offset, onValidationBytesRead));
+}
+
+export function resolveFileScan(
+  plan: UsageSourceScanPlan,
+  nowMs: number,
+  endOffset: number,
+  fingerprintAt: (offset: number) => string,
+): FileScanStart {
   if (!Number.isSafeInteger(endOffset) || endOffset < 0) throw new Error('Invalid frozen source boundary');
   const checkpoint = plan.checkpoint;
   const previousOffset = checkpoint?.byteOffset ?? 0;
@@ -53,7 +63,7 @@ export function beginFileScan(
   }
   const fingerprint = checkpoint?.fingerprint;
   const rebased = !!checkpoint && (previousOffset > endOffset
-    || !!fingerprint && checkpointFingerprint(filePath, previousOffset, onValidationBytesRead) !== fingerprint);
+    || !!fingerprint && fingerprintAt(previousOffset) !== fingerprint);
   const fallback = checkpoint?.fallbackTimestampMs ?? plan.source.version.mtimeMs ?? nowMs;
   return {
     startOffset: resume && !rebased ? previousOffset : 0,
