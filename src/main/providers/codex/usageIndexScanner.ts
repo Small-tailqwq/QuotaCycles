@@ -21,7 +21,7 @@ import { codexQuotaEntries } from './quota';
 import { codexUsageDecision, newCodexAccountingState, type CodexAccountingState } from './accounting';
 import { addHistoryUsage, newHistory, observeWeek, type CodexHistory } from './cycleHistory';
 import { beginArchiveScan, isCodexArchive, scanArchiveLines } from './archive';
-import { beginFileScan, checkpointFingerprint, usageTimestamp } from '../shared/fileCheckpoint';
+import { beginFileScan, usageTimestamp } from '../shared/fileCheckpoint';
 import { validUsageRevision } from '../../usageIndex/executionIdentity';
 import {
   emptyToolActivity,
@@ -81,9 +81,7 @@ function parseRateLimits(
   position: number,
 ): SessionSnapshot['codexRateLimits'] {
   const rateLimits = payload.rate_limits as Record<string, unknown> | undefined;
-  if (!rateLimits) return undefined;
-  // A review-specific window must not replace the account quota.
-  if (typeof rateLimits.limit_id === 'string' && /^(?:auto|code)[_-]?review$/i.test(rateLimits.limit_id)) return undefined;
+  if (!rateLimits || rateLimits.limit_id && rateLimits.limit_id !== 'codex') return undefined;
   const windows: Array<{ durationMs: number; usedPct: number; resetsAt: number | null }> = [];
   for (const key of ['primary', 'secondary'] as const) {
     const window = rateLimits[key] as Record<string, unknown> | undefined;
@@ -94,7 +92,7 @@ function parseRateLimits(
       : windowMinutes === 10_080
         ? 7 * 24 * 60 * 60 * 1000
         : null;
-    if (durationMs == null) continue;
+    if (durationMs == null || typeof window.used_percent !== 'number' || !Number.isFinite(window.used_percent) || window.used_percent < 0 || window.used_percent > 100) continue;
     const resetSeconds = asNumber(window.resets_at);
     windows.push({
       durationMs,
@@ -156,17 +154,18 @@ export function createCodexUsageIndexScanner(
       const accounting: CodexAccountingState = resume?.accounting?.version === 4
         ? resume.accounting : newCodexAccountingState(start.generation);
       accounting.generation = start.generation;
-      const snapshot = resume?.snapshot ? cloneSessionSnapshot(resume.snapshot) : restoredSnapshot(plan.previousSessionProjection);
+      const snapshot = bootstrap ? emptySessionSnapshot('events') : resume?.snapshot ? cloneSessionSnapshot(resume.snapshot) : restoredSnapshot(plan.previousSessionProjection);
       let speeds: ReturnType<typeof turnSpeeds> | undefined;
       let speedTurn: string = resume?.speedTurn ?? accounting.turnId;
       let turnTier: string | undefined = resume?.turnTier;
-      let rawModel = plan.checkpoint?.rawModel ?? snapshot.rawModel;
+      let rawModel = bootstrap ? snapshot.rawModel : plan.checkpoint?.rawModel ?? snapshot.rawModel;
       let pending: PendingTurn = resume?.pending ?? newPendingTurn();
       let lastValidTimestampMs = Number(resume?.lastValidTimestampMs) || 0;
       let checkpointOffset = start.startOffset;
       let lastUsageTimestamp = plan.previousSessionProjection?.updatedAt ?? 0;
       let discoveredProjectKeys: string[] | undefined;
       const entries = new Map<string, UsageEntry>();
+      const speedUpdates: NonNullable<UsageSourceBatch['speedUpdates']>[number][] = [];
       const identitySeeds: NonNullable<UsageSourceBatch['identitySeeds']>[number][] = [];
       const identityLinks: NonNullable<UsageSourceBatch['identityLinks']>[number][] = [];
       const localIdentities = new Set<string>();
@@ -221,13 +220,21 @@ export function createCodexUsageIndexScanner(
           return;
         }
         if (!decision) return;
+        const turn = typeof payload.turn_id === 'string' ? payload.turn_id : speedTurn;
+        const tier = payload.service_tier ?? (turn === speedTurn ? turnTier : undefined);
+        const resolveSpeed = () => tier != null ? codexSpeed(tier) : turn
+          ? (speeds ??= turnSpeeds(accounting.sessionId, options.logsPath)).get(turn) : undefined;
         if (bootstrap && isPrefix && !start.rebased) {
           if (decision.kind !== 'alias') {
             const item = extractCodexUsageLine(physicalId, line, observedAt, rawModel, decision.usage);
             if (item) {
               rawModel = item.rawModel;
               if (!localIdentities.has(decision.identityKey) && plan.identitySource?.(decision.identityKey) === plan.source.sourceId) {
-                addHistoryUsage(history, item.entry);
+                const known = plan.previousSessionProjection?.payload.priorSpeeds as Record<string, UsageEntry['speed']> | undefined;
+                const stored = known?.[decision.requestId];
+                const speed = stored ?? resolveSpeed();
+                if (!stored && speed) speedUpdates.push({requestId:decision.requestId,speed});
+                addHistoryUsage(history, { ...item.entry, speed });
               }
             }
             for (const key of [decision.identityKey, decision.responseKey, decision.observationKey]) {
@@ -259,11 +266,8 @@ export function createCodexUsageIndexScanner(
           responseChars: pending.responseChars, toolChars: pending.toolChars,
         }, extracted.entry.outputTokens, extracted.reasoningOutputTokens));
         for (const key of TOOL_ACTIVITY_KEYS) breakdown[key] = pending.toolCounts[key];
-        const turn = typeof payload.turn_id === 'string' ? payload.turn_id : speedTurn;
-        const tier = payload.service_tier ?? (turn === speedTurn ? turnTier : undefined);
-        const speed = tier != null ? codexSpeed(tier) : turn
-          ? (speeds ??= turnSpeeds(accounting.sessionId, options.logsPath)).get(turn) : undefined;
-        const entry: UsageEntry = { ...extracted.entry, provider: 'codex', ...(speed ? { speed } : {}), requestId: decision.requestId,
+        const speed = resolveSpeed();
+        const entry: UsageEntry = { ...extracted.entry, provider: 'codex', ...(speed ? { speed } : turn && tier == null ? { speedTurn: turn } : {}), requestId: decision.requestId,
           identityKey: decision.identityKey, identityOrigin: decision.identityOrigin,
           identityAliases: [decision.observationKey, decision.responseKey].filter((key): key is string => !!key), breakdown };
         const previous = entries.get(entry.requestId);
@@ -296,8 +300,8 @@ export function createCodexUsageIndexScanner(
         checkpointOffset = result.byteOffset;
         fingerprint = result.fingerprint;
       } else {
-        await scanJsonlLines(filePath, start.startOffset, options.onPayloadBytesRead, onLine, start.endOffset);
-        fingerprint = checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead);
+        await scanJsonlLines(filePath, start.startOffset, options.onPayloadBytesRead, onLine, start.endOffset, start.hash);
+        fingerprint = start.hash.digest('hex');
       }
 
       return {
@@ -305,7 +309,7 @@ export function createCodexUsageIndexScanner(
           generation: start.generation, fallbackTimestampMs: start.fallbackTimestampMs,
           resumeState: JSON.stringify({ version: 2, accounting, snapshot, pending, speedTurn, turnTier, lastValidTimestampMs }),
           ...(rawModel ? { rawModel } : {}) },
-        entries: [...entries.values()], identitySeeds, identityLinks,
+        entries: [...entries.values()], identitySeeds, identityLinks, ...(speedUpdates.length ? {speedUpdates} : {}),
         ...(start.rebased ? { rebased: true } : {}),
         ...(plan.mode === 'rebuild' ? { rebuildCoverage: { kind: 'full' as const } } : {}),
         ...(discoveredProjectKeys ? { projectKeys: discoveredProjectKeys } : {}),

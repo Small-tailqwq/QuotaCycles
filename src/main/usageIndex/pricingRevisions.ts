@@ -1,3 +1,5 @@
+import { commitDays } from './historyDays';
+import { newHistory } from '../providers/codex/cycleHistory';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -47,7 +49,7 @@ function validateRules(rules: readonly UsagePriceRevision[]): void {
   }
 }
 
-const ENTRY_QUERY = `SELECT request_id AS requestId, timestamp_ms AS timestampMs, provider, model,
+const ENTRY_QUERY = `SELECT request_id AS requestId, timestamp_ms AS timestampMs, provider, model, speed,
   input_tokens AS inputTokens, output_tokens AS outputTokens, cache_creation_tokens AS cacheCreationTokens,
   cache_read_tokens AS cacheReadTokens, cost_usd AS costUSD, cache_savings_usd AS cacheSavingsUSD, breakdown_json AS breakdownJson
   FROM usage_entry WHERE source_id = ? AND provider = ? AND model = ? ORDER BY timestamp_ms, request_id`;
@@ -145,6 +147,9 @@ export function applyUsagePricingRevisions(options: PricingRevisionOptions): Pri
           report.preservedSources++;
           report.preserved.push({ source: sourceLabel, reason: 'incomplete-buckets' });
           continue;
+        }
+        if (rule.provider === 'codex' && db.prepare('SELECT 1 FROM codex_history_day WHERE source_id=?').get(sourceId)) {
+          commitDays(db,sourceId,newHistory(),priced,targeted);
         }
         for (let i = 0; i < targeted.length; i++) {
           const before = targeted[i]!, after = priced[i]!;

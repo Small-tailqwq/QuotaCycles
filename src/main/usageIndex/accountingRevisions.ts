@@ -1,3 +1,5 @@
+import { commitDays } from './historyDays';
+import { newHistory } from '../providers/codex/cycleHistory';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,7 +18,7 @@ import type { TokenVector } from '../providers/codex/accounting';
 
 export const CODEX_COUNTER_REVISION_ID = 'codex-counter-origins-v1';
 const SIGNATURE = 'explicit-counter-equations-and-repeated-notifications-v1';
-const ENTRY_QUERY = `SELECT request_id AS requestId, timestamp_ms AS timestampMs, provider, model,
+const ENTRY_QUERY = `SELECT request_id AS requestId, timestamp_ms AS timestampMs, provider, model, speed,
   input_tokens AS inputTokens, output_tokens AS outputTokens, cache_creation_tokens AS cacheCreationTokens,
   cache_read_tokens AS cacheReadTokens, cost_usd AS costUSD, cache_savings_usd AS cacheSavingsUSD,
   breakdown_json AS breakdownJson FROM usage_entry WHERE source_id=? ORDER BY timestamp_ms,request_id`;
@@ -95,7 +97,7 @@ async function makePlan(db: DatabaseSync, source: SourceRow, file: string, check
       if (!fresh || !matches(fresh, proof.correct) || tokens(fresh) >= tokens(before) || fresh.costUSD > before.costUSD) {
         unverified = true; continue;
       }
-      corrections.push({ before, after: { ...fresh, requestId: before.requestId }, owner: before, responseKey: proof.responseKey,
+      corrections.push({ before, after: { ...fresh, requestId: before.requestId, speed: before.speed ?? undefined }, owner: before, responseKey: proof.responseKey,
         aliases: [fresh.identityKey!, ...(fresh.identityAliases ?? [])] });
     } else {
       if (fresh || owner.requestId === before.requestId || !sameTokens(owner, canonical)) { unverified = true; continue; }
@@ -143,6 +145,9 @@ function identitiesReconcile(db: DatabaseSync, id: string, corrections: Correcti
 
 function applyPlan(db: DatabaseSync, id: string, plan: Plan): void {
   applyUsageBucketDeltas(db, plan.deltas.values());
+  if (db.prepare('SELECT 1 FROM codex_history_day WHERE source_id=?').get(id)) {
+    commitDays(db,id,newHistory(),plan.corrections.flatMap(c=>c.after ? [c.after] : []),plan.corrections.map(c=>c.before));
+  }
   for (const c of plan.corrections) {
     if (c.after) {
       const e = c.after, fingerprint = executionFingerprint(e);
@@ -150,17 +155,16 @@ function applyPlan(db: DatabaseSync, id: string, plan: Plan): void {
         cost_usd=?,cache_savings_usd=?,breakdown_json=? WHERE source_id=? AND request_id=?`)
         .run(e.inputTokens, e.outputTokens, e.cacheCreationTokens, e.cacheReadTokens, e.costUSD, e.cacheSavingsUSD,
           JSON.stringify(e.breakdown ?? null), id, e.requestId);
-      db.prepare('UPDATE usage_identity SET fingerprint=? WHERE provider=? AND source_id=? AND request_id=?').run(fingerprint, 'codex', id, e.requestId);
+      db.prepare('UPDATE usage_execution SET fingerprint=? WHERE provider=? AND source_id=? AND request_id=?').run(fingerprint, 'codex', id, e.requestId);
       // A protected replay seed has no quantity. The raw response identity above
       // proves which retained execution it belongs to; promote the entire alias group.
-      db.prepare('UPDATE usage_identity SET request_id=?,timestamp_ms=?,origin_id=?,fingerprint=? WHERE provider=? AND source_id=? AND request_id=? AND fingerprint=?')
+      db.prepare('UPDATE usage_execution SET request_id=?,timestamp_ms=?,origin_id=?,fingerprint=? WHERE provider=? AND source_id=? AND request_id=? AND fingerprint=?')
         .run(e.requestId, e.timestampMs, e.identityOrigin ?? '', fingerprint, 'codex', id, `protected:${e.identityKey}`, '');
-      for (const alias of c.aliases) db.prepare(`INSERT INTO usage_identity VALUES (?,?,?,?,?,?,?)
-        ON CONFLICT(provider,identity_key) DO NOTHING`).run('codex', alias, id, e.requestId, e.timestampMs, e.identityOrigin ?? '', fingerprint);
+      for (const alias of c.aliases) db.prepare(`INSERT OR IGNORE INTO usage_identity VALUES (?,?,?,?,?,?,?)`).run('codex', alias, id, e.requestId, e.timestampMs, e.identityOrigin ?? '', fingerprint);
     } else {
       const revisedOwner = plan.corrections.find(r => r.before.requestId === c.owner.requestId)?.after ?? c.owner;
       db.prepare('DELETE FROM usage_entry WHERE source_id=? AND request_id=?').run(id, c.before.requestId);
-      db.prepare('UPDATE usage_identity SET request_id=?,timestamp_ms=?,fingerprint=? WHERE provider=? AND source_id=? AND request_id=?')
+      db.prepare('UPDATE usage_execution SET request_id=?,timestamp_ms=?,fingerprint=? WHERE provider=? AND source_id=? AND request_id=?')
         .run(c.owner.requestId, c.owner.timestampMs, executionFingerprint(revisedOwner), 'codex', id, c.before.requestId);
     }
   }

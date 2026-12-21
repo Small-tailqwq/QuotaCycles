@@ -2,7 +2,7 @@ import { isSafeLocalCwd } from '../../pathSafety';
 import { projectKeysForCwd } from '../shared/repoContext';
 import { cloneSessionSnapshot } from '../shared/sessionSnapshot';
 import { scanJsonlLines } from '../shared/jsonlLineScanner';
-import { beginFileScan, checkpointFingerprint, usageTimestamp } from '../shared/fileCheckpoint';
+import { beginFileScan, usageTimestamp } from '../shared/fileCheckpoint';
 import { estimateUsageCost } from '../../modelPricing';
 import {
   claudeBlockBreakdown,
@@ -96,7 +96,7 @@ export function createClaudeUsageIndexScanner(
       }
 
       const now = options.now?.() ?? Date.now();
-      const start = beginFileScan(filePath, plan, now, options.endOffsetExclusive, options.onValidationBytesRead);
+      const start = await beginFileScan(filePath, plan, now, options.endOffsetExclusive, options.onValidationBytesRead);
       const accountedOffset = start.accountedOffset;
       const startOffset = start.startOffset;
       const resume = start.resume;
@@ -217,7 +217,7 @@ export function createClaudeUsageIndexScanner(
           if (offsetAfterLine <= accountedOffset) prefixIds.add(entry.requestId);
           else prefixIds.delete(entry.requestId);
         }
-      }, start.endOffset);
+      }, start.endOffset, start.hash);
 
       const ordered = [...candidates.values()].sort((left, right) => left.sequence - right.sequence);
       const entries: UsageEntry[] = [];
@@ -256,7 +256,7 @@ export function createClaudeUsageIndexScanner(
         ...(start.rebased ? { rebased: true } : {}),
         checkpoint: {
           byteOffset: checkpointOffset,
-          fingerprint: checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead),
+          fingerprint: start.hash.digest('hex'),
           generation: start.generation, fallbackTimestampMs: start.fallbackTimestampMs,
           resumeState: JSON.stringify({ version: 2, payload, lastValidTimestampMs }),
           ...(payload.sessionSnapshot.rawModel ? { rawModel: payload.sessionSnapshot.rawModel } : {}),

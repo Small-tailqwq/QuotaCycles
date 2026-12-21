@@ -1,3 +1,4 @@
+declare const __QUOTA_CYCLES_VERSION__: string;
 import CycleDetails from '../components/CycleDetails';
 import React, { useState, useEffect, useMemo, useCallback, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -590,7 +591,7 @@ const HeaderMetrics = React.memo(function HeaderMetrics({
             QuotaCycles
           </span>
           <span style={{ fontSize: 8, color: C.headerSub, opacity: 0.42, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: -3 }}>
-            v1.0.1
+            v{__QUOTA_CYCLES_VERSION__}
           </span>
           <div style={{ ...noDrag, display: 'inline-flex', gap: 3, marginLeft: 4, flexShrink: 0 }}>
             {(['today', 'all'] as const).map(p => (

@@ -10,7 +10,7 @@ const TAB_LABELS: Record<ChartTab, string> = {
   '7d': '7d', '5mo': '5mo', 'Hourly': 'Hourly', 'Weekly': 'Weekly', 'Rhythm': 'Rhythm',
 };
 const CHART_TABS: ChartTab[] = ['7d', '5mo', 'Hourly', 'Weekly', 'Rhythm'];
-const LOCAL_TIME_ZONE_LABEL = Intl.DateTimeFormat().resolvedOptions().timeZone.split('/').pop()?.replace(/_/g, ' ') ?? 'Local';
+const LOCAL_TIME_ZONE_LABEL = Intl.DateTimeFormat().resolvedOptions().timeZone?.split('/').pop()?.replace(/_/g, ' ') ?? 'Local';
 
 function blueIntensity(i: number): string {
   const sat = Math.round(55 + i * 30);

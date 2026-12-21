@@ -1,7 +1,6 @@
-import {quotaAgent} from '../../quotaAgent';
+import { quotaGet } from '../../quotaAgent';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import type {
@@ -14,8 +13,6 @@ export const CLAUDE_COMPATIBILITY_MAX_BACKOFF_MS = 60 * 60 * 1000;
 
 const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const CLAUDE_USAGE_USER_AGENT = 'WhereMyTokens/1.24.1';
-const MAX_RESPONSE_BYTES = 128 * 1024;
-const REQUEST_TIMEOUT_MS = 8_000;
 
 export type ClaudeCompatibilityStatusCode =
   | 'compatibility-api'
@@ -219,49 +216,11 @@ export function getClaudeCompatibilityCredentialMarker(): string | null {
 }
 
 async function httpsGet(headers: Record<string, string>): Promise<UsageHttpResponse> {
-  const agent=await quotaAgent(CLAUDE_USAGE_URL);
-  return new Promise((resolve, reject) => {
-    const endpoint = new URL(CLAUDE_USAGE_URL);
-    if (endpoint.protocol !== 'https:' || endpoint.hostname !== 'api.anthropic.com') {
-      reject(new Error('unsafe-endpoint'));
-      return;
-    }
-    let settled = false;
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    };
-    const request = https.request({
-      protocol: 'https:',
-      hostname: endpoint.hostname,
-      agent,
-      port: 443,
-      path: endpoint.pathname,
-      method: 'GET',
-      headers,
-    }, response => {
-      let body = '';
-      let bodyBytes = 0;
-      response.on('data', (chunk: Buffer | string) => {
-        bodyBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
-        if (bodyBytes > MAX_RESPONSE_BYTES) {
-          fail(new Error('response-too-large'));
-          request.destroy();
-          return;
-        }
-        body += chunk;
-      });
-      response.on('end', () => {
-        if (settled) return;
-        settled = true;
-        resolve({ status: response.statusCode ?? 0, body, headers: response.headers });
-      });
-    });
-    request.on('error', fail);
-    request.setTimeout(REQUEST_TIMEOUT_MS, () => request.destroy(new Error('timeout')));
-    request.end();
-  });
+  const endpoint = new URL(CLAUDE_USAGE_URL);
+  if (endpoint.protocol !== 'https:' || endpoint.hostname !== 'api.anthropic.com') {
+    throw new Error('unsafe-endpoint');
+  }
+  return quotaGet(CLAUDE_USAGE_URL, headers);
 }
 
 let httpsGetImpl: UsageHttpGet = httpsGet;

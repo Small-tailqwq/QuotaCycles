@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import compatibilityModule from '../dist/main/providers/claude/readOnlyUsage.js';
+import quotaTransport from '../dist/main/quotaAgent.js';
 
 const {
   CLAUDE_COMPATIBILITY_MIN_INTERVAL_MS,
@@ -116,6 +117,23 @@ test('expired credential metadata requires official login without network access
   assert.equal(calls, 0);
   assert.equal(fs.readFileSync(filePath, 'utf8'), before);
   assert.equal(fs.statSync(filePath).mtimeMs, beforeMtime);
+});
+
+test('a proxy timeout keeps the Claude retry interval and credential file intact', async t => {
+  const filePath = useCredentials();
+  const before = fs.readFileSync(filePath, 'utf8');
+  const { quotaGet } = quotaTransport;
+  const request = t.mock.method(quotaTransport, 'quotaGet', (url, headers) => quotaGet(url, headers, {
+    resolveProxy: () => new Promise(() => {}),
+    timeoutMs: 20,
+  }));
+  const now = Date.now();
+  const first = await fetchClaudeCompatibilityUsage({ nowMs: now });
+  const cached = await fetchClaudeCompatibilityUsage({ nowMs: now + CLAUDE_COMPATIBILITY_MIN_INTERVAL_MS - 1 });
+  assert.equal(first.status.code, 'timeout');
+  assert.equal(cached.status.code, 'timeout');
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), before);
 });
 
 test('credential-file invalidation retries when login renews metadata without rotating the access token', async () => {

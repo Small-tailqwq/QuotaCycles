@@ -59,14 +59,14 @@ export function observeWeek(history: CodexHistory, payload: Record<string, unkno
 
 // Match the second precision of resets_at. Even two requests in the same
 // minute may belong to different periods. Only local counters are retained.
-type Metrics = Pick<UsageEntry, 'timestampMs'|'model'|'inputTokens'|'cacheReadTokens'|'outputTokens'|'costUSD'>;
+type Metrics = Pick<UsageEntry, 'timestampMs'|'speed'|'model'|'inputTokens'|'cacheReadTokens'|'outputTokens'|'costUSD'>;
 
 export function addHistoryUsage(history: CodexHistory, e: Metrics, sign: 1 | -1 = 1): void {
   const timestampMs = Math.floor(e.timestampMs / 1000) * 1000;
-  const key = timestampMs + ':' + e.model;
+  const key = timestampMs + ':' + e.model + ':' + (e.speed ?? '');
   if (sign === -1 && !history.usage[key]) return;
   const row = history.usage[key] ??= {
-    timestampMs, model: e.model,
+    timestampMs, model: e.model, ...(e.speed ? {speed:e.speed} : {}),
     input: 0, cached: 0, output: 0, tokens: 0, cost: 0,
   };
   row.input += sign * e.inputTokens;
@@ -138,13 +138,16 @@ export function replayWeeks(
     while (cursor < usage.length && usage[cursor].timestampMs < end) {
       const row = usage[cursor++];
       if (row.timestampMs < start) continue;
-      const m = byModel.get(row.model) ?? { model: row.model, tokens: 0, cost: 0 };
+      const key = row.model + ':' + (row.speed ?? '');
+      const m: CycleModel = byModel.get(key) ?? { model: row.model, tokens: 0, cost: 0 };
+      if (row.speed) m.speed = row.speed;
+      if (/team|business/i.test(last.plan ?? first.plan ?? '')) m.business = true;
       m.input = (m.input ?? 0) + row.input;
       m.cached = (m.cached ?? 0) + row.cached;
       m.output = (m.output ?? 0) + row.output;
       m.tokens += row.tokens;
       m.cost += row.cost;
-      byModel.set(m.model, m);
+      byModel.set(key, m);
     }
     if (!byModel.size) continue;
     const models = [...byModel.values()].sort((a,b) => b.tokens - a.tokens);

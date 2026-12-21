@@ -13,6 +13,8 @@ import * as gitStatsKeys from '../dist/main/gitStatsKeys.js';
 import claudeLoginLauncher from '../dist/main/claudeLoginLauncher.js';
 import usageIndexModule from '../dist/main/usageIndex/index.js';
 import jsonlTypes from '../dist/main/jsonlTypes.js';
+import { ProviderRegistry } from '../dist/main/providers/registry.js';
+import { codexProvider } from '../dist/main/providers/codex/index.js';
 import { tCallRegex } from './test-support/i18n.mjs';
 
 const { StateManager, resolveSessionRepoKeys } = stateManager;
@@ -88,6 +90,164 @@ async function importRendererComponent(entryPoint, name) {
   fs.rmSync(outdir, { recursive: true, force: true });
   return mod.default ?? mod;
 }
+
+function liveFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-refresh-'));
+  const file = path.join(dir, 'one.jsonl');
+  const now = Date.now();
+  const week = 'codex.account.7d';
+  const record = (tokens, pct, age = 0, limitId = 'codex') => JSON.stringify({
+    type: 'event_msg', timestamp: new Date(now - age).toISOString(),
+    payload: { type: 'token_count', info: { last_token_usage: { input_tokens: tokens } },
+      rate_limits: { limit_id: limitId, primary: { window_minutes: 10080,
+        resets_at: Math.floor(now / 1000) + 86400, used_percent: pct } } },
+  }) + '\n';
+  fs.writeFileSync(file, record(100, 10, 2 * 86400000) + record(20, 20, 1000));
+  const source = { provider: 'codex', sourceId: 'codex:one', filePath: file };
+  const sources = [source];
+  const provider = {
+    ...codexProvider, fetchQuota: undefined, discoverSessions: async () => [],
+    ownsPath: () => true, buildStartupSession: () => null,
+    listRecentSources: () => ({ sources, truncated: false }),
+    listAllSources: () => ({ sources, truncated: false }),
+  };
+  const providerRegistry = new ProviderRegistry();
+  providerRegistry.register(provider);
+  const values = { enabledProviders: ['codex'], enableAlerts: false };
+  const store = { store: values, get: (k, d) => values[k] ?? d, set: (k, v) => { values[k] = v; }, delete: k => delete values[k] };
+  const manager = new StateManager(store, () => {}, { providerRegistry });
+  manager.startWatcher = () => {};
+  manager.scheduleGitWarmup = () => {};
+  manager.getRepoGitStats = async () => ({});
+  const startup = () => manager.requestRefresh({ mode: 'heavy', reason: 'startup', allowStartupBudget: true });
+  t.after(async () => {
+    manager.stop();
+    await manager.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { manager, provider, file, record, week, startup, sources, values };
+}
+
+test('the first local weekly snapshot includes earlier days and hidden refresh sees appends', async t => {
+  const { manager, file, record, week, startup } = liveFixture(t);
+  await startup();
+  assert.equal(manager.getState().usage.entryStats[week].totalTokens, 120);
+  fs.appendFileSync(file, record(30, 25));
+  await manager.forceRefresh();
+  assert.equal(manager.getState().usage.entryStats[week].totalTokens, 150);
+  assert.equal(manager.getState().cycleReport[0].pct, 25);
+  fs.appendFileSync(file, record(10, 33) + record(5, 99, 0, 'other'));
+  await manager.requestRefresh({ mode: 'fast', reason: 'watcher', changedFiles: [file] });
+  assert.equal(manager.getState().usage.entryStats[week].totalTokens, 165);
+  assert.equal(manager.getState().cycleReport[0].pct, 33);
+});
+
+test('local startup completes while a quota request is still unresolved', async t => {
+  const { manager, provider, startup } = liveFixture(t);
+  let resolve;
+  provider.fetchQuota = () => new Promise(done => { resolve = done; });
+  const refresh = startup();
+  try {
+    await Promise.race([refresh, new Promise(done => setTimeout(done, 750))]);
+    assert.equal(manager.getState().initialRefreshComplete, true);
+  } finally {
+    resolve?.(null);
+    await refresh;
+  }
+});
+
+test('watcher coalesces continuous writes without waiting for silence', t => {
+  const { manager, file } = liveFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  manager.requestRefresh = async request => { calls.push(request); };
+  for (let i = 0; i < 10; ++i) {
+    manager.debouncedFastRefresh(file);
+    t.mock.timers.tick(500);
+  }
+  assert.ok(calls.length > 0 && calls.length < 10);
+  assert.equal(calls[0].changedFiles.size, 1);
+});
+
+test('writes to a large file are coalesced, flushed once and never delay an explicit refresh', async t => {
+  const { manager, provider, file, record, startup, week } = liveFixture(t);
+  await startup();
+  const descriptor = provider.usageIndexSource({}, { filePath: file }).descriptor;
+  descriptor.version.size = 7 * 1024 ** 3;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  manager.rememberLargeFile(file, descriptor);
+  const calls = [];
+  const request = manager.requestRefresh.bind(manager);
+  manager.requestRefresh = async work => { calls.push(work); };
+  for (let i = 0; i < 5; ++i) {
+    manager.debouncedFastRefresh(file);
+    t.mock.timers.tick(3000);
+  }
+  assert.equal(calls.length, 0);
+  t.mock.timers.tick(30000);
+  t.mock.timers.tick(1200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].changedFiles.size, 1);
+  manager.requestRefresh = request;
+  manager.rememberLargeFile(file, descriptor);
+  fs.appendFileSync(file, record(5, 35));
+  manager.debouncedFastRefresh(file);
+  await manager.forceRefresh();
+  assert.equal(manager.getState().usage.entryStats[week].totalTokens, 125);
+  assert.equal(manager.largeFileSnapshots.size, 0);
+});
+
+test('the quota timer publishes accepted data without another file event', async t => {
+  const { manager } = liveFixture(t);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  manager.bridgeWatcher.start = () => {};
+  manager.startTimers = () => {};
+  const updates = [];
+  manager.requestRefresh = async work => { updates.push(work.mode); };
+  manager.refreshProviderQuotas = async () => true;
+  manager.start();
+  t.mock.timers.tick(300_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(updates, ['heavy', 'fast']);
+});
+
+test('a failed source does not start an endless warmup loop and a watcher retry clears its error', async t => {
+  const { manager, provider, file, startup } = liveFixture(t);
+  const build = provider.usageIndexSource;
+  provider.usageIndexSource = (ctx, src) => ({
+    ...build(ctx, src), scanner: { scan: async () => { throw new Error('temporarily busy'); } },
+  });
+  await startup();
+  assert.equal(manager.getState().usageIndexCoverage.failedSourceCount, 1);
+  assert.equal(manager.historyWarmupTimer, null);
+  provider.usageIndexSource = build;
+  await manager.requestRefresh({ mode: 'fast', reason: 'watcher', changedFiles: [file] });
+  assert.equal(manager.getState().usageIndexCoverage.state, 'complete');
+});
+
+test('duplicate session files do not abort startup and the last warmup publishes immediately', async t => {
+  const { manager, file, sources, startup, values } = liveFixture(t);
+  const copy = path.join(path.dirname(file), 'copy.jsonl');
+  fs.copyFileSync(file, copy);
+  fs.utimesSync(copy, new Date(0), new Date(0));
+  sources.push({ ...sources[0], filePath: copy });
+  const provider = manager.providerRegistry.get('codex');
+  const build = provider.usageIndexSource;
+  provider.usageIndexSource = (ctx, source) => {
+    const prepared = build(ctx, source);
+    prepared.descriptor.sourceId = 'codex:one';
+    return prepared;
+  };
+  provider.listRecentSources = () => ({ sources, truncated: true });
+  await startup();
+  assert.equal(manager.getState().historyWarmupPending, true);
+  assert.equal(values._cycleReportV1, undefined);
+  await manager.requestRefresh({ mode: 'heavy', reason: 'history-warmup', includeFullHistory: true, allowHiddenFullScan: true });
+  assert.equal(manager.getState().historyWarmupPending, false);
+  assert.equal(manager.getState().providerQuotas.codex.entries[0].provisional, undefined);
+  assert.equal(manager.getState().usageIndexCoverage.indexedSourceCount, 1);
+  assert.equal(values._cycleReportV1[0].pct, 20);
+});
 
 test('initial app state does not release the startup splash', () => {
   const store = { store: {}, get: () => null };

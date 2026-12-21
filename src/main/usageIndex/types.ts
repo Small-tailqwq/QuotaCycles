@@ -44,6 +44,7 @@ export interface UsageSourceCheckpoint {
 }
 
 export interface UsageEntry {
+  speedTurn?: string;
   speed?: import('../../shared/cycleReport').CodexSpeed;
   /** Provider execution identity, independent of physical source and presentation time. */
   identityKey?: string;
@@ -92,6 +93,7 @@ export type UsageRebuildCoverage =
   | { kind: 'none' };
 
 export interface UsageSourceBatch {
+  speedUpdates?: readonly {requestId:string; speed:NonNullable<UsageEntry['speed']>}[];
   /** A late provider identity names an observation already counted; this adds no quantity. */
   identityLinks?: readonly { alias: string; target: string }[];
   /** A changed physical file established a new checkpoint without replacing existing usage. */
@@ -217,6 +219,7 @@ export interface UsageCompactionResult {
 }
 
 export interface UsageIndexStorage {
+  pollCodexSpeed?(): number;
   identitySource(provider: ProviderId, key: string): string | undefined;
   getSource(sourceId: string): Promise<StoredUsageSource | null>;
   updateSourceDescriptor(source: UsageSourceDescriptor): Promise<void>;
@@ -225,13 +228,16 @@ export interface UsageIndexStorage {
   queryBreakdown(query: UsageBreakdownQuery): Promise<UsageBreakdownData>;
   queryEntries(query: UsageEntryQuery): Promise<UsageEntry[]>;
   queryEntryProjection(query: UsageEntryQuery): Promise<UsageEntryProjection>;
-  readSessionProjections(sourceIds?: readonly string[]): Promise<UsageSessionProjection[]>;
+  readSessionProjections(sourceIds?: readonly string[], includeHistory?: boolean): Promise<UsageSessionProjection[]>;
   compact(nowMs: number): Promise<UsageCompactionResult>;
   reset(): Promise<void>;
   close(): Promise<void>;
 }
 
 export interface UsageIndex {
+  replayCodexWeeks?(previous: import('../../shared/cycleReport').CycleReport[], excluded: readonly string[],
+    now: number, active?: number): Promise<import('../../shared/cycleReport').CycleReport[]>;
+  pollCodexSpeed?(): number;
   getHealth(): UsageIndexHealth;
   /** Returns source IDs needing refresh, with unattempted work before failed retries. */
   declareSources(
@@ -247,7 +253,7 @@ export interface UsageIndex {
   queryBreakdown(request: UsageBreakdownQuery): Promise<UsageBreakdownResult>;
   readProjectionEntries(request: UsageEntryQuery): Promise<UsageEntry[]>;
   readProjectionEntryData(request: UsageEntryQuery): Promise<UsageEntryProjection>;
-  readSessionProjections(sourceIds?: readonly string[]): Promise<UsageSessionProjection[]>;
+  readSessionProjections(sourceIds?: readonly string[], includeHistory?: boolean): Promise<UsageSessionProjection[]>;
   reset(): Promise<void>;
   close(): Promise<void>;
 }

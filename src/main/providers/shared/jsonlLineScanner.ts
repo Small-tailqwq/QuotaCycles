@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import type { Hash } from 'node:crypto';
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
@@ -10,6 +11,7 @@ export async function scanJsonlLines(
   onPayloadBytesRead: ((byteCount: number) => void) | undefined,
   onLine: (line: string, offsetAfterLine: number) => void,
   endOffsetExclusive?: number,
+  hash?: Hash,
 ): Promise<void> {
   if (endOffsetExclusive !== undefined) {
     if (!Number.isSafeInteger(endOffsetExclusive) || endOffsetExclusive < startOffset) {
@@ -18,6 +20,7 @@ export async function scanJsonlLines(
     if (endOffsetExclusive === startOffset) return;
   }
   const stream = fs.createReadStream(filePath, {
+    highWaterMark: 256 * 1024,
     start: startOffset,
     ...(endOffsetExclusive === undefined ? {} : { end: endOffsetExclusive - 1 }),
   });
@@ -50,6 +53,12 @@ export async function scanJsonlLines(
           const newlineIndex = bytes.indexOf(0x0a, segmentStart);
           if (newlineIndex < 0) break;
           const segment = bytes.subarray(segmentStart, newlineIndex);
+          // Hash exact file bytes, including CRLF and blank lines. Never hash a
+          // partial trailing record: it will be reread on the next append.
+          if (hash) {
+            for (const pending of pendingChunks) hash.update(pending);
+            hash.update(bytes.subarray(segmentStart, newlineIndex + 1));
+          }
           let lineBuffer = pendingLength > 0
             ? Buffer.concat([...pendingChunks, segment], pendingLength + segment.length)
             : segment;
@@ -61,7 +70,7 @@ export async function scanJsonlLines(
             lineBuffer = lineBuffer.subarray(0, -1);
           }
           const line = lineBuffer.toString('utf8');
-          if (line.trim()) onLine(line, startOffset + consumedBytes);
+          if (hash || line.trim()) onLine(line, startOffset + consumedBytes);
         }
         if (segmentStart < bytes.length) {
           const trailing = bytes.subarray(segmentStart);
@@ -75,6 +84,9 @@ export async function scanJsonlLines(
     stream.once('error', fail);
     stream.once('end', () => {
       try {
+        if (endOffsetExclusive !== undefined && startOffset + consumedBytes + pendingLength !== endOffsetExclusive) {
+          throw new Error('Source changed while reading JSONL');
+        }
         let trailing = pendingLength > 0
           ? Buffer.concat(pendingChunks, pendingLength)
           : Buffer.alloc(0);
@@ -89,7 +101,10 @@ export async function scanJsonlLines(
           } catch {
             completeJson = false;
           }
-          if (completeJson) onLine(line, startOffset + consumedBytes + pendingLength);
+          if (completeJson) {
+            if (hash) for (const pending of pendingChunks) hash.update(pending);
+            onLine(line, startOffset + consumedBytes + pendingLength);
+          }
         }
         finish();
       } catch (error) {

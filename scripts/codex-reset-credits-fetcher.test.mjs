@@ -7,6 +7,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 
 import codexUsageFetcher from '../dist/main/codexUsageFetcher.js';
+import quotaTransport from '../dist/main/quotaAgent.js';
 import codexQuota from '../dist/main/providers/codex/quota.js';
 import quotaDomain from '../dist/shared/quotaDomain.js';
 
@@ -22,6 +23,7 @@ const { fetchCodexQuota } = codexQuota;
 const { validateProviderQuotaSnapshot } = quotaDomain;
 
 const originalRequest = https.request;
+const originalQuotaGet = quotaTransport.quotaGet;
 const originalCodexHome = process.env.CODEX_HOME;
 const tempDirs = [];
 let lastRequestOptions = null;
@@ -59,7 +61,15 @@ function emitResponse(callback, statusCode, payload, headers) {
   return req;
 }
 
+// Simulate Electron's proxy lookup only alongside a mocked HTTPS request.
+function mockProxyLookup() {
+  quotaTransport.quotaGet = (url, headers) => originalQuotaGet(url, headers, {
+    resolveProxy: async () => 'PROXY 127.0.0.1:7997',
+  });
+}
+
 function withHttpResponse(statusCode, payload, headers = {}) {
+  mockProxyLookup();
   https.request = function patchedRequest(options, callback) {
     lastRequestOptions = options;
     return emitResponse(callback, statusCode, payload, headers);
@@ -68,6 +78,7 @@ function withHttpResponse(statusCode, payload, headers = {}) {
 
 // Route by request path so usage and reset endpoints can succeed/fail independently.
 function routeHttp({ usage, reset }) {
+  mockProxyLookup();
   const hits = { usage: 0, reset: 0 };
   https.request = function patchedRequest(options, callback) {
     lastRequestOptions = options;
@@ -82,6 +93,7 @@ function routeHttp({ usage, reset }) {
 }
 
 function restoreMocks() {
+  quotaTransport.quotaGet = originalQuotaGet;
   https.request = originalRequest;
   lastRequestOptions = null;
   if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -345,6 +357,19 @@ test('fetchCodexResetCredits maps a 404 (endpoint removed/moved) to schema-chang
 
 const nowMs = Date.parse('2026-07-04T00:00:00Z');
 const ctx = { nowMs, settings: {}, scanBudgetMs: null, prioritySourceIds: new Set(), includeFullHistory: false, force: false };
+
+test('usage and reset time out independently during proxy lookup', async () => {
+  makeTempCodexHome({ tokens: { access_token: 'fixture' } });
+  quotaTransport.quotaGet = (url, headers) => originalQuotaGet(url, headers, {
+    resolveProxy: () => new Promise(() => {}),
+    timeoutMs: 20,
+  });
+  const snapshot = await fetchCodexQuota(ctx);
+  assert.equal(snapshot.status.code, 'timeout');
+  assert.equal(snapshot.resetCredits.status.code, 'timeout');
+  assert.equal(snapshot.source, 'localLog');
+  assert.deepEqual(snapshot.entries, []);
+});
 
 test('usage-ok + reset-429: count may show but status stays rate-limited (backoff will fire)', async () => {
   makeTempCodexHome({ tokens: { access_token: 'test-access-token' } });

@@ -1,6 +1,5 @@
-import {quotaAgent} from './quotaAgent';
+import { quotaGet } from './quotaAgent';
 import * as fs from 'fs';
-import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
@@ -10,7 +9,6 @@ export const CODEX_USAGE_MAX_BACKOFF_MS = 600_000;
 const CODEX_DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api';
 const CODEX_ALLOWED_USAGE_HOSTS = new Set(['chatgpt.com', 'chat.openai.com']);
 const CODEX_USER_AGENT = 'codex-cli';
-const MAX_CODEX_USAGE_RESPONSE_BYTES = 128 * 1024;
 
 export type CodexUsageStatusCode =
   | 'ok'
@@ -267,61 +265,11 @@ function logStatus(status: CodexUsageStatus): void {
 }
 
 async function httpsGet(url: string, headers: Record<string, string>): Promise<string> {
-  const agent=await quotaAgent(url);
-  return new Promise((resolve, reject) => {
-    const u = new URL(url);
-    if (u.protocol !== 'https:') {
-      reject(new Error('insecure-url'));
-      return;
-    }
-
-    let settled = false;
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    };
-
-    const req = https.request(
-      {
-        hostname: u.hostname,
-      agent,
-        port: u.port || undefined,
-        path: u.pathname + u.search,
-        method: 'GET',
-        headers,
-      },
-      (res) => {
-        let body = '';
-        let bodyBytes = 0;
-        res.on('data', (chunk: Buffer | string) => {
-          const chunkBytes = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
-          bodyBytes += chunkBytes;
-          if (bodyBytes > MAX_CODEX_USAGE_RESPONSE_BYTES) {
-            fail(new Error('response-too-large'));
-            req.destroy();
-            return;
-          }
-          body += chunk;
-        });
-        res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          const statusCode = res.statusCode ?? 0;
-          if (statusCode >= 200 && statusCode < 300) {
-            resolve(body);
-            return;
-          }
-          reject(new HttpResponseError(statusCode, res.headers));
-        });
-      },
-    );
-    req.on('error', fail);
-    req.setTimeout(8000, () => {
-      req.destroy(new Error('timeout'));
-    });
-    req.end();
-  });
+  const response = await quotaGet(url, headers);
+  if (response.status < 200 || response.status >= 300) {
+    throw new HttpResponseError(response.status, response.headers);
+  }
+  return response.body;
 }
 
 function retryAfterMsFromHeader(header: string | string[] | undefined, now = Date.now()): number | undefined {

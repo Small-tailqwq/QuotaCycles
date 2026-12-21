@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import * as fs from 'node:fs';
 import type { UsageSourceScanPlan } from '../../usageIndex/types';
 
@@ -21,6 +21,7 @@ export function checkpointFingerprint(filePath: string, offset: number, onBytesR
 }
 
 export interface FileScanStart {
+  hash: Hash;
   startOffset: number;
   accountedOffset: number;
   endOffset: number;
@@ -31,25 +32,26 @@ export interface FileScanStart {
 }
 
 /** Freeze the readable boundary before scanning; invalidated files only establish new state. */
-export function beginFileScan(
+export async function beginFileScan(
   filePath: string,
   plan: UsageSourceScanPlan,
   nowMs: number,
   endOffsetExclusive?: number,
   onValidationBytesRead?: (bytes: number) => void,
-): FileScanStart {
+): Promise<FileScanStart> {
   const size = fs.statSync(filePath).size;
   const endOffset = Math.min(size, endOffsetExclusive ?? plan.source.version.size ?? size);
-  return resolveFileScan(plan, nowMs, endOffset,
-    offset => checkpointFingerprint(filePath, offset, onValidationBytesRead));
+  return resolveFileScan(plan, nowMs, endOffset, undefined, filePath, onValidationBytesRead);
 }
 
-export function resolveFileScan(
+export async function resolveFileScan(
   plan: UsageSourceScanPlan,
   nowMs: number,
   endOffset: number,
-  fingerprintAt: (offset: number) => string,
-): FileScanStart {
+  fingerprintAt?: (offset: number) => string,
+  filePath = '',
+  onValidationBytesRead?: (bytes: number) => void,
+): Promise<FileScanStart> {
   if (!Number.isSafeInteger(endOffset) || endOffset < 0) throw new Error('Invalid frozen source boundary');
   const checkpoint = plan.checkpoint;
   const previousOffset = checkpoint?.byteOffset ?? 0;
@@ -62,10 +64,29 @@ export function resolveFileScan(
     } catch { /* A state-only failure bootstraps at the durable observation boundary. */ }
   }
   const fingerprint = checkpoint?.fingerprint;
-  const rebased = !!checkpoint && (previousOffset > endOffset
-    || !!fingerprint && fingerprintAt(previousOffset) !== fingerprint);
+  // Keep full-prefix rewrite detection and the existing checkpoint format. Read
+  // asynchronously, then continue the validated hash with the parser's bytes.
+  let hash = createHash('sha256');
+  let rebased = previousOffset > endOffset;
+  if (!rebased && previousOffset > 0 && (fingerprint || resume)) {
+    if (fingerprintAt) {
+      rebased = !!fingerprint && fingerprintAt(previousOffset) !== fingerprint;
+    } else {
+      const stream = fs.createReadStream(filePath, { end: previousOffset - 1, highWaterMark: 1024 * 1024 });
+      let read = 0;
+      for await (const chunk of stream) {
+        hash.update(chunk);
+        read += chunk.length;
+        onValidationBytesRead?.(chunk.length);
+      }
+      if (read !== previousOffset) throw new Error('Source changed while validating checkpoint');
+      rebased = !!fingerprint && hash.copy().digest('hex') !== fingerprint;
+    }
+  }
+  if (rebased || !resume) hash = createHash('sha256');
   const fallback = checkpoint?.fallbackTimestampMs ?? plan.source.version.mtimeMs ?? nowMs;
   return {
+    hash,
     startOffset: resume && !rebased ? previousOffset : 0,
     accountedOffset: rebased ? endOffset : previousOffset,
     endOffset,

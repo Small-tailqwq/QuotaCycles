@@ -11,9 +11,9 @@ async function main() {
   const apply = process.argv[3] === '--apply';
   const input = new DatabaseSync(file, { readOnly: true });
   const version = input.prepare('PRAGMA user_version').get().user_version;
-  if (![6,7].includes(version)) throw Error('Unsupported schema');
+  if (![6,7,8].includes(version)) throw Error('Unsupported schema');
   const pending = input.prepare("SELECT DISTINCT source_id FROM usage_entry WHERE provider='codex'" +
-    (version === 7 ? ' AND speed IS NULL' : '')).all();
+    (version >= 7 ? ' AND speed IS NULL' : '')).all();
   const wanted = new Set(pending.map(r => r.source_id));
   const matches = new Map();
   const lookup = input.prepare(`SELECT e.request_id FROM usage_entry e
@@ -21,7 +21,7 @@ async function main() {
       AND e.input_tokens=? AND e.cache_read_tokens=? AND e.output_tokens=?
       AND (e.request_id=? OR e.request_id IN (SELECT request_id FROM usage_identity
         WHERE provider='codex' AND source_id=e.source_id AND identity_key=?))
-      ${version === 7 ? 'AND e.speed IS NULL' : ''}`);
+      ${version >= 7 ? 'AND e.speed IS NULL' : ''}`);
   for (const source of listAllCodexSources().sources) {
     if (!wanted.has(source.sourceId)) continue;
     const { descriptor, scanner } = buildCodexUsageIndexSource({},source);
@@ -52,7 +52,20 @@ async function main() {
     db.exec('BEGIN IMMEDIATE');
     const write = db.prepare(`UPDATE usage_entry SET speed=? WHERE provider='codex' AND speed IS NULL
       AND source_id=? AND request_id=? AND timestamp_ms=? AND model=? AND input_tokens=? AND cache_read_tokens=? AND output_tokens=?`);
-    for (const args of updates) if (write.run(...args).changes !== 1) throw Error('Usage changed, retry');
+    const {commitDays}=require('../dist/main/usageIndex/historyDays');
+    const {newHistory}=require('../dist/main/providers/codex/cycleHistory');
+    const days=db.prepare('SELECT 1 FROM codex_history_day WHERE source_id=? AND day=?');
+    const cost=db.prepare('SELECT cost_usd FROM usage_entry WHERE source_id=? AND request_id=?');
+    const groups=new Map();
+    for (const args of updates) {
+      if (write.run(...args).changes !== 1) throw Error('Usage changed, retry');
+      const [speed,id,request,timestampMs,model,inputTokens,cacheReadTokens,outputTokens]=args;
+      if (!days.get(id,Math.floor(timestampMs/86400000))) continue;
+      const entries=groups.get(id) ?? [];
+      entries.push({speed,timestampMs,model,inputTokens,cacheReadTokens,outputTokens,costUSD:cost.get(id,request).cost_usd});
+      groups.set(id,entries);
+    }
+    for (const [id,entries] of groups) commitDays(db,id,newHistory(),entries,entries.map(e=>({...e,speed:undefined})));
     db.exec('COMMIT');
     console.log('Updated',updates.length);
   } finally { db.close(); }

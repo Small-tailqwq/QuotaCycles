@@ -198,7 +198,8 @@ function sameProjects(stored: StoredUsageSource, source: UsageSourceDescriptor):
 }
 
 function appendOnlyFileAlreadyIndexed(stored: StoredUsageSource, source: UsageSourceDescriptor): boolean {
-  if (stored.checkpoint.resumeState && stored.descriptor.version.token !== source.version.token) return false;
+  if (stored.descriptor.version.token !== source.version.token &&
+      (stored.checkpoint.resumeState || (source.provider === 'codex' && source.version.token.startsWith('cycle-v1:')))) return false;
   if (source.kind !== 'file' || stored.descriptor.kind !== 'file') return false;
   if (stored.descriptor.parserVersion !== source.parserVersion) return false;
   const previousSize = stored.descriptor.version.size;
@@ -370,10 +371,12 @@ export class DefaultUsageIndex implements UsageIndex {
     return this.storage.queryEntryProjection(normalizeQuery(request));
   }
 
-  readSessionProjections(sourceIds?: readonly string[]): Promise<UsageSessionProjection[]> {
+  readSessionProjections(sourceIds?: readonly string[], includeHistory?: boolean): Promise<UsageSessionProjection[]> {
     this.assertOpen();
-    return this.storage.readSessionProjections(sourceIds);
+    return this.storage.readSessionProjections(sourceIds, includeHistory);
   }
+
+  pollCodexSpeed(): number { return this.storage.pollCodexSpeed?.() ?? 0; }
 
   async reset(): Promise<void> {
     this.assertOpen();

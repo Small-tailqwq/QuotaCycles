@@ -441,6 +441,9 @@ export class StateManager {
   private codexPollTimer: NodeJS.Timeout | null = null;
   private heavyTimer: NodeJS.Timeout | null = null;
   private quotaRefreshTimer: NodeJS.Timeout | null = null;
+  private readonly quotaRequestsInFlight = new Map<ProviderId, number>();
+  private stopped = false;
+  private projectionFromMs = Infinity;
   private watcher: chokidar.FSWatcher | null = null;
   private claudeCredentialWatcher: chokidar.FSWatcher | null = null;
   private fastDebounce: NodeJS.Timeout | null = null;
@@ -487,6 +490,11 @@ export class StateManager {
   private codexRateLimits: SessionSnapshot['codexRateLimits'] | null = null;
   private gitStatsCache = new Map<string, { stats: GitStats | null; ts: number }>();
   private dirtySessionFiles = new Set<string>();
+  private readonly largeFileSnapshots = new Map<string, {
+    descriptor: UsageSourceDescriptor;
+    timer: NodeJS.Timeout;
+    dirty: boolean;
+  }>();
   private gitOutputLedgerStore = new GitOutputLedgerStore();
   private historyWarmupTimer: NodeJS.Timeout | null = null;
   private gitWarmupTimer: NodeJS.Timeout | null = null;
@@ -507,12 +515,13 @@ export class StateManager {
   private static readonly HEAVY_REFRESH_VISIBLE_MS = 300_000;
   private static readonly FAST_REFRESH_HIDDEN_MS = 300_000;
   private static readonly HEAVY_REFRESH_HIDDEN_MS = 900_000;
-  private static readonly STARTUP_SCAN_BUDGET_MS = 2_500;
+  private static readonly STARTUP_SCAN_BUDGET_MS = 400;
+  private static readonly STARTUP_FILE_LIMIT_BYTES = 32 * 1024 * 1024;
   private static readonly FOREGROUND_REFRESH_DELAY_MS = 750;
   private static readonly FOREGROUND_SCAN_BUDGET_MS = 2_500;
   private static readonly FOREGROUND_WARMUP_DELAY_MS = 3_000;
   private static readonly WIDE_WATCHER_PROMOTION_DELAY_MS = 5_000;
-  private static readonly STARTUP_WARMUP_DELAY_MS = 30_000;
+  private static readonly STARTUP_WARMUP_DELAY_MS = 1_000;
   private static readonly STARTUP_GIT_DELAY_MS = 60_000;
   private static readonly STARTUP_CLAUDE_FILE_LIMIT = 48;
   private static readonly STARTUP_CODEX_FILE_LIMIT = 96;
@@ -709,6 +718,7 @@ export class StateManager {
 
   private report?: CycleReport[];
   private pendingCodexHistory?: CodexHistory[];
+  private replayedReports?: CycleReport[];
   private skyReader?: SkyReader;
   private attachSky(rows:CycleReport[],live:boolean){
     const sky=this.skyReader;
@@ -734,6 +744,10 @@ export class StateManager {
       const before=JSON.stringify(book);
       this.report ??= this.getPersistedValue('_cycleReportV1',[]) as CycleReport[];
       const oldReport = JSON.stringify(this.report);
+      if (this.replayedReports) {
+        this.report = this.replayedReports;
+        this.replayedReports = undefined;
+      }
       if (this.pendingCodexHistory && this.state.settings.enabledProviders.includes('codex')) {
         const now = Date.now();
         const active = this.state.providerQuotas.codex?.entries.find(e =>
@@ -1053,26 +1067,32 @@ export class StateManager {
   }
 
   start() {
+    this.stopped = false;
     this.bridgeWatcher.start();
     void this.requestRefresh({ mode: 'heavy', reason: 'startup', allowStartupBudget: true });
     this.startTimers();
     this.startWatcher();
     this.startDebugMemTimer();
+    if (this.getSettings().enabledProviders.includes('codex')) this.usageIndex.pollCodexSpeed?.();
     this.codexPollTimer = setInterval(() => this.pollCodexFiles(), 10_000);
 
     this.quotaRefreshTimer = setInterval(() => {
-      void this.refreshProviderQuotas(this.getSettings(), false).catch(() => {});
+      this.publishQuotaRefresh(this.refreshProviderQuotas(this.getSettings()));
     }, 5 * 60 * 1000);
   }
 
   stop() {
     if (this.codexPollTimer) clearInterval(this.codexPollTimer);
+    this.stopped = true;
+    this.quotaRequestsInFlight.clear();
+    this.clearLargeFileSnapshots();
     if (this.fastTimer) clearInterval(this.fastTimer);
     if (this.heavyTimer) clearInterval(this.heavyTimer);
     if (this.quotaRefreshTimer) clearInterval(this.quotaRefreshTimer);
     if (this.claudeCredentialRefreshTimer) clearTimeout(this.claudeCredentialRefreshTimer);
     if (this.debugMemTimer) clearInterval(this.debugMemTimer);
     if (this.fastDebounce) clearTimeout(this.fastDebounce);
+    this.fastDebounce = null;
     if (this.historyWarmupTimer) clearTimeout(this.historyWarmupTimer);
     if (this.gitWarmupTimer) clearTimeout(this.gitWarmupTimer);
     if (this.foregroundRefreshTimer) clearTimeout(this.foregroundRefreshTimer);
@@ -1101,6 +1121,7 @@ export class StateManager {
       return;
     }
 
+    if (work.reasons.includes('manual')) this.clearLargeFileSnapshots();
     await this.heavyRefresh(
       work.force,
       work.forceProviderUsage,
@@ -1620,7 +1641,8 @@ export class StateManager {
     force = false,
     fetchQuota = provider.fetchQuota,
   ): Promise<boolean> {
-    if (!fetchQuota || !provider.capabilities.has('quota')) return false;
+    if (this.stopped || !fetchQuota || !provider.capabilities.has('quota')) return false;
+    if (!force && this.quotaRequestsInFlight.has(provider.id)) return false;
     const now = Date.now();
     const admission = this.beginProviderQuotaRequest(provider.id, force, now);
     if (admission == null) return false;
@@ -1628,9 +1650,15 @@ export class StateManager {
     const ctxOverrides = provider.id === 'codex'
       ? { ...baseCtx, skipCodexUsage: admission.skipCodexUsage, skipCodexResetCredits: admission.skipCodexResetCredits }
       : baseCtx;
-    const snapshot = await fetchQuota(this.providerContext(ctxOverrides));
-    if (!snapshot) return false;
-    return this.applyProviderQuotaSnapshot(snapshot, admission.requestSeq, now);
+    const { requestSeq } = admission;
+    this.quotaRequestsInFlight.set(provider.id, requestSeq);
+    try {
+      const snapshot = await fetchQuota(this.providerContext(ctxOverrides));
+      if (!snapshot || this.stopped || this.quotaRequestsInFlight.get(provider.id) !== requestSeq) return false;
+      return this.applyProviderQuotaSnapshot(snapshot, requestSeq, now);
+    } finally {
+      if (this.quotaRequestsInFlight.get(provider.id) === requestSeq) this.quotaRequestsInFlight.delete(provider.id);
+    }
   }
 
   private async refreshProviderQuotas(settings: AppSettings, force = false): Promise<boolean> {
@@ -1639,8 +1667,32 @@ export class StateManager {
       if (!provider.fetchQuota) continue;
       refreshes.push(this.refreshProviderQuota(provider, settings, force, provider.fetchQuota));
     }
-    const results = await Promise.all(refreshes);
-    return results.some(Boolean);
+    const results = await Promise.allSettled(refreshes);
+    return results.some(result => result.status === 'fulfilled' && result.value);
+  }
+
+  // A quota response can arrive after the local scan or the periodic UI tick.
+  // Publish through the same queue as file changes so neither update gets lost.
+  private publishQuotaRefresh(refresh: Promise<boolean>): void {
+    const before = this.state.providerQuotas;
+    void refresh.then(async changed => {
+      if (!changed || this.stopped) return;
+      await this.requestRefresh({ mode: 'fast', reason: 'timer' });
+      if (this.stopped) return;
+      const { settings, providerQuotas, historyWarmupPending } = this.state;
+      const updated = new Set(settings.enabledProviders.filter(id =>
+        providerQuotas[id]?.capturedAt !== before[id]?.capturedAt || providerQuotas[id]?.source !== before[id]?.source));
+      if (updated.size) this.checkQuotaAlerts(historyWarmupPending, updated);
+    }).catch(() => appendDebugMemoryLog('quota-refresh-failed'));
+  }
+
+  private checkQuotaAlerts(partialHistoryScan: boolean, providers?: ReadonlySet<ProviderId>): void {
+    const { providerQuotas, settings } = this.state;
+    checkAlerts(providerQuotas, settings.alertThresholds, settings.enableAlerts, providers ?? this.enabledProviderSet(settings), {
+      deferCodexLocalLog: partialHistoryScan,
+      quotaTargetModes: settings.quotaTargetModes,
+      language: settings.language,
+    });
   }
 
   private consumeManualProviderUsageForce(): boolean {
@@ -1659,6 +1711,7 @@ export class StateManager {
       mode: 'heavy',
       reason: 'manual',
       forceProviderUsage: this.consumeManualProviderUsageForce(),
+      allowHiddenFullScan: true,
       includeFullHistory: true,
       scanBudgetMs: StateManager.FOREGROUND_SCAN_BUDGET_MS,
     });
@@ -1666,6 +1719,7 @@ export class StateManager {
 
   async resetUsageIndex(): Promise<void> {
     this.pendingCodexHistory = undefined;
+    this.replayedReports = undefined;
     this.report=[];
     this.skyReader=undefined;
     this.deletePersistedValue('_skyActivityV1');
@@ -1673,7 +1727,10 @@ export class StateManager {
     this.state.cycleReport=[];
     this.clearHistoryWarmup();
     this.clearGitWarmup();
-    await this.refreshScheduler.runExclusive(async () => { await this.usageIndex.reset(); });
+    await this.refreshScheduler.runExclusive(async () => {
+      this.clearLargeFileSnapshots();
+      await this.usageIndex.reset();
+    });
     this.usageIndexProjections = [];
     this.usageIndexCoverage = incompleteUsageIndexCoverage();
     this.state = {
@@ -1772,9 +1829,9 @@ export class StateManager {
     this.gitWarmupTimer = null;
   }
 
-  private computeDerivedUsage(settings: AppSettings): Pick<AppState, 'usage' | 'providerQuotas' | 'bridgeActive'> {
+  private computeDerivedUsage(settings: AppSettings, warming = this.state.historyWarmupPending): Pick<AppState, 'usage' | 'providerQuotas' | 'bridgeActive'> {
     const now = Date.now();
-    const providerQuotas = this.buildProviderQuotas(now, settings);
+    const providerQuotas = this.buildProviderQuotas(now, settings, warming);
     const usageVisibilityFilter = buildUsageVisibilityFilter(settings);
     const bridgeActive = isProviderEnabled(settings, 'claude') && !!(
       this.liveSession
@@ -1813,21 +1870,31 @@ export class StateManager {
     return Math.max(0, Math.floor(fromMs));
   }
 
-  private async refreshUsageIndexProjections(settings: AppSettings): Promise<void> {
+  private projectionFilter = '';
+
+  private async refreshUsageIndexProjections(settings: AppSettings, changed?: Set<ProviderId>): Promise<void> {
     const now = Date.now();
     const enabled = this.enabledProviderSet(settings);
     const providerQuotas = this.buildProviderQuotas(now, settings);
     const recentEntriesFromMs = this.projectionRecentEntryFromMs(settings, providerQuotas, now);
+    const filter = JSON.stringify([settings.excludedProjects,localDayStartMs(now)]);
+    const reusable = changed && this.projectionFilter === filter && recentEntriesFromMs >= this.projectionFromMs;
     const projections = await Promise.all(INDEXED_USAGE_PROVIDERS
       .filter(provider => enabled.has(provider))
-      .map(provider => loadUsageIndexProjection(
+      .map(provider => {
+        const prior = this.usageIndexProjections.find(p=>p.provider===provider);
+        if (prior && reusable && !changed.has(provider)) return prior;
+        return loadUsageIndexProjection(
         this.usageIndex,
         provider,
         settings.excludedProjects ?? [],
         now,
         recentEntriesFromMs,
-      )));
+        );
+      }));
+    this.projectionFilter = filter;
     this.usageIndexProjections = projections;
+    this.projectionFromMs = recentEntriesFromMs;
     this.usageIndexCoverage = projections.length > 0
       ? {
         state: projections.every(projection => projection.monthly.coverage.state === 'complete') ? 'complete'
@@ -2038,6 +2105,10 @@ export class StateManager {
     const settings = this.getSettings();
     const codex = this.sourceBackedProviders(settings).find(p => p.id === 'codex');
     if (!codex) return;
+    if (this.usageIndex.pollCodexSpeed?.()) {
+      this.projectionFromMs = Infinity;
+      void this.requestRefresh({ mode: 'fast', reason: 'timer' });
+    }
     const limit = StateManager.HIDDEN_CODEX_WATCH_LIMIT;
     const files = new Set(this.collectTrackedSessionFiles('codex', limit));
     for (const source of codex.listRecentSources(this.providerContext({ settings }), limit).sources) {
@@ -2051,12 +2122,40 @@ export class StateManager {
         if (previous?.size !== size || previous.mtimeMs !== mtimeMs) changedFiles.add(file);
       } catch { /* The session may have been archived. */ }
     }
-    if (changedFiles.size) void this.requestRefresh({ mode: 'fast', reason: 'timer', changedFiles });
+    for (const file of changedFiles) this.debouncedFastRefresh(file);
+  }
+
+  private clearLargeFileSnapshots(): void {
+    for (const snapshot of this.largeFileSnapshots.values()) clearTimeout(snapshot.timer);
+    this.largeFileSnapshots.clear();
+  }
+
+  // Full-prefix verification is intentionally retained. For a busy multi-GB
+  // file, coalesce writes between validations instead of saturating the disk.
+  private rememberLargeFile(filePath: string, descriptor: UsageSourceDescriptor): void {
+    const size = descriptor.version.size ?? 0;
+    if (size < 256 * 1024 * 1024 || this.stopped) return;
+    const key = normalizeFileKey(filePath);
+    const previous = this.largeFileSnapshots.get(key);
+    if (previous) clearTimeout(previous.timer);
+    const delay = Math.min(45_000, Math.ceil(size / (128 * 1024 * 1024)) * 1000);
+    const timer = setTimeout(() => {
+      const snapshot = this.largeFileSnapshots.get(key);
+      this.largeFileSnapshots.delete(key);
+      if (snapshot?.dirty && !this.stopped) this.debouncedFastRefresh(key);
+    }, delay);
+    this.largeFileSnapshots.set(key, { descriptor, timer, dirty: false });
   }
 
   private debouncedFastRefresh(filePath?: string) {
+    const recent = filePath && this.largeFileSnapshots.get(normalizeFileKey(filePath));
+    if (recent) {
+      recent.dirty = true;
+      return;
+    }
     if (filePath) this.dirtySessionFiles.add(normalizeFileKey(filePath));
-    if (this.fastDebounce) clearTimeout(this.fastDebounce);
+    // Bound the wait from the first write even when the file never goes quiet.
+    if (this.fastDebounce) return;
     this.fastDebounce = setTimeout(() => {
       this.fastDebounce = null;
       const files = this.takeDirtySessionFiles();
@@ -2210,6 +2309,10 @@ export class StateManager {
       this.watcherProfile = 'wide';
     } else {
       for (const target of this.buildRecentWatchTargets(settings)) pushTarget(target);
+      const ctx = this.providerContext({ settings });
+      for (const provider of this.sourceBackedProviders(settings)) {
+        for (const target of provider.watchTargets?.(ctx, 'recent') ?? []) pushTarget(target);
+      }
       this.watcherProfile = watchTargets.length > 0 ? 'recent' : 'off';
     }
     this.watcherTargetCount = watchTargets.length + (credentialWatcherActive ? 1 : 0);
@@ -2283,6 +2386,10 @@ export class StateManager {
       : ((sessionResult = this.refreshCachedSessionInfos()).sessions);
     sessionPerf = this.finishPerfSample(sessionSample);
     const settings = this.getSettings();
+    const now = Date.now();
+    if (this.projectionRecentEntryFromMs(settings, this.buildProviderQuotas(now, settings), now) < this.projectionFromMs) {
+      await this.refreshUsageIndexProjections(settings);
+    }
     const derived = this.computeDerivedUsage(settings);
     const usageTrend = this.buildUsageTrend();
     const codexAccount = this.codexAccountForSettings(settings);
@@ -2297,6 +2404,9 @@ export class StateManager {
       providerQuotas: derived.providerQuotas,
       codexAccount,
       bridgeActive: derived.bridgeActive,
+      usageIndexCoverage: this.usageIndexCoverage,
+      usageIndexHealth: this.usageIndex.getHealth(),
+      apiConnected: this.apiConnected,
       apiStatusLabel: this.apiStatusLabel || undefined,
       apiError: this.apiError || undefined,
       codexUsageConnected: this.codexUsageConnected,
@@ -2358,11 +2468,15 @@ export class StateManager {
       await this.logMemorySnapshot('heavyRefresh:start');
       const apiSample = this.beginPerfSample();
       const settingsForApi = this.getSettings();
-      await this.refreshProviderQuotas(settingsForApi, force || forceProviderUsage);
+      const quotaRefresh = this.refreshProviderQuotas(settingsForApi, force || forceProviderUsage);
+      if (force || forceProviderUsage) await quotaRefresh;
+      else this.publishQuotaRefresh(quotaRefresh);
       apiPerf = this.finishPerfSample(apiSample);
       const initialRefreshDone = this.startupFreshComplete;
-      const effectiveScanBudgetMs = scanBudgetMs ?? (allowStartupBudget && !initialRefreshDone ? StateManager.STARTUP_SCAN_BUDGET_MS : null);
-      if (!force && !allowHiddenFullScan && initialRefreshDone && !this.uiVisible) {
+      const effectiveScanBudgetMs = allowStartupBudget && !initialRefreshDone
+        ? Math.min(scanBudgetMs ?? Infinity, StateManager.STARTUP_SCAN_BUDGET_MS)
+        : scanBudgetMs;
+      if (!force && !allowHiddenFullScan && !includeFullHistory && !priorityFiles?.size && initialRefreshDone && !this.uiVisible) {
         const sessionSample = this.beginPerfSample();
         const settings = this.getSettings();
         const derived = this.computeDerivedUsage(settings);
@@ -2396,11 +2510,7 @@ export class StateManager {
           stateFreshness: this.currentStateFreshness(),
         };
         this.publishState();
-        checkAlerts(derived.providerQuotas, settings.alertThresholds, settings.enableAlerts, this.enabledProviderSet(settings), {
-          deferCodexLocalLog: this.state.historyWarmupPending,
-          quotaTargetModes: settings.quotaTargetModes,
-          language: settings.language,
-        });
+        this.checkQuotaAlerts(this.state.historyWarmupPending);
         this.logPerfTrace('heavyRefresh:deferred', totalPerf, {
           uiVisible: false,
           ...(apiPerf ? this.perfFields('api', apiPerf) : {}),
@@ -2432,25 +2542,23 @@ export class StateManager {
       this.codexRateLimits = nextCodexRateLimits;
 
       const settings = this.getSettings();
-      const derived = this.computeDerivedUsage(settings);
+      await this.refreshUsageIndexProjections(settings);
       const usageTrend = this.buildUsageTrend();
       const codexAccount = this.codexAccountForSettings(settings);
       const allTimeSessions = this.countAllTimeUsageSessions(settings);
       const showHistoryWarmupBanner = allowStartupBudget && !initialRefreshDone && partialHistoryScan;
-      // Do not spin on a damaged archive. A filesystem change or the next
-      // periodic scan will retry it without blocking unrelated sources.
-      const failedOnly = this.usageIndexCoverage.failedSourceCount > 0
-        && this.usageIndexCoverage.pendingSourceCount === 0 && !loaded.sourceListPartial;
-      const historyWarmupStartsAt = partialHistoryScan && !failedOnly
+      const moreHistory = partialHistoryScan && (loaded.sourceListPartial || loaded.genericDeferred
+        || this.usageIndexCoverage.pendingSourceCount > 0
+        || (showHistoryWarmupBanner && !this.usageIndexCoverage.failedSourceCount));
+      const historyWarmupStartsAt = moreHistory
         ? this.scheduleHistoryWarmup(
             showHistoryWarmupBanner ? StateManager.STARTUP_WARMUP_DELAY_MS : StateManager.FOREGROUND_WARMUP_DELAY_MS,
             true,
           )
         : null;
-      const keepHistoryWarmupBanner = partialHistoryScan
-        && (this.usageIndexCoverage.pendingSourceCount>0 || !this.usageIndexCoverage.failedSourceCount)
-        && (showHistoryWarmupBanner || this.state.historyWarmupPending);
-      if (!partialHistoryScan) this.clearHistoryWarmup();
+      const keepHistoryWarmupBanner = moreHistory && (showHistoryWarmupBanner || this.state.historyWarmupPending);
+      if (!moreHistory) this.clearHistoryWarmup();
+      const derived = this.computeDerivedUsage(settings, keepHistoryWarmupBanner);
       const sessionBuildSample = this.beginPerfSample();
       sessionResult = await this.buildScopedSessionInfosDetailed(nextSummaries);
       let sessions = sessionResult.sessions;
@@ -2483,16 +2591,14 @@ export class StateManager {
         allTimeSessions,
       };
       this.publishState();
-      if (!initialRefreshDone && !force) {
-        this.scheduleGitWarmup();
-        checkAlerts(derived.providerQuotas, settings.alertThresholds, settings.enableAlerts, this.enabledProviderSet(settings), {
-          deferCodexLocalLog: partialHistoryScan,
-          quotaTargetModes: settings.quotaTargetModes,
-          language: settings.language,
-        });
+      if ((!initialRefreshDone || moreHistory) && !force) {
+        if (!initialRefreshDone) this.scheduleGitWarmup();
+        this.checkQuotaAlerts(partialHistoryScan);
         await this.logMemorySnapshot('heavyRefresh:end', totalScannedFiles);
-        if (!this.uiVisible) this.startWatcher('heavyRefresh:startupsync');
-        else this.scheduleWideWatcherPromotion();
+        if (!initialRefreshDone) {
+          if (!this.uiVisible) this.startWatcher('heavyRefresh:startupsync');
+          else this.scheduleWideWatcherPromotion();
+        }
         this.logPerfTrace('heavyRefresh', totalPerf, {
           force,
           scannedFiles: totalScannedFiles,
@@ -2518,38 +2624,16 @@ export class StateManager {
       const codeOutputStats = this.buildCodeOutputStats(sessions, repoGitStats);
 
       this.state = {
+        ...this.state,
         sessions,
-        usage: derived.usage,
-        usageTrend,
-        providerQuotas: derived.providerQuotas,
-        settings,
-        codexAccount,
-        stateFreshness: 'fresh',
-        initialRefreshComplete: true,
-        historyWarmupPending: keepHistoryWarmupBanner,
-        historyWarmupStartsAt: keepHistoryWarmupBanner ? historyWarmupStartsAt : null,
-        usageIndexCoverage: this.usageIndexCoverage,
-        usageIndexHealth: this.usageIndex.getHealth(),
         lastUpdated: Date.now(),
-        apiConnected: this.apiConnected,
-        apiStatusLabel: this.apiStatusLabel || undefined,
-        apiError: this.apiError || undefined,
-        codexUsageConnected: this.codexUsageConnected,
-        codexStatusLabel: this.codexStatusLabel || undefined,
-        codexError: this.codexError || undefined,
-        bridgeActive: derived.bridgeActive,
         repoGitStats,
         codeOutputStats,
         codeOutputLoading: false,
-        allTimeSessions,
       };
       this.publishState();
 
-      checkAlerts(derived.providerQuotas, settings.alertThresholds, settings.enableAlerts, this.enabledProviderSet(settings), {
-        deferCodexLocalLog: partialHistoryScan,
-        quotaTargetModes: settings.quotaTargetModes,
-        language: settings.language,
-      });
+      this.checkQuotaAlerts(partialHistoryScan);
       await this.logMemorySnapshot('heavyRefresh:end', totalScannedFiles);
       if (!this.uiVisible) this.startWatcher('heavyRefresh:hidden');
       this.logPerfTrace('heavyRefresh', totalPerf, {
@@ -2586,11 +2670,11 @@ export class StateManager {
     return (await this.buildScopedSessionInfosDetailed(summaries)).sessions;
   }
 
-  private buildProviderQuotas(now = Date.now(), settings: AppSettings = this.getSettings()): ProviderQuotaMap {
+  private buildProviderQuotas(now = Date.now(), settings: AppSettings = this.getSettings(), warming = this.state.historyWarmupPending): ProviderQuotaMap {
     const quotas: ProviderQuotaMap = {};
     const enabled = this.enabledProviderSet(settings);
     if (enabled.has('claude')) quotas.claude = this.buildClaudeProviderQuota(now);
-    if (enabled.has('codex')) quotas.codex = this.buildCodexProviderQuota(now);
+    if (enabled.has('codex')) quotas.codex = this.buildCodexProviderQuota(now, warming);
     if (enabled.has('antigravity')) {
       const snapshot = validateProviderQuotaSnapshot(this.providerQuotaSnapshots.get('antigravity'));
       if (snapshot) quotas.antigravity = snapshot;
@@ -2639,25 +2723,29 @@ export class StateManager {
     return attempt ?? live ?? waitingClaudeQuota(now);
   }
 
-  private buildCodexProviderQuota(now: number): ProviderQuotaSnapshot {
+  private buildCodexProviderQuota(now: number, warming = this.state.historyWarmupPending): ProviderQuotaSnapshot {
     const raw = validateProviderQuotaSnapshot(this.providerQuotaSnapshots.get('codex'));
     const apiSnapshot = raw?.status?.connected
       ? ageProviderQuotaSnapshot(raw, now)
       : null;
-    const localSnapshot = this.codexRateLimits
+    const local = this.codexRateLimits;
+    const localSnapshot = local
       ? ageProviderQuotaSnapshot({
           provider: 'codex',
           source: 'localLog',
-          capturedAt: this.codexRateLimits.capturedAt,
-          entries: this.codexRateLimits.entries.map(entry => ({
+          capturedAt: local.capturedAt,
+          entries: local.entries.map(entry => ({
             ...entry,
-            ...(this.state.historyWarmupPending ? { provisional: true } : {}),
+            ...(warming && now - local.capturedAt > StateManager.CODEX_USAGE_MIN_INTERVAL_MS
+              ? { provisional: true } : {}),
           })),
           status: { connected: true, code: 'local-log', label: 'local log' },
         }, now)
       : null;
     const cachedSnapshot = this.getAgedCodexQuota(now);
-    const selected = apiSnapshot
+    // An API response with no limits is authoritative. Only fall back when
+    // previously reported windows have actually expired.
+    const selected = (raw?.entries.length && !apiSnapshot?.entries.length ? null : apiSnapshot)
       ?? (localSnapshot && localSnapshot.entries.length > 0 ? localSnapshot : null)
       ?? cachedSnapshot;
     const currentAuthMtimeMs = getCodexAuthMtimeMs();
@@ -2748,7 +2836,7 @@ export class StateManager {
               const refreshed = await this.usageIndex.refreshSource(source.descriptor, source.scanner);
               if (refreshed.status !== 'unchanged') scannedFiles += 1;
             }
-            const [projection] = await this.usageIndex.readSessionProjections([source.descriptor.sourceId]);
+            const [projection] = await this.usageIndex.readSessionProjections([source.descriptor.sourceId], false);
             if (projection) {
               summaries.set(
                 source.descriptor.sourceId,
@@ -2782,6 +2870,7 @@ export class StateManager {
     partial: boolean;
     sourceListPartial: boolean;
     scanPartial: boolean;
+    genericDeferred: boolean;
   }> {
     const settings = this.getSettings();
     const summaries = new Map<string, FileUsageSummary>();
@@ -2838,12 +2927,16 @@ export class StateManager {
     const shouldPrioritize = (source: ProviderSource) => source.priority === true || startupPriority.has(normalizeFileKey(source.filePath));
 
     const scanSummary = async (
+      filePath: string,
       indexedSource: { descriptor: UsageSourceDescriptor; scanner: UsageSourceScanner },
     ): Promise<void> => {
       const scanStartedAt = Date.now();
       try {
         const refreshed = await this.usageIndex.refreshSource(indexedSource.descriptor, indexedSource.scanner);
-        if (refreshed.status !== 'unchanged') scannedFiles += 1;
+        if (refreshed.status !== 'unchanged') {
+          this.rememberLargeFile(filePath, indexedSource.descriptor);
+          scannedFiles += 1;
+        }
       } catch {
         scanPartial = true;
       } finally {
@@ -2859,7 +2952,7 @@ export class StateManager {
         sourcesByPath.set(normalizeFileKey(source.filePath), source);
       }
 
-      const sourceList = provider.id === 'codex' || includeFullHistory || (includeIndexedFullHistory && !!provider.usageIndexSource)
+      const sourceList = includeFullHistory || (includeIndexedFullHistory && !!provider.usageIndexSource)
         ? provider.listAllSources(ctx)
         : provider.listRecentSources(ctx, this.startupLimitForProvider(provider.id));
       sourceListPartial = sourceListPartial || sourceList.truncated;
@@ -2871,50 +2964,71 @@ export class StateManager {
       const sources = [...sourcesByPath.values()]
         .sort((a, b) => Number(shouldPrioritize(b)) - Number(shouldPrioritize(a)));
 
-      const preparedSources: Array<{
+      const preparedById = new Map<string, {
         source: ProviderSource;
         indexedSource: { descriptor: UsageSourceDescriptor; scanner: UsageSourceScanner };
-      }> = [];
-      const preparedIds = new Set<string>();
+      }>();
+      const listed = new Set(sourceList.sources.map(source => normalizeFileKey(source.filePath)));
       let providerPreparationPartial = false;
       for (const source of sources) {
         if (!fs.existsSync(source.filePath)) continue;
         try {
           const indexedSource = provider.usageIndexSource(ctx, source);
-          // A priority path and its archive can refer to the same source.
-          if (preparedIds.has(indexedSource.descriptor.sourceId)) continue;
-          preparedIds.add(indexedSource.descriptor.sourceId);
-          preparedSources.push({ source, indexedSource });
+          const recent = this.largeFileSnapshots.get(normalizeFileKey(source.filePath));
+          if (recent && !force && recent.descriptor.sourceId === indexedSource.descriptor.sourceId
+            && recent.descriptor.version.token !== indexedSource.descriptor.version.token) {
+            recent.dirty = true;
+            indexedSource.descriptor = recent.descriptor;
+          }
+          const { sourceId, version } = indexedSource.descriptor;
+          const previous = preparedById.get(sourceId);
+          // A moved/archived session can occur at two paths while a watcher
+          // event is queued. Prefer the provider's canonical discovery result.
+          if (previous) {
+            const wasListed = listed.has(normalizeFileKey(previous.source.filePath));
+            const isListed = listed.has(normalizeFileKey(source.filePath));
+            if (wasListed !== isListed ? wasListed
+              : (previous.indexedSource.descriptor.version.mtimeMs ?? 0) >= (version.mtimeMs ?? 0)) continue;
+          }
+          preparedById.set(sourceId, { source, indexedSource });
         } catch {
           providerPreparationPartial = true;
           scanPartial = true;
         }
       }
+      const preparedSources = [...preparedById.values()];
       const pendingIds = this.usageIndex.declareSources(
         provider.id,
         preparedSources.map(prepared => prepared.indexedSource.descriptor),
         !sourceList.truncated && !providerPreparationPartial,
       );
 
-      const preparedById = new Map(preparedSources.map(prepared => [prepared.indexedSource.descriptor.sourceId, prepared]));
       let backgroundAttempted = false;
       for (const sourceId of pendingIds) {
         const { source, indexedSource } = preparedById.get(sourceId)!;
         const priority = shouldPrioritize(source);
-        // Even continuously changing priority files cannot starve the backlog.
-        if (!priority && backgroundAttempted && shouldStopForBudget()) {
+        // A single multi-GB log can exceed the entire first-paint budget.
+        // Restore its projection below, then validate it in the history pass.
+        if (!this.startupFreshComplete && budgetMs !== null && !includeFullHistory
+          && (indexedSource.descriptor.version.size ?? 0) > StateManager.STARTUP_FILE_LIMIT_BYTES) {
           scanPartial = true;
+          continue;
+        }
+        // Even continuously changing priority files cannot starve the backlog.
+        if (shouldStopForBudget() && (priority || backgroundAttempted)) {
+          scanPartial = true;
+          if (priority) continue;
           break;
         }
         if (!priority) backgroundAttempted = true;
-        await scanSummary(indexedSource);
+        await scanSummary(source.filePath, indexedSource);
       }
 
       // Completed sources still supply session views, without re-entering the
       // scan queue. Bound SQL parameters when restoring a large history.
       for (let offset = 0; offset < preparedSources.length; offset += 500) {
         const ids = preparedSources.slice(offset, offset + 500).map(prepared => prepared.indexedSource.descriptor.sourceId);
-        const projections = await this.usageIndex.readSessionProjections(ids);
+        const projections = await this.usageIndex.readSessionProjections(ids, !this.usageIndex.replayCodexWeeks && !scanPartial && !sourceListPartial);
         for (const projection of projections) {
           const { source, indexedSource } = preparedById.get(projection.sourceId)!;
           const summary = sessionSummaryFromProjection(projection, indexedSource.descriptor);
@@ -2931,7 +3045,8 @@ export class StateManager {
 
     const remainingBudgetMs = budgetMs === null ? null : Math.max(0, budgetMs - scanElapsedMs);
     const hasGenericProviders = this.enabledProviders(settings).some(provider => !isSourceBackedProvider(provider) && provider.scanUsage);
-    if (remainingBudgetMs === 0 && hasGenericProviders) {
+    let genericDeferred = remainingBudgetMs === 0 && hasGenericProviders;
+    if (genericDeferred) {
       scanPartial = true;
     } else if (hasGenericProviders) {
       const genericCtx = budgetMs === null
@@ -2944,6 +3059,7 @@ export class StateManager {
           prioritySourceIds: startupPriority,
         });
       const genericUsage = await this.scanGenericProviderUsage(settings, genericCtx);
+      genericDeferred = !includeFullHistory && genericUsage.partial;
       for (const [key, summary] of genericUsage.summaries.entries()) {
         summaries.set(key, summary);
       }
@@ -2951,10 +3067,17 @@ export class StateManager {
       scanPartial = scanPartial || genericUsage.partial;
     }
 
-    await this.refreshUsageIndexProjections(settings);
-    const coverage = this.usageIndexProjections.find(p => p.provider === 'codex')?.monthly.coverage;
-    if (histories.length && coverage?.state === 'complete' && !coverage.failedSourceCount && !scanPartial) {
-      this.pendingCodexHistory = histories;
+    if (histories.length && !scanPartial && !sourceListPartial) {
+      if (!this.usageIndex.replayCodexWeeks) this.pendingCodexHistory = histories;
+      else {
+        const now = Date.now();
+        const active = this.buildProviderQuotas(now,settings).codex?.entries.find(e =>
+          e.key === 'codex.account.7d' && e.resetsAt && e.resetsAt > now)?.resetsAt;
+        const previous = this.report ?? this.getPersistedValue('_cycleReportV1',[]) as CycleReport[];
+        try {
+          this.replayedReports = await this.usageIndex.replayCodexWeeks(previous,settings.excludedProjects ?? [],now,active ?? undefined);
+        } catch { appendDebugMemoryLog('history-replay-failed'); }
+      }
     }
 
     return {
@@ -2965,16 +3088,24 @@ export class StateManager {
       partial: sourceListPartial || scanPartial,
       sourceListPartial,
       scanPartial,
+      genericDeferred,
     };
   }
 
   private async refreshChangedSummaries(changedFiles: Set<string>): Promise<void> {
     const settings = this.getSettings();
     const ctx = this.providerContext({ settings, force: true });
+    const changedProviders = new Set<ProviderId>();
     for (const file of changedFiles) {
       const normalizedPath = normalizeFileKey(file);
+      const recent = this.largeFileSnapshots.get(normalizedPath);
+      if (recent) {
+        recent.dirty = true;
+        continue;
+      }
       const provider = this.providerForSourcePath(file, settings);
       if (!provider) continue;
+      changedProviders.add(provider.id);
       if (!fs.existsSync(file)) {
         this.summaries.delete(normalizedPath);
         continue;
@@ -2982,8 +3113,9 @@ export class StateManager {
       try {
         const source = this.sourceForPath(provider, file, true);
         const indexedSource = provider.usageIndexSource(ctx, source);
-        await this.usageIndex.refreshSource(indexedSource.descriptor, indexedSource.scanner);
-        const [projection] = await this.usageIndex.readSessionProjections([indexedSource.descriptor.sourceId]);
+        const refreshed = await this.usageIndex.refreshSource(indexedSource.descriptor, indexedSource.scanner);
+        if (refreshed.status !== 'unchanged') this.rememberLargeFile(file, indexedSource.descriptor);
+        const [projection] = await this.usageIndex.readSessionProjections([indexedSource.descriptor.sourceId], false);
         if (projection) {
           this.summaries.set(normalizedPath, sessionSummaryFromProjection(projection, indexedSource.descriptor));
         }
@@ -2991,8 +3123,8 @@ export class StateManager {
         this.dirtySessionFiles.add(normalizedPath);
       }
     }
-    await this.refreshUsageIndexProjections(settings);
     this.codexRateLimits = this.collectCodexRateLimits();
+    if (changedProviders.size) await this.refreshUsageIndexProjections(settings,changedProviders);
   }
 
   private providerForSourcePath(filePath: string, settings: AppSettings = this.getSettings()): SourceBackedProviderAdapter | null {
@@ -3241,8 +3373,12 @@ export class StateManager {
     const quotaSettingsChanged = this.quotaAffectingSettingsChanged(settings, this.state.settings);
     const projectExclusionsChanged = this.projectExclusionsChanged(settings, this.state.settings);
     if (providerChanged) {
+      this.clearLargeFileSnapshots();
       const previousEnabled = this.enabledProviderSet(this.state.settings);
       const enabled = this.enabledProviderSet(settings);
+      for (const provider of previousEnabled) {
+        if (!enabled.has(provider)) this.quotaRequestsInFlight.delete(provider);
+      }
       const codexSelectionChanged = enabled.has('codex') !== previousEnabled.has('codex');
       if (codexSelectionChanged) {
         this.lastCodexUsageCallMs = 0;

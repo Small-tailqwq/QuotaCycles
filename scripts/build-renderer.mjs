@@ -21,6 +21,7 @@ await esbuild.build({
   minify: false,
   sourcemap: true,
   define: {
+    __QUOTA_CYCLES_VERSION__: JSON.stringify(JSON.parse(readFileSync(join(root,'package.json'),'utf8')).version),
     'process.env.NODE_ENV': '"production"',
   },
 });

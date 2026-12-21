@@ -79,6 +79,27 @@ function batch(byteOffset, entries, rebuildCoverage = { kind: 'full' }) {
   return { checkpoint: { byteOffset }, entries, rebuildCoverage };
 }
 
+test('large SQLite commits yield to the UI and cannot restore rows after a reset', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-commit-'));
+  const storage = new SqliteUsageIndexStorage(path.join(dir, 'test.sqlite'));
+  t.after(async () => {
+    await storage.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const entries = Array.from({ length: 512 }, (_, i) => entry('r' + i, Date.now(), 10));
+  const write = () => storage.commitSource({
+    source: source('codex:bulk', 'v1', 1024), mode: 'rebuild', batch: batch(1024, entries),
+  });
+  let yielded = false;
+  setImmediate(() => { yielded = true; });
+  await write();
+  assert.equal(yielded, true);
+  assert.equal((await storage.queryEntries({})).length, entries.length);
+  await storage.reset();
+  await Promise.all([write(), storage.reset()]);
+  assert.equal((await storage.queryEntries({})).length, 0);
+});
+
 function emptyQueryResult(grain) {
   const metrics = {
     requestCount: 0,
@@ -493,7 +514,8 @@ test('canonical projection preserves totals while exposing only retained tempora
 });
 
 test('compact projection preserves dynamic window calculations across storage adapters', async () => {
-  const now = Date.parse('2026-07-16T12:00:00Z');
+  // All three samples must fall on the same local calendar day.
+  const now = new Date(2026, 6, 16, 12).getTime();
   const hourMs = 60 * 60 * 1_000;
   const providerQuotas = {
     codex: {
@@ -521,17 +543,17 @@ test('compact projection preserves dynamic window calculations across storage ad
   const adapters = [
     {
       name: 'memory',
-      storage: new InMemoryUsageIndexStorage(),
+      createStorage: () => new InMemoryUsageIndexStorage(),
     },
     {
       name: 'sqlite',
-      storage: new SqliteUsageIndexStorage(path.join(tempDir, 'usage-index.sqlite')),
+      createStorage: () => new SqliteUsageIndexStorage(path.join(tempDir, 'usage-index.sqlite')),
     },
   ];
 
   try {
     for (const adapter of adapters) {
-      const index = new DefaultUsageIndex(adapter.storage, () => now);
+      const index = new DefaultUsageIndex(adapter.createStorage(), () => now);
       try {
         await index.refreshSource(source(`codex:compact-${adapter.name}`, 'v1', 10), {
           scan: async () => batch(10, [
@@ -560,6 +582,33 @@ test('compact projection preserves dynamic window calculations across storage ad
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('SQLite projections preserve every column and validate provider IDs with array and legacy rows', async t => {
+  const storage = new SqliteUsageIndexStorage(':memory:');
+  const index = new DefaultUsageIndex(storage);
+  t.after(() => index.close());
+  const sample = entry('sample', 123456, 101, {
+    outputTokens: 102, cacheCreationTokens: 103, cacheReadTokens: 104,
+    costUSD: 0.125, cacheSavingsUSD: 0.25,
+  });
+  await index.refreshSource(source('codex:columns', 'v1', 10), {
+    scan: async () => batch(10, [sample]),
+  });
+  const expected = usageIndexModule.compactUsageEntries([sample]);
+  const checkProjection = async () => {
+    assert.deepEqual(await storage.queryEntryProjection({}), expected);
+    storage.database.exec("UPDATE usage_entry SET provider = 'invalid'");
+    await assert.rejects(storage.queryEntryProjection({}), /Invalid provider invalid/);
+    storage.database.exec("UPDATE usage_entry SET provider = 'codex'");
+  };
+  await checkProjection();
+  const prepare = storage.database.prepare.bind(storage.database);
+  t.mock.method(storage.database, 'prepare', sql => {
+    const statement = prepare(sql);
+    return { get: statement.get.bind(statement), all: statement.all.bind(statement) };
+  });
+  await checkProjection();
 });
 
 test('append selects tail and rewrite preserves history for the affected source', async () => {
@@ -1257,11 +1306,11 @@ test('SQLite schema v1 migrates in place and backfills aggregate buckets', () =>
   database.close();
 
   const storage = new SqliteUsageIndexStorage(dbPath);
-  assert.equal(usageIndexSchemaVersion(), 7);
+  assert.equal(usageIndexSchemaVersion(), 8);
   storage.close();
 
   const migrated = new DatabaseSync(dbPath);
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 7);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 8);
   const providerTables = migrated.prepare(`
     SELECT sql FROM sqlite_master
     WHERE type = 'table' AND name IN ('usage_source', 'usage_entry', 'usage_bucket', 'usage_session_hot')

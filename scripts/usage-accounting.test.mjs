@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import indexModule from '../dist/main/usageIndex/index.js';
 import codexModule from '../dist/main/providers/codex/usageIndexScanner.js';
 import claudeModule from '../dist/main/providers/claude/usageIndexScanner.js';
@@ -99,6 +100,35 @@ function fixture(t, provider = 'codex', sqlite = false) {
     async entries() { return storage.queryEntries({}); },
     async restart() { assert.ok(sqlite); await index.close(); storage = new SqliteUsageIndexStorage(dbFile); index = new DefaultUsageIndex(storage, () => T + 10_000_000); },
   };
+}
+
+for (const provider of ['codex', 'claude']) {
+  test(provider + ' validates once and fingerprints only committed raw bytes on append', async t => {
+    const f = fixture(t, provider, true);
+    const prefix = JSON.stringify({ note: '测试'.repeat(180000) }) + '\r\n';
+    const digest = data => createHash('sha256').update(data).digest('hex');
+    const checkpoint = async () => (await f.storage.getSource(f.sourceId)).checkpoint;
+    fs.writeFileSync(f.file, prefix + '{"text":"');
+    let validation = 0;
+    const options = { onValidationBytesRead: n => { validation += n; } };
+    await f.refresh(options);
+    assert.equal((await checkpoint()).fingerprint, digest(prefix));
+    assert.equal(validation, 0, 'a first scan should not reread its payload');
+    await f.restart();
+    fs.appendFileSync(f.file, 'é"}');
+    await f.refresh(options);
+    assert.equal(validation, Buffer.byteLength(prefix), 'only verify the previous prefix');
+    assert.equal((await checkpoint()).fingerprint, digest(fs.readFileSync(f.file)));
+    fs.appendFileSync(f.file, '\r\n\n{}\n');
+    await f.refresh();
+    assert.equal((await checkpoint()).fingerprint, digest(fs.readFileSync(f.file)));
+    const fd = fs.openSync(f.file, 'r+');
+    try { fs.writeSync(fd, Buffer.from('xxx'), 0, 3, 300000); } finally { fs.closeSync(fd); }
+    fs.appendFileSync(f.file, '{}\n');
+    await f.refresh();
+    assert.equal((await checkpoint()).generation, 1, 'a middle rewrite must not masquerade as an append');
+    assert.equal((await checkpoint()).fingerprint, digest(fs.readFileSync(f.file)));
+  });
 }
 
 test('Codex adopts cumulative differences for quantities and pricing, including missing/zero last usage', async t => {
@@ -315,8 +345,8 @@ test('Schema 4 and 5 upgrade preserve history and bootstrap independently of rep
     f.write([meta(), total(100, 100, 1)]); await f.refresh();
     await f.index.close();
     const db = new DatabaseSync(f.dbFile);
-    if (version === 4) db.exec('DROP TABLE usage_identity');
-    else db.exec('CREATE TABLE usage_history_guard (provider TEXT PRIMARY KEY, before_ms INTEGER); CREATE TABLE usage_repair_receipt (repair_id TEXT PRIMARY KEY, report_json TEXT);');
+    if (version === 4) db.exec('DROP VIEW usage_identity; DROP TABLE usage_alias; DROP TABLE usage_execution; DROP TABLE codex_history_day;');
+    else db.exec('DROP VIEW usage_identity; DROP TABLE usage_alias; DROP TABLE usage_execution; DROP TABLE codex_history_day; CREATE TABLE usage_identity(provider TEXT,identity_key TEXT,source_id TEXT,request_id TEXT,timestamp_ms INTEGER,origin_id TEXT,fingerprint TEXT,PRIMARY KEY(provider,identity_key)); CREATE TABLE usage_history_guard (provider TEXT PRIMARY KEY, before_ms INTEGER); CREATE TABLE usage_repair_receipt (repair_id TEXT PRIMARY KEY, report_json TEXT);');
     db.prepare('UPDATE usage_source SET parser_version=1, checkpoint_json=?').run(JSON.stringify({ byteOffset: fs.statSync(f.file).size }));
     db.exec('ALTER TABLE usage_entry DROP COLUMN speed; PRAGMA user_version=' + version); db.close();
     await f.restart();

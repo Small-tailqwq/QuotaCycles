@@ -1,9 +1,11 @@
+import { Worker } from 'node:worker_threads';
+import type { CycleReport } from '../../shared/cycleReport';
 import * as fs from 'fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { ProviderId } from '../../shared/quotaTypes';
 import { emptyBreakdownDelta } from '../../shared/breakdownTypes';
 import { DefaultUsageIndex } from './usageIndex';
-import { SqliteUsageIndexStorage } from './sqliteUsageIndexStorage';
+import { prepareUsageIndex, SqliteUsageIndexStorage } from './sqliteUsageIndexStorage';
 import { emptyUsageMetrics } from './types';
 import { emptyUsageEntryProjection } from './entryProjection';
 import type {
@@ -176,9 +178,23 @@ export class ResilientUsageIndex implements UsageIndex {
     return this.delegate ? this.delegate.readProjectionEntryData(request) : emptyUsageEntryProjection();
   }
 
-  async readSessionProjections(sourceIds?: readonly string[]): Promise<UsageSessionProjection[]> {
-    return this.delegate ? this.delegate.readSessionProjections(sourceIds) : [];
+  async readSessionProjections(sourceIds?: readonly string[], includeHistory?: boolean): Promise<UsageSessionProjection[]> {
+    return this.delegate ? this.delegate.readSessionProjections(sourceIds, includeHistory) : [];
   }
+
+  async replayCodexWeeks(previous: CycleReport[], excluded: readonly string[], now: number, active?: number) {
+    if (!this.delegate) return previous;
+    return new Promise<CycleReport[]>((resolve,reject) => {
+      const worker = new Worker(require.resolve('./historyDays'), {
+        workerData:{ kind:'replay-weeks', file:this.databasePath, previous, excluded, now, active },
+      });
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', code=>reject(new Error('History replay stopped: '+code)));
+    });
+  }
+
+  pollCodexSpeed(): number { return this.delegate?.pollCodexSpeed() ?? 0; }
 
   async reset(): Promise<void> {
     if (this.delegate) {
@@ -236,6 +252,7 @@ export class ResilientUsageIndex implements UsageIndex {
 
 export async function openUsageIndex(databasePath: string): Promise<ResilientUsageIndex> {
   try {
+    await prepareUsageIndex(databasePath);
     return new ResilientUsageIndex(
       databasePath,
       new DefaultUsageIndex(new SqliteUsageIndexStorage(databasePath)),

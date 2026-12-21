@@ -558,6 +558,43 @@ test('Codex selects a connected API snapshot as a whole before local-log and cac
   assert.equal(quota.source, 'api');
 });
 
+test('an authoritative empty API window stays empty, but an expired window allows a new local one', () => {
+  const auth = withTempCodexAuth();
+  const now = Date.now();
+  const manager = new StateManager(makeStore({ enabledProviders: ['codex'] }), () => {});
+  manager.codexRateLimits = {
+    capturedAt: now, position: 1, sourceId: 'local',
+    entries: [entry('codex', '7d', 42, now)],
+  };
+  applyCodex(manager, codexSnapshot(now, [], auth, { planName: 'unlimited' }));
+  const quota = manager.buildProviderQuotas(now).codex;
+  assert.equal(quota.source, 'api');
+  assert.equal(quota.planName, 'unlimited');
+  assert.deepEqual(quota.entries, []);
+  applyCodex(manager, codexSnapshot(now, [entry('codex', '5h', 80, now)], auth));
+  assert.equal(manager.buildProviderQuotas(now + 18_000_001).codex.source, 'localLog');
+});
+
+test('background refreshes share an in-flight provider request and ignore late results after stop', async () => {
+  const manager = new StateManager(makeStore({ enabledProviders: ['claude'] }), () => {});
+  const now = Date.now();
+  let finish;
+  let calls = 0;
+  const fetchQuota = () => {
+    calls++;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const provider = { id: 'claude', capabilities: new Set(['quota']), fetchQuota };
+  const first = manager.refreshProviderQuota(provider, manager.getSettings());
+  const second = manager.refreshProviderQuota(provider, manager.getSettings());
+  assert.equal(calls, 1);
+  manager.stop();
+  finish(claudeSnapshot(now, [entry('claude', '5h', 88, now)]));
+  assert.deepEqual(await Promise.all([first, second]), [false, false]);
+  assert.equal(manager.providerQuotaSnapshots.has('claude'), false);
+  await manager.close();
+});
+
 test('Codex reset-only refresh cannot replace the last full usage snapshot', () => {
   const auth = withTempCodexAuth();
   const now = Date.now();

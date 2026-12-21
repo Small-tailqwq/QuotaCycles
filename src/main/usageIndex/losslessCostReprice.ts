@@ -1,3 +1,4 @@
+import { unpackState } from './storageMaintenance';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -108,7 +109,7 @@ const NON_COST_HASH_QUERIES = [
       mtime_ms, checkpoint_json, provider_metadata_json, sealed_before_ms
     FROM usage_source ORDER BY source_id`,
   `SELECT source_id, project_key FROM usage_source_project ORDER BY source_id, project_key`,
-  `SELECT source_id, request_id, timestamp_ms, provider, model, input_tokens, output_tokens,
+  `SELECT source_id, request_id, timestamp_ms, provider, model, speed, input_tokens, output_tokens,
       cache_creation_tokens, cache_read_tokens, breakdown_json
     FROM usage_entry ORDER BY source_id, request_id`,
   `SELECT source_id, provider, model, bucket_kind, bucket_start_ms, request_count,
@@ -122,11 +123,14 @@ const NON_COST_HASH_QUERIES = [
 ] as const;
 
 const FULL_STATE_HASH_QUERIES = [
+  'SELECT source_id,day,hex(data) AS bytes FROM codex_history_day ORDER BY source_id,day',
+  'SELECT * FROM codex_pending ORDER BY source_id,request_id',
+  'SELECT * FROM codex_speed ORDER BY thread,turn',
   `SELECT source_id, provider, source_kind, parser_version, version_token, source_size,
       mtime_ms, checkpoint_json, provider_metadata_json, sealed_before_ms
     FROM usage_source ORDER BY source_id`,
   `SELECT source_id, project_key FROM usage_source_project ORDER BY source_id, project_key`,
-  `SELECT source_id, request_id, timestamp_ms, provider, model, input_tokens, output_tokens,
+  `SELECT source_id, request_id, timestamp_ms, provider, model, speed, input_tokens, output_tokens,
       cache_creation_tokens, cache_read_tokens, cost_usd, cache_savings_usd, breakdown_json
     FROM usage_entry ORDER BY source_id, request_id`,
   `SELECT source_id, provider, model, bucket_kind, bucket_start_ms, request_count,
@@ -212,7 +216,7 @@ function affectedModelTotals(database: DatabaseSync): CostTotalRow[] {
 function parseCheckpoint(source: SourceRow): UsageSourceCheckpoint {
   let value: unknown;
   try {
-    value = JSON.parse(source.checkpoint_json);
+    value = JSON.parse(unpackState(source.checkpoint_json));
   } catch {
     throw new Error(`Usage ${sourceLabel(source.source_id)} has invalid checkpoint JSON`);
   }
@@ -255,9 +259,11 @@ export function sameNumber(left: number, right: number): boolean {
 // canonical ownership or aliases, otherwise a later duplicate can appear conflicting.
 export function syncExecutionPriceFingerprint(database: DatabaseSync, sourceId: string, entry: UsageEntry): number {
   const fingerprint = executionFingerprint(entry);
-  return Number(database.prepare(`UPDATE usage_identity SET fingerprint=?
+  const n = database.prepare("SELECT count(*) AS n FROM usage_identity WHERE provider=? AND source_id=? AND request_id=? AND fingerprint<>?").get(entry.provider,sourceId,entry.requestId,fingerprint);
+  database.prepare(`UPDATE usage_execution SET fingerprint=?
     WHERE provider=? AND source_id=? AND request_id=? AND fingerprint<>?`)
-    .run(fingerprint, entry.provider, sourceId, entry.requestId, fingerprint).changes);
+    .run(fingerprint, entry.provider, sourceId, entry.requestId, fingerprint);
+  return Number(n?.n ?? 0);
 }
 
 function syncRowPriceFingerprint(database: DatabaseSync, row: EntryRow, costUSD: number, cacheSavingsUSD: number): void {

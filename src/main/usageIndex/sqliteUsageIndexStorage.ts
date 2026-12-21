@@ -1,7 +1,11 @@
-import { reviseHistory } from '../providers/codex/cycleHistory';
+import { speedSchema, SpeedJournal } from '../providers/codex/speedJournal';
+import { migrateStorage, packState, snapshotBeforeUpgrade, unpackState } from './storageMaintenance';
+import { commitDays, restoreDays } from './historyDays';
+import type { CodexHistory } from '../providers/codex/cycleHistory';
 import * as fs from 'fs';
 import * as path from 'path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import {
   BREAKDOWN_KEYS,
   emptyBreakdownDelta,
@@ -43,7 +47,8 @@ import {
   type UsageBucketKind,
 } from './usageBucketAggregation';
 
-const USAGE_INDEX_SCHEMA_VERSION = 7;
+const USAGE_INDEX_SCHEMA_VERSION = 8;
+const BACKGROUND_COMMIT_ROWS = 128;
 const EXECUTION_TABLES_SQL = `
   CREATE TABLE usage_identity (
     provider TEXT NOT NULL, identity_key TEXT NOT NULL, source_id TEXT NOT NULL,
@@ -121,6 +126,12 @@ interface EntryProjectionRow {
   cache_savings_usd: number;
 }
 
+type EntryProjectionValues = [
+  timestampMs: number, provider: string, model: string, speed: UsageEntry['speed'] | null,
+  inputTokens: number, outputTokens: number, cacheCreationTokens: number, cacheReadTokens: number,
+  costUSD: number, cacheSavingsUSD: number,
+];
+
 interface CountRow {
   row_count: number;
 }
@@ -165,7 +176,7 @@ function isBucketKind(value: string): value is UsageBucketKind {
 function parseObjectJson(value: string, label: string): Record<string, unknown> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(value);
+    parsed = JSON.parse(unpackState(value));
   } catch (error) {
     const detail = error instanceof Error ? `: ${error.message}` : '';
     throw new Error(`Invalid ${label} JSON in UsageIndex${detail}`);
@@ -290,8 +301,10 @@ function bucketQuerySql(query: UsageQuery): { sql: string; params: SQLInputValue
 export class SqliteUsageIndexStorage implements UsageIndexStorage {
   private readonly database: DatabaseSync;
   private closed = false;
+  private writer?: Worker;
+  private pendingCommit: Promise<void> | null = null;
 
-  constructor(databasePath: string) {
+  constructor(private readonly databasePath: string) {
     if (databasePath !== ':memory:') fs.mkdirSync(path.dirname(databasePath), { recursive: true });
     this.database = new DatabaseSync(databasePath, { timeout: 5_000 });
     try {
@@ -302,11 +315,20 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         this.database.exec('PRAGMA synchronous = NORMAL');
       }
       this.initializeSchema();
+      this.database.exec(speedSchema);
     } catch (error) {
       try { this.database.close(); } catch { /* preserve the original initialization error */ }
       this.closed = true;
       throw error;
     }
+  }
+
+  private journal = new SpeedJournal();
+
+  pollCodexSpeed(): number {
+    if (this.closed || this.pendingCommit) return 0;
+    try { return this.journal.poll(this.database); }
+    catch { return 0; } // Missing or locked logs are retried on the next poll.
   }
 
   identitySource(provider: ProviderId, key: string): string | undefined {
@@ -335,6 +357,10 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
     const sessionProjection = sessionRow
       ? this.sessionProjectionFromRow(sessionRow)
       : undefined;
+    if (row.provider === 'codex' && sessionProjection && !sessionProjection.payload.codexHistory) {
+      const values = this.database.prepare('SELECT request_id,speed FROM usage_entry WHERE source_id=? AND speed IS NOT NULL').all(sourceId);
+      sessionProjection.payload.priorSpeeds = Object.fromEntries(values.map(r => [String(r.request_id),r.speed]));
+    }
     return {
       descriptor: {
         sourceId: row.source_id,
@@ -375,7 +401,35 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
   }
 
   async commitSource(commit: UsageSourceCommit): Promise<void> {
+    while (this.pendingCommit) await this.pendingCommit;
     this.assertOpen();
+    // Keep each source atomic. A large transaction can otherwise monopolize
+    // Electron's UI thread for seconds, even when the JSONL reads are async.
+    const rows = commit.batch.entries.length + (commit.batch.identitySeeds?.length ?? 0)
+      + (commit.batch.identityLinks?.length ?? 0);
+    if (isMainThread && this.databasePath && this.databasePath !== ':memory:' && rows >= BACKGROUND_COMMIT_ROWS) {
+      this.pendingCommit = new Promise<void>((resolve, reject) => {
+        const worker = this.writer ??= new Worker(__filename, {
+          workerData: { kind: 'usage-source-commit', databasePath: this.databasePath },
+        });
+        const finish = (error?: Error | null) => {
+          worker.off('message',finish);
+          worker.off('error',fail);
+          worker.off('exit',exit);
+          worker.unref();
+          if (error) reject(error); else resolve();
+        };
+        const fail = (error: Error) => { this.writer = undefined; finish(error); };
+        const exit = (code: number) => fail(new Error('Usage writer exited with code ' + code));
+        worker.ref();
+        worker.once('message',finish);
+        worker.once('error',fail);
+        worker.once('exit',exit);
+        try { worker.postMessage(commit); } catch (e) { finish(e as Error); }
+      });
+      try { await this.pendingCommit; } finally { this.pendingCommit = null; }
+      return;
+    }
     this.transaction(() => {
       const storedSource = this.database.prepare('SELECT * FROM usage_source WHERE source_id = ?')
         .get(commit.source.sourceId) as SourceRow | undefined;
@@ -392,7 +446,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         const retained = row ? entryFromRow(row) : undefined;
         const known = owner(seed.key);
         if (retained && known?.sourceId === commit.source.sourceId && known.requestId === `protected:${seed.requestId}`) {
-          this.database.prepare('UPDATE usage_identity SET request_id=?, timestamp_ms=?, origin_id=?, fingerprint=? WHERE provider=? AND source_id=? AND request_id=?')
+          this.database.prepare('UPDATE usage_execution SET request_id=?, timestamp_ms=?, origin_id=?, fingerprint=? WHERE provider=? AND source_id=? AND request_id=?')
             .run(retained.requestId, retained.timestampMs, retained.identityOrigin ?? '', executionFingerprint(retained), commit.source.provider, known.sourceId, known.requestId);
         }
         register.run(commit.source.provider, seed.key, commit.source.sourceId, retained?.requestId ?? `protected:${seed.requestId}`,
@@ -435,7 +489,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           if (sameExecutionOrigin(entry, known) && executionFingerprint(entry) === known.fingerprint) return false;
           const row = this.database.prepare('SELECT * FROM usage_entry WHERE source_id=? AND request_id=?').get(known.sourceId, known.requestId) as EntryRow | undefined;
           const originalState = this.database.prepare('SELECT checkpoint_json FROM usage_source WHERE source_id=?').get(known.sourceId) as { checkpoint_json: string } | undefined;
-          const resumeState = originalState ? JSON.parse(originalState.checkpoint_json).resumeState : undefined;
+          const resumeState = originalState ? JSON.parse(unpackState(originalState.checkpoint_json)).resumeState : undefined;
           const oldPayload = resumeState ? JSON.parse(resumeState).payload : {};
           if (row && validUsageRevision(entry, entryFromRow(row), known, oldPayload, commit.batch.sessionProjection?.payload)) {
             crossUpdates.push({ known, previous: entryFromRow(row), entry: { ...entry, requestId: known.requestId } });
@@ -451,7 +505,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         if (known) {
           const previousRow = this.database.prepare('SELECT * FROM usage_entry WHERE source_id=? AND request_id=?').get(known.sourceId, known.requestId) as EntryRow | undefined;
           if (!previousRow || known.fingerprint === executionFingerprint(entry)) return false;
-          const oldCheckpoint = storedSource ? JSON.parse(storedSource.checkpoint_json) : {};
+          const oldCheckpoint = storedSource ? JSON.parse(unpackState(storedSource.checkpoint_json)) : {};
           const oldPayload = oldCheckpoint.resumeState ? JSON.parse(oldCheckpoint.resumeState).payload ?? {} : {};
           if (!validUsageRevision(entry, entryFromRow(previousRow), known, oldPayload, commit.batch.sessionProjection?.payload)) {
             identityIssues.add('identity-conflict'); return false;
@@ -519,7 +573,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         commit.source.version.token,
         commit.source.version.size ?? null,
         commit.source.version.mtimeMs ?? null,
-        JSON.stringify(commit.batch.checkpoint),
+        commit.source.provider === 'claude' ? packState(JSON.stringify(commit.batch.checkpoint)) : JSON.stringify(commit.batch.checkpoint),
         Object.keys(providerMetadata).length ? JSON.stringify(providerMetadata) : null,
       );
       this.replaceProjects(commit.source);
@@ -546,10 +600,20 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
       const selectEntry = this.database.prepare(`
         SELECT * FROM usage_entry WHERE source_id = ? AND request_id = ?
       `);
+      if (commit.source.provider === 'codex' && commit.batch.speedUpdates?.length) {
+        const fill = this.database.prepare('UPDATE usage_entry SET speed=? WHERE source_id=? AND request_id=? AND speed IS NULL');
+        for (const update of commit.batch.speedUpdates) fill.run(update.speed, commit.source.sourceId, update.requestId);
+      }
+      const cachedSpeed = this.database.prepare('SELECT speed FROM codex_speed WHERE thread=? AND turn=?');
+      const pendingSpeed = this.database.prepare('INSERT OR REPLACE INTO codex_pending VALUES(?,?,?)');
       for (const entry of entriesToCommit) {
         if (!replacedEntries.has(entry.requestId)) {
           const previous = selectEntry.get(commit.source.sourceId, entry.requestId) as EntryRow | undefined;
           if (previous) replacedEntries.set(previous.request_id, entryFromRow(previous));
+        }
+        entry.speed = replacedEntries.get(entry.requestId)?.speed ?? entry.speed;
+        if (!entry.speed && entry.speedTurn) {
+          entry.speed = cachedSpeed.get(commit.source.sourceId.slice(6),entry.speedTurn)?.speed as UsageEntry['speed'];
         }
         insertEntry.run(
           commit.source.sourceId,
@@ -566,6 +630,9 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           entry.breakdown ? JSON.stringify(entry.breakdown) : null,
           entry.speed ?? null,
         );
+        if (entry.speedTurn && !entry.speed && entry.timestampMs >= Date.now() - 8 * 86_400_000) {
+          pendingSpeed.run(commit.source.sourceId,entry.requestId,entry.speedTurn);
+        }
       }
 
       const bucketDeltas = new Map<string, UsageBucketDelta>();
@@ -578,29 +645,38 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
       collectUsageBucketDeltas(bucketDeltas, commit.source.sourceId, entriesToCommit, 1);
       for (const update of crossUpdates) {
         const e = update.entry;
+        e.speed = update.previous.speed ?? e.speed;
         insertEntry.run(update.known.sourceId, e.requestId, e.timestampMs, e.provider, e.model, e.inputTokens, e.outputTokens, e.cacheCreationTokens, e.cacheReadTokens, e.costUSD, e.cacheSavingsUSD, e.breakdown ? JSON.stringify(e.breakdown) : null, e.speed ?? null);
         collectUsageBucketDeltas(bucketDeltas, update.known.sourceId, [update.previous], -1);
         collectUsageBucketDeltas(bucketDeltas, update.known.sourceId, [e], 1);
-        this.database.prepare('UPDATE usage_identity SET fingerprint=? WHERE provider=? AND source_id=? AND request_id=?').run(executionFingerprint(e), e.provider, update.known.sourceId, e.requestId);
+        this.database.prepare('UPDATE usage_execution SET fingerprint=? WHERE provider=? AND source_id=? AND request_id=?').run(executionFingerprint(e), e.provider, update.known.sourceId, e.requestId);
         const original = this.database.prepare('SELECT checkpoint_json FROM usage_source WHERE source_id=?').get(update.known.sourceId) as { checkpoint_json: string };
-        const checkpoint = JSON.parse(original.checkpoint_json);
+        const checkpoint = JSON.parse(unpackState(original.checkpoint_json));
         if (checkpoint.resumeState) {
           const resume = JSON.parse(checkpoint.resumeState);
           const revised = reviseClaudePayload(resume.payload ?? {}, e.requestId, commit.batch.sessionProjection?.payload ?? {});
           if (revised) {
             resume.payload = revised; checkpoint.resumeState = JSON.stringify(resume);
-            this.database.prepare('UPDATE usage_source SET checkpoint_json=? WHERE source_id=?').run(JSON.stringify(checkpoint), update.known.sourceId);
+            this.database.prepare('UPDATE usage_source SET checkpoint_json=? WHERE source_id=?').run(packState(JSON.stringify(checkpoint)), update.known.sourceId);
           }
         }
         const hot = this.database.prepare('SELECT payload_json FROM usage_session_hot WHERE source_id=?').get(update.known.sourceId) as { payload_json: string } | undefined;
         if (hot) {
-          const payload = JSON.parse(hot.payload_json);
-          const revised = reviseHistory(payload, [e], [update.previous])
-            ?? reviseClaudePayload(payload, e.requestId, commit.batch.sessionProjection?.payload ?? {});
-          if (revised) this.database.prepare('UPDATE usage_session_hot SET payload_json=? WHERE source_id=?').run(JSON.stringify(revised), update.known.sourceId);
+          const payload = JSON.parse(unpackState(hot.payload_json));
+          if (payload.codexHistory) commitDays(this.database,update.known.sourceId,payload.codexHistory,[e],[update.previous]);
+          const revised = payload.codexHistory ? payload : reviseClaudePayload(payload, e.requestId, commit.batch.sessionProjection?.payload ?? {});
+          if (revised) this.database.prepare('UPDATE usage_session_hot SET payload_json=? WHERE source_id=?').run(packState(JSON.stringify(revised)), update.known.sourceId);
         }
       }
-      for (const e of entriesToCommit) this.database.prepare('UPDATE usage_identity SET fingerprint=?, origin_id=? WHERE provider=? AND source_id=? AND request_id=?').run(executionFingerprint(e), e.identityOrigin ?? '', e.provider, commit.source.sourceId, e.requestId);
+      if (entriesToCommit.length) {
+        const updateIdentity = this.database.prepare(`
+          UPDATE usage_execution SET fingerprint=?, origin_id=?
+          WHERE provider=? AND source_id=? AND request_id=?
+        `);
+        for (const entry of entriesToCommit) {
+          updateIdentity.run(executionFingerprint(entry), entry.identityOrigin ?? '', entry.provider, commit.source.sourceId, entry.requestId);
+        }
+      }
       this.applyBucketDeltas(bucketDeltas.values());
 
       if (commit.batch.sessionProjection === null
@@ -608,8 +684,11 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         this.database.prepare('DELETE FROM usage_session_hot WHERE source_id = ?').run(commit.source.sourceId);
       } else if (commit.batch.sessionProjection) {
         const projection = canonicalSessionProjection(commit.batch.sessionProjection, owner);
-        const history = reviseHistory(projection.payload, entriesToCommit, replacedEntries.values(), commit.source.projectKeys);
-        if (history) projection.payload = history;
+        const history = projection.payload.codexHistory as CodexHistory | undefined;
+        if (history) {
+          history.projects = commit.source.projectKeys;
+          commitDays(this.database,projection.sourceId,history,entriesToCommit,replacedEntries.values(),commit.mode === 'rebuild');
+        }
         this.database.prepare(`
           INSERT INTO usage_session_hot (source_id, provider, updated_at, byte_size, payload_json)
           VALUES (?, ?, ?, ?, ?)
@@ -623,7 +702,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           projection.provider,
           projection.updatedAt,
           projection.byteSize,
-          JSON.stringify(projection.payload),
+          projection.provider === 'claude' ? packState(JSON.stringify(projection.payload)) : JSON.stringify(projection.payload),
         );
       }
     });
@@ -702,16 +781,24 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
     ].join(', '));
     const statement = this.database.prepare(select.sql);
     const builder = new UsageEntryProjectionBuilder(countRow?.row_count ?? 0);
-    const iterate = (statement as unknown as {
-      iterate?: (...params: SQLInputValue[]) => Iterable<EntryProjectionRow>;
-    }).iterate;
-
-    if (typeof iterate === 'function') {
-      for (const row of iterate.call(statement, ...select.params)) this.addEntryProjectionRow(builder, row);
-    } else {
-      for (const row of statement.all(...select.params) as unknown as EntryProjectionRow[]) {
-        this.addEntryProjectionRow(builder, row);
-      }
+    // Avoid allocating a named SQLite property for every field in a large active window.
+    statement.setReturnArrays?.(true);
+    const rows = typeof statement.iterate === 'function'
+      ? statement.iterate(...select.params)
+      : statement.all(...select.params);
+    for (const row of rows as unknown as Iterable<EntryProjectionValues | EntryProjectionRow>) {
+      const [
+        timestampMs, provider, model, speed, inputTokens, outputTokens,
+        cacheCreationTokens, cacheReadTokens, costUSD, cacheSavingsUSD,
+      ]: EntryProjectionValues = Array.isArray(row) ? row : [
+        row.timestamp_ms, row.provider, row.model, row.speed, row.input_tokens, row.output_tokens,
+        row.cache_creation_tokens, row.cache_read_tokens, row.cost_usd, row.cache_savings_usd,
+      ];
+      if (!isProviderId(provider)) throw new Error(`Invalid provider ${provider} in UsageIndex entry`);
+      builder.add({
+        timestampMs, provider, model, speed: speed ?? undefined, inputTokens, outputTokens,
+        cacheCreationTokens, cacheReadTokens, costUSD, cacheSavingsUSD,
+      });
     }
 
     return builder.build();
@@ -743,7 +830,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
     };
   }
 
-  async readSessionProjections(sourceIds?: readonly string[]): Promise<UsageSessionProjection[]> {
+  async readSessionProjections(sourceIds?: readonly string[], includeHistory = true): Promise<UsageSessionProjection[]> {
     this.assertOpen();
     const params: SQLInputValue[] = [];
     let sql = 'SELECT * FROM usage_session_hot';
@@ -755,7 +842,9 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
     }
     sql += ' ORDER BY updated_at DESC';
     const rows = this.database.prepare(sql).all(...params) as unknown as SessionRow[];
-    return rows.map(row => this.sessionProjectionFromRow(row));
+    const projections = rows.map(row => this.sessionProjectionFromRow(row));
+    if (includeHistory) restoreDays(this.database,projections);
+    return projections;
   }
 
   async compact(nowMs: number): Promise<UsageCompactionResult> {
@@ -765,6 +854,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
     let deletedHourBuckets = 0;
     let deletedDayBuckets = 0;
     this.transaction(() => {
+      this.database.prepare('DELETE FROM codex_speed WHERE seen < ?').run(Math.floor(cutoffs.requestMs / 1000));
       deletedRequestRows = Number(this.database.prepare(
         'DELETE FROM usage_entry WHERE timestamp_ms < ?',
       ).run(cutoffs.requestMs).changes);
@@ -784,16 +874,26 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
   }
 
   async reset(): Promise<void> {
+    while (this.pendingCommit) await this.pendingCommit.catch(() => {});
     this.assertOpen();
     this.transaction(() => {
       this.database.prepare('DELETE FROM usage_source').run();
-      this.database.exec('DELETE FROM usage_identity;');
+      this.database.exec('DELETE FROM usage_alias; DELETE FROM usage_execution; DELETE FROM codex_speed;');
     });
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.pendingCommit) await this.pendingCommit.catch(() => {});
+    if (this.writer) {
+      const worker = this.writer;
+      await new Promise<void>(resolve => {
+        worker.ref();
+        worker.once('exit', () => resolve());
+        worker.postMessage(null);
+      });
+    }
     this.database.close();
   }
 
@@ -801,6 +901,9 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
     const row = this.database.prepare('PRAGMA user_version').get() as { user_version: number };
     let version = row.user_version;
     if (version === USAGE_INDEX_SCHEMA_VERSION) return;
+    if (version > 0 && version < 8 && this.databasePath !== ':memory:') {
+      snapshotBeforeUpgrade(this.database, this.databasePath, version);
+    }
     if (version === 4 || version === 5) {
       this.transaction(() => {
         if (version === 4) this.database.exec(EXECUTION_TABLES_SQL);
@@ -811,7 +914,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         }>;
         const update = this.database.prepare('UPDATE usage_source SET checkpoint_json=?, provider_metadata_json=? WHERE source_id=?');
         for (const row of rows) {
-          const checkpoint = JSON.parse(row.checkpoint_json);
+          const checkpoint = JSON.parse(unpackState(row.checkpoint_json));
           if (typeof checkpoint.resumeState === 'string') {
             try {
               const previous = JSON.parse(checkpoint.resumeState);
@@ -834,6 +937,10 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         this.database.exec('ALTER TABLE usage_entry ADD COLUMN speed TEXT');
         this.database.exec('PRAGMA user_version = 7');
       });
+      version = 7;
+    }
+    if (version === 7) {
+      this.transaction(() => migrateStorage(this.database));
       return;
     }
 
@@ -921,8 +1028,9 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         ) STRICT;
 
         ${EXECUTION_TABLES_SQL}
-        PRAGMA user_version = ${USAGE_INDEX_SCHEMA_VERSION};
+        PRAGMA user_version = 7;
       `);
+      migrateStorage(this.database);
     });
   }
 
@@ -1000,8 +1108,9 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         DROP TABLE usage_source_v3;
 
         ${EXECUTION_TABLES_SQL}
-        PRAGMA user_version = ${USAGE_INDEX_SCHEMA_VERSION};
+        PRAGMA user_version = 7;
       `);
+      migrateStorage(this.database);
     });
   }
 
@@ -1042,26 +1151,38 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
   private assertOpen(): void {
     if (this.closed) throw new Error('SqliteUsageIndexStorage is closed');
   }
-
-  private addEntryProjectionRow(builder: UsageEntryProjectionBuilder, row: EntryProjectionRow): void {
-    if (!isProviderId(row.provider)) throw new Error(`Invalid provider ${row.provider} in UsageIndex entry`);
-    builder.add({
-      timestampMs: row.timestamp_ms,
-      provider: row.provider,
-      model: row.model,
-      speed: row.speed ?? undefined,
-      inputTokens: row.input_tokens,
-      outputTokens: row.output_tokens,
-      cacheCreationTokens: row.cache_creation_tokens,
-      cacheReadTokens: row.cache_read_tokens,
-      costUSD: row.cost_usd,
-      cacheSavingsUSD: row.cache_savings_usd,
-    });
-  }
 }
 
 export function usageIndexSchemaVersion(): number {
   return USAGE_INDEX_SCHEMA_VERSION;
+}
+
+// Do not block Electron's event loop on the one-time backup and schema conversion.
+export async function prepareUsageIndex(file: string): Promise<void> {
+  if (!isMainThread || !fs.existsSync(file)) return;
+  const probe = new DatabaseSync(file,{readOnly:true});
+  try {
+    const version = Number(probe.prepare('PRAGMA user_version').get()!.user_version);
+    if (version === 0 || version >= USAGE_INDEX_SCHEMA_VERSION) return;
+  } finally { probe.close(); }
+  await new Promise<void>((resolve,reject) => {
+    const worker = new Worker(__filename,{workerData:{kind:'usage-migration',databasePath:file}});
+    worker.once('error',reject);
+    worker.once('exit',code=>code ? reject(new Error('Migration exited with code '+code)) : resolve());
+  });
+}
+
+if (!isMainThread && workerData?.kind === 'usage-migration') {
+  void new SqliteUsageIndexStorage(workerData.databasePath).close();
+}
+
+if (!isMainThread && workerData?.kind === 'usage-source-commit') {
+  const storage = new SqliteUsageIndexStorage(workerData.databasePath);
+  parentPort!.on('message', async (commit: UsageSourceCommit | null) => {
+    if (!commit) { await storage.close(); parentPort!.close(); return; }
+    try { await storage.commitSource(commit); parentPort!.postMessage(null); }
+    catch (error) { parentPort!.postMessage(error); }
+  });
 }
 
 /** Shared transactional bucket updater for ingestion and certified historical corrections. */

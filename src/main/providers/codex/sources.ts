@@ -32,6 +32,11 @@ function readSubdirs(dir: string): string[] {
   }
 }
 
+function hasArchive(dir: string) {
+  try { return fs.readdirSync(dir).some(isCodexArchive); }
+  catch { return false; }
+}
+
 export function listRecentCodexSources(_ctx: ProviderContext, limit: number): ProviderSourceList {
   const files: string[] = [];
   const targetCount = limit + 1;
@@ -59,8 +64,11 @@ export function listRecentCodexSources(_ctx: ProviderContext, limit: number): Pr
     files.push(...recentFiles.map(entry => entry.filePath));
   }
 
-  const truncated = files.length > limit;
-  if (truncated) files.length = limit;
+  // Recent discovery visits only live sessions. An existing archive still
+  // needs a full pass even when the live set fits under the recent limit.
+  const truncated = files.length > limit || dayDirs.some(({dir}) => hasArchive(dir))
+    || CODEX_USAGE_DIRS.slice(1).some(root => listJsonlFiles(root, 1, false, true).length > 0);
+  if (files.length > limit) files.length = limit;
   return { sources: files.map(sourceFromFile), truncated };
 }
 
@@ -135,7 +143,7 @@ export function readCodexSourceCwd(source: ProviderSource): string | null {
 }
 
 export function codexWatchTargets(_ctx: ProviderContext, mode: 'recent' | 'wide'): string[] {
-  if (mode !== 'wide') return [];
+  if (mode === 'recent') return [CODEX_SESSIONS_DIR.replace(/\\/g, '/') + '/**/*.jsonl{,.zst}'];
   return CODEX_USAGE_DIRS.filter(root => fs.existsSync(root))
     .map(root => root.replace(/\\/g, '/') + '/**/*.jsonl{,.zst}');
 }
