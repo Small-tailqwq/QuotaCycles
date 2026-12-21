@@ -16,6 +16,7 @@ import type {
   UsageSourceScanPlan,
   UsageSourceScanner,
 } from '../../usageIndex';
+import { codexSpeed, turnSpeeds } from './speed';
 import { codexQuotaEntries } from './quota';
 import { codexUsageDecision, newCodexAccountingState, type CodexAccountingState } from './accounting';
 import { beginFileScan, checkpointFingerprint, usageTimestamp } from '../shared/fileCheckpoint';
@@ -33,6 +34,7 @@ interface CodexSessionPayload extends Record<string, unknown> {
 }
 
 export interface CodexUsageIndexScannerOptions {
+  logsPath?: string;
   now?: () => number;
   onPayloadBytesRead?: (byteCount: number) => void;
   onValidationBytesRead?: (byteCount: number) => void;
@@ -78,6 +80,8 @@ function parseRateLimits(
 ): SessionSnapshot['codexRateLimits'] {
   const rateLimits = payload.rate_limits as Record<string, unknown> | undefined;
   if (!rateLimits) return undefined;
+  // A review-specific window must not replace the account quota.
+  if (typeof rateLimits.limit_id === 'string' && /^(?:auto|code)[_-]?review$/i.test(rateLimits.limit_id)) return undefined;
   const windows: Array<{ durationMs: number; usedPct: number; resetsAt: number | null }> = [];
   for (const key of ['primary', 'secondary'] as const) {
     const window = rateLimits[key] as Record<string, unknown> | undefined;
@@ -143,6 +147,9 @@ export function createCodexUsageIndexScanner(
         ? resume.accounting : newCodexAccountingState(start.generation);
       accounting.generation = start.generation;
       const snapshot = resume?.snapshot ? cloneSessionSnapshot(resume.snapshot) : restoredSnapshot(plan.previousSessionProjection);
+      let speeds: ReturnType<typeof turnSpeeds> | undefined;
+      let speedTurn: string = resume?.speedTurn ?? accounting.turnId;
+      let turnTier: string | undefined = resume?.turnTier;
       let rawModel = plan.checkpoint?.rawModel ?? snapshot.rawModel;
       let pending: PendingTurn = resume?.pending ?? newPendingTurn();
       let lastValidTimestampMs = Number(resume?.lastValidTimestampMs) || 0;
@@ -177,6 +184,10 @@ export function createCodexUsageIndexScanner(
         if (typeof payload.cwd === 'string' && isSafeLocalCwd(payload.cwd)) discoveredProjectKeys = projectKeysForCwd(payload.cwd);
         if (object.type === 'session_meta' || object.type === 'turn_context'
           || object.type === 'event_msg' && payload.type === 'task_started') {
+          const nextTurn = typeof payload.turn_id === 'string' ? payload.turn_id : accounting.turnId;
+          if (object.type !== 'turn_context' || nextTurn !== speedTurn) turnTier = undefined;
+          speedTurn = nextTurn;
+          if (typeof payload.service_tier === 'string') turnTier = payload.service_tier;
           rawModel = inferCodexModel(payload) || rawModel;
           return;
         }
@@ -215,7 +226,11 @@ export function createCodexUsageIndexScanner(
           responseChars: pending.responseChars, toolChars: pending.toolChars,
         }, extracted.entry.outputTokens, extracted.reasoningOutputTokens));
         for (const key of TOOL_ACTIVITY_KEYS) breakdown[key] = pending.toolCounts[key];
-        const entry: UsageEntry = { ...extracted.entry, provider: 'codex', requestId: decision.requestId,
+        const turn = typeof payload.turn_id === 'string' ? payload.turn_id : speedTurn;
+        const tier = payload.service_tier ?? (turn === speedTurn ? turnTier : undefined);
+        const speed = tier != null ? codexSpeed(tier) : turn
+          ? (speeds ??= turnSpeeds(accounting.sessionId, options.logsPath)).get(turn) : undefined;
+        const entry: UsageEntry = { ...extracted.entry, provider: 'codex', ...(speed ? { speed } : {}), requestId: decision.requestId,
           identityKey: decision.identityKey, identityOrigin: decision.identityOrigin,
           identityAliases: [decision.observationKey, decision.responseKey].filter((key): key is string => !!key), breakdown };
         const previous = entries.get(entry.requestId);
@@ -246,7 +261,7 @@ export function createCodexUsageIndexScanner(
         checkpoint: { byteOffset: checkpointOffset,
           fingerprint: checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead),
           generation: start.generation, fallbackTimestampMs: start.fallbackTimestampMs,
-          resumeState: JSON.stringify({ version: 2, accounting, snapshot, pending, lastValidTimestampMs }),
+          resumeState: JSON.stringify({ version: 2, accounting, snapshot, pending, speedTurn, turnTier, lastValidTimestampMs }),
           ...(rawModel ? { rawModel } : {}) },
         entries: [...entries.values()], identitySeeds, identityLinks,
         ...(start.rebased ? { rebased: true } : {}),

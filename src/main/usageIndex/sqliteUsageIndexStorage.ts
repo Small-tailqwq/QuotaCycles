@@ -42,7 +42,7 @@ import {
   type UsageBucketKind,
 } from './usageBucketAggregation';
 
-const USAGE_INDEX_SCHEMA_VERSION = 6;
+const USAGE_INDEX_SCHEMA_VERSION = 7;
 const EXECUTION_TABLES_SQL = `
   CREATE TABLE usage_identity (
     provider TEXT NOT NULL, identity_key TEXT NOT NULL, source_id TEXT NOT NULL,
@@ -92,6 +92,7 @@ interface ProjectRow {
 }
 
 interface EntryRow {
+  speed: UsageEntry['speed'] | null;
   source_id: string;
   request_id: string;
   timestamp_ms: number;
@@ -107,6 +108,7 @@ interface EntryRow {
 }
 
 interface EntryProjectionRow {
+  speed: UsageEntry['speed'] | null;
   timestamp_ms: number;
   provider: string;
   model: string;
@@ -202,6 +204,7 @@ function entryFromRow(row: EntryRow): UsageEntry {
     timestampMs: row.timestamp_ms,
     provider: row.provider,
     model: row.model,
+    ...(row.speed ? { speed: row.speed } : {}),
     inputTokens: row.input_tokens,
     outputTokens: row.output_tokens,
     cacheCreationTokens: row.cache_creation_tokens,
@@ -524,8 +527,8 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         INSERT INTO usage_entry (
           source_id, request_id, timestamp_ms, provider, model,
           input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-          cost_usd, cache_savings_usd, breakdown_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          cost_usd, cache_savings_usd, breakdown_json, speed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(source_id, request_id) DO UPDATE SET
           timestamp_ms = excluded.timestamp_ms,
           provider = excluded.provider,
@@ -536,6 +539,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           cache_read_tokens = excluded.cache_read_tokens,
           cost_usd = excluded.cost_usd,
           cache_savings_usd = excluded.cache_savings_usd,
+          speed = COALESCE(excluded.speed, usage_entry.speed),
           breakdown_json = excluded.breakdown_json
       `);
       const selectEntry = this.database.prepare(`
@@ -559,6 +563,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           entry.costUSD,
           entry.cacheSavingsUSD,
           entry.breakdown ? JSON.stringify(entry.breakdown) : null,
+          entry.speed ?? null,
         );
       }
 
@@ -572,7 +577,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
       collectUsageBucketDeltas(bucketDeltas, commit.source.sourceId, entriesToCommit, 1);
       for (const update of crossUpdates) {
         const e = update.entry;
-        insertEntry.run(update.known.sourceId, e.requestId, e.timestampMs, e.provider, e.model, e.inputTokens, e.outputTokens, e.cacheCreationTokens, e.cacheReadTokens, e.costUSD, e.cacheSavingsUSD, e.breakdown ? JSON.stringify(e.breakdown) : null);
+        insertEntry.run(update.known.sourceId, e.requestId, e.timestampMs, e.provider, e.model, e.inputTokens, e.outputTokens, e.cacheCreationTokens, e.cacheReadTokens, e.costUSD, e.cacheSavingsUSD, e.breakdown ? JSON.stringify(e.breakdown) : null, e.speed ?? null);
         collectUsageBucketDeltas(bucketDeltas, update.known.sourceId, [update.previous], -1);
         collectUsageBucketDeltas(bucketDeltas, update.known.sourceId, [e], 1);
         this.database.prepare('UPDATE usage_identity SET fingerprint=? WHERE provider=? AND source_id=? AND request_id=?').run(executionFingerprint(e), e.provider, update.known.sourceId, e.requestId);
@@ -682,6 +687,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
       'e.timestamp_ms',
       'e.provider',
       'e.model',
+      'e.speed',
       'e.input_tokens',
       'e.output_tokens',
       'e.cache_creation_tokens',
@@ -816,6 +822,13 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         this.database.exec('DROP TABLE IF EXISTS usage_history_guard; DROP TABLE IF EXISTS usage_repair_receipt;');
         this.database.exec('PRAGMA user_version = 6');
       });
+      version = 6;
+    }
+    if (version === 6) {
+      this.transaction(() => {
+        this.database.exec('ALTER TABLE usage_entry ADD COLUMN speed TEXT');
+        this.database.exec('PRAGMA user_version = 7');
+      });
       return;
     }
 
@@ -885,6 +898,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           cost_usd REAL NOT NULL,
           cache_savings_usd REAL NOT NULL,
           breakdown_json TEXT,
+          speed TEXT,
           PRIMARY KEY (source_id, request_id)
         ) STRICT;
 
@@ -951,6 +965,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
           cost_usd REAL NOT NULL,
           cache_savings_usd REAL NOT NULL,
           breakdown_json TEXT,
+          speed TEXT,
           PRIMARY KEY (source_id, request_id)
         ) STRICT;
 
@@ -969,7 +984,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
 
         INSERT INTO usage_source SELECT * FROM usage_source_v3;
         INSERT INTO usage_source_project SELECT * FROM usage_source_project_v3;
-        INSERT INTO usage_entry SELECT * FROM usage_entry_v3;
+        INSERT INTO usage_entry SELECT *, NULL FROM usage_entry_v3;
         INSERT INTO usage_bucket SELECT * FROM usage_bucket_v3;
         INSERT INTO usage_session_hot SELECT * FROM usage_session_hot_v3;
 
@@ -1029,6 +1044,7 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
       timestampMs: row.timestamp_ms,
       provider: row.provider,
       model: row.model,
+      speed: row.speed ?? undefined,
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
       cacheCreationTokens: row.cache_creation_tokens,

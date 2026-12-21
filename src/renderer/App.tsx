@@ -570,6 +570,7 @@ export default function App() {
   const [state, setState] = useState<AppState>(DEFAULT_STATE);
   const [view, setView] = useState<View>('main');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('dark');
+  const [stateReceived,setStateReceived]=useState(false);
   const [bootFallbackVisible, setBootFallbackVisible] = useState(false);
   const [bootFallbackMessage, setBootFallbackMessage] = useState(() => t('app.bootFallback.messageInitial'));
   const scrollingRef = useRef(false);
@@ -585,6 +586,7 @@ export default function App() {
 
   const commitState = useCallback((next: AppState) => {
     setState(prev => stabilizeAppState(prev, normalizeState(next)));
+    setStateReceived(true);
   }, []);
 
   const applyState = useCallback((next: AppState) => {
@@ -720,7 +722,7 @@ export default function App() {
       revealRoot();
       return;
     }
-    if (state.initialRefreshComplete) {
+    if (stateReceived || state.initialRefreshComplete) {
       setBootFallbackVisible(false);
       revealRoot();
       return;
@@ -731,7 +733,7 @@ export default function App() {
       revealRoot();
     }, BOOT_FALLBACK_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [isWidget, state.initialRefreshComplete, revealRoot, t]);
+  }, [isWidget, stateReceived, state.initialRefreshComplete, revealRoot, t]);
 
   async function handleSaveSettings(partial: Partial<AppSettings>) {
     const updated = await window.wmt.setSettings(partial);
@@ -770,7 +772,7 @@ export default function App() {
     );
   }
 
-  if (bootFallbackVisible && !state.initialRefreshComplete && view === 'main') {
+  if (bootFallbackVisible && !stateReceived && !state.initialRefreshComplete && view === 'main') {
     return (
       <ThemeProvider value={theme}>
         <RenderErrorBoundary label="Startup Recovery" fill>

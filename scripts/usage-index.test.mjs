@@ -1254,11 +1254,11 @@ test('SQLite schema v1 migrates in place and backfills aggregate buckets', () =>
   database.close();
 
   const storage = new SqliteUsageIndexStorage(dbPath);
-  assert.equal(usageIndexSchemaVersion(), 6);
+  assert.equal(usageIndexSchemaVersion(), 7);
   storage.close();
 
   const migrated = new DatabaseSync(dbPath);
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 6);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 7);
   const providerTables = migrated.prepare(`
     SELECT sql FROM sqlite_master
     WHERE type = 'table' AND name IN ('usage_source', 'usage_entry', 'usage_bucket', 'usage_session_hot')
@@ -1333,4 +1333,39 @@ test('parser upgrade invalidates historical readiness until the upgrade queue co
  assert.equal((await index.queryUsage({grain:'month'})).coverage.state,'incomplete');
  await index.refreshSource(upgraded,{scan:async()=>batch(1,[])});
  assert.equal((await index.queryUsage({grain:'month'})).coverage.state,'complete');await index.close();
+});
+
+test('Codex tier joins by thread and turn, survives log rotation and SQLite reopen', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-speed-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const logsPath = path.join(dir, 'logs_2.sqlite');
+  const logs = new DatabaseSync(logsPath);
+  logs.exec('CREATE TABLE logs(thread_id TEXT,target TEXT,feedback_log_body TEXT)');
+  for (const [thread, turn, tier] of [['other','a','default'], ['s','a','priority'], ['s','b','ultrafast'],
+    ['s','c','default'], ['s','d','priority'], ['s','d','default']]) {
+    logs.prepare("INSERT INTO logs VALUES (?, 'feedback_tags', ?)").run(thread,
+      'run{turn.id="'+turn+'"}: tags_json='+JSON.stringify({'feature.fast_mode':'true',service_tier:tier}));
+  }
+  logs.close();
+  const file = path.join(dir,'test.jsonl');
+  const now = Date.now();
+  const lines = [codexLine('session_meta',new Date(now).toISOString(),{id:'s',model:'gpt-6.2-sol'})];
+  for (const [i,turn_id] of ['a','b','c','d','e','f','g'].entries()) {
+    const stamp = new Date(now+i).toISOString();
+    if (i < 5) lines.push(codexLine('event_msg',stamp,{type:'task_started',turn_id}));
+    else lines.push(codexLine('turn_context',stamp,{turn_id,service_tier:i===5?'fast':undefined}));
+    lines.push(codexTokenLine(stamp,100+i,40,20));
+  }
+  fs.writeFileSync(file,lines.join('\n')+'\n');
+  const db = path.join(dir,'index.sqlite');
+  const index = new DefaultUsageIndex(new SqliteUsageIndexStorage(db),()=>now);
+  await index.refreshSource(source('codex:s','v1',fs.statSync(file).size),createCodexUsageIndexScanner(file,{logsPath}));
+  await index.close();
+  fs.unlinkSync(logsPath);
+  const reopened = new SqliteUsageIndexStorage(db);
+  try {
+    const data = await reopened.queryEntryProjection({});
+    const speeds = Array.from(data.timestampMs,(ts,i)=>[ts,data.speeds?.[i]]).sort((a,b)=>a[0]-b[0]);
+    assert.deepEqual(speeds.map(x=>x[1]),['Fast','Ultrafast','Standard',undefined,undefined,'Fast',undefined]);
+  } finally { await reopened.close(); }
 });

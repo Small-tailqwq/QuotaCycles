@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFileSync,writeFileSync } from 'node:fs';
 import esbuild from 'esbuild';
 import { mkdirSync, copyFileSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
@@ -40,9 +42,9 @@ for (const pkg of ['noto-sans', 'noto-sans-kr', 'noto-sans-jp', 'jetbrains-mono'
 }
 
 // HTML 복사
-copyFileSync(
-  join(root, 'src', 'renderer', 'index.html'),
-  join(root, 'dist', 'renderer', 'index.html')
-);
+const html = readFileSync(join(root,'src','renderer','index.html'),'utf8').replace(/\r\n/g,'\n');
+const startup = html.match(/<script id="startup">([\s\S]*?)<\/script>/)[1];
+const hash = createHash('sha256').update(startup).digest('base64');
+writeFileSync(join(root,'dist','renderer','index.html'),html.replace('STARTUP_HASH',hash));
 
 console.log('렌더러 빌드 완료');

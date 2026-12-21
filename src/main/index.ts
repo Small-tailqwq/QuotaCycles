@@ -79,7 +79,7 @@ async function openClaudeLoginFlow(): Promise<ClaudeLoginLaunchResult> {
     title: nativeText('Claude Code login required', 'Claude Code のログインが必要です', '需要登录 Claude Code'),
     message: result.reason === 'claude-not-found'
       ? nativeText('Claude Code was not found on this computer.', 'このコンピューターに Claude Code が見つかりません。', '此电脑上未找到 Claude Code。')
-      : nativeText('WhereMyTokens could not open the Claude Code login terminal.', 'WhereMyTokens は Claude Code のログイン用ターミナルを開けませんでした。', 'WhereMyTokens 无法打开 Claude Code 登录终端。'),
+      : nativeText('QuotaCycles could not open the Claude Code login terminal.', 'QuotaCycles は Claude Code のログイン用ターミナルを開けませんでした。', 'QuotaCycles 无法打开 Claude Code 登录终端。'),
     detail: nativeText('Run this official command in a terminal: claude auth login', 'ターミナルで次の公式コマンドを実行してください: claude auth login', '请在终端中运行此官方命令：claude auth login'),
     buttons: result.reason === 'claude-not-found'
       ? [commandButton, openGuideButton, cancelButton]
@@ -111,12 +111,12 @@ function updateClaudeLoginNotice(state: AppState): void {
   claudeLoginNoticeActive = true;
   const title = nativeText('Claude Code login required', 'Claude Code のログインが必要です', '需要登录 Claude Code');
   const body = nativeText(
-    'Click to open the official Claude Code login. WhereMyTokens will not refresh or modify credentials.',
-    'クリックして公式 Claude Code ログインを開きます。WhereMyTokens は認証情報を更新しません。',
-    '点击以打开 Claude Code 官方登录流程。WhereMyTokens 不会刷新或修改凭据。',
+    'Click to open the official Claude Code login. QuotaCycles will not refresh or modify credentials.',
+    'クリックして公式 Claude Code ログインを開きます。QuotaCycles は認証情報を更新しません。',
+    '点击以打开 Claude Code 官方登录流程。QuotaCycles 不会刷新或修改凭据。',
   );
   addNotification('alert', title, body);
-  const notification = new Notification({ title: `WhereMyTokens - ${title}`, body, silent: false });
+  const notification = new Notification({ title: `QuotaCycles - ${title}`, body, silent: false });
   notification.on('click', () => { void openClaudeLoginFlow(); });
   notification.show();
 }
@@ -146,7 +146,7 @@ const taskbarQuotaHelper = createTaskbarQuotaHelperManager({
     } catch { /* 알림 기록 실패가 화면 상태 갱신을 막지 않게 한다. */ }
     try {
       if (Notification.isSupported()) {
-        new Notification({ title: `WhereMyTokens ${disabledTitle}`, body: disabledBody }).show();
+        new Notification({ title: `QuotaCycles ${disabledTitle}`, body: disabledBody }).show();
       }
     } catch { /* 알림 표시 실패는 설정 복구 흐름을 막지 않는다. */ }
     try {
@@ -227,7 +227,7 @@ function rebuildTrayMenu() {
     : nativeText('Show Widget', 'ウィジェットを表示', '显示小组件');
   const widgetAction = settings.compactWidgetEnabled && widgetVisible ? hideCompactWidget : showCompactWidget;
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: nativeText('Open QuotaCycles', 'WhereMyTokens を開く', '打开 QuotaCycles'), click: () => showPopup() },
+    { label: nativeText('Open QuotaCycles', 'QuotaCycles を開く', '打开 QuotaCycles'), click: () => showPopup() },
     { type: 'separator' },
     { label: widgetLabel, click: widgetAction },
     { label: nativeText('Settings', '設定', '设置'), click: () => showPopup('settings') },
@@ -240,7 +240,7 @@ function createTray(): Tray {
   const iconPath = path.join(__dirname, '../../assets/icon.ico');
   const icon = nativeImage.createFromPath(iconPath);
   const t = new Tray(icon);
-  t.setToolTip('WhereMyTokens');
+  t.setToolTip('QuotaCycles');
   t.on('click', () => {
     if (popupWindow?.isVisible()) popupWindow.hide();
     else showPopup();
@@ -737,7 +737,7 @@ function updateTray(state: AppState) {
     ? `NT$${(c * (settings.usdToTwd ?? 32)).toFixed(2)}`
     : `$${c.toFixed(2)}`;
   const todayLabel = nativeText('Today', '今日', '今日');
-  const tooltip = `WhereMyTokens  |  ${todayLabel} ${t.toLocaleString()} tok  ${costStr}`;
+  const tooltip = `QuotaCycles  |  ${todayLabel} ${t.toLocaleString()} tok  ${costStr}`;
   if (tooltip !== lastTrayTooltip) {
     tray.setToolTip(tooltip);
     lastTrayTooltip = tooltip;

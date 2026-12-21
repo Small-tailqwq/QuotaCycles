@@ -1,4 +1,8 @@
+export type CodexSpeed = 'Standard' | 'Fast' | 'Ultrafast';
+
 export interface CycleModel {
+  speed?: CodexSpeed;
+  business?: boolean;
   model: string;
   input?: number;
   cached?: number;

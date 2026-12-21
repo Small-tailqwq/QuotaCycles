@@ -605,21 +605,14 @@ test('Antigravity quota pace setting triggers quota refresh on save', () => {
   assert.match(source, /force: true/);
 });
 
-test('README release blocks stay compact and screenshots are full width', () => {
-  const readmes = [
-    'README.md',
-    'README.ko.md',
-    'README.ja.md',
-    'README.zh-CN.md',
-    'README.es.md',
-  ];
-  const packageJson = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
-  // The ja fork tags its builds as `<upstream-version>-ja.<n>` (e.g. 1.20.1-ja.1); the
-  // README changelog tracks the upstream feature/fix history it was built from, not a
-  // separate per-locale-build version, so compare against the base X.Y.Z only.
-  const baseVersion = packageJson.version.split('-')[0];
-  const currentVersion = `v${baseVersion}`;
-
+test('QuotaCycles credits the source and links Windows downloads', () => {
+  const text=fs.readFileSync('README.md','utf8');
+  assert.match(text,/github.com\/jeongwookie\/WhereMyTokens/);
+  assert.match(text,/github.com\/Small-tailqwq\/QuotaCycles\/releases/);
+});
+test('archived upstream README release blocks stay compact and screenshots are full width', () => {
+  const readmes = ['docs/UPSTREAM.md','README.ko.md','README.ja.md','README.zh-CN.md','README.es.md'];
+  const currentVersion = 'v1.26.0';
   for (const file of readmes) {
     const source = fs.readFileSync(path.resolve(file), 'utf8');
     const releaseRows = source.match(/^\| \*\*\[v\d+\.\d+\.\d+\]/gm) ?? [];

@@ -16,7 +16,25 @@ test('historical usage, mixed models, unsupported and small samples',()=>{
  assert.ok(Math.abs(v.used-620)<1e-8);
  assert.equal(creditSummary([m],3).full,null);
  assert.equal(creditSummary([m],88,false).full,null);
- assert.equal(creditSummary([m,{model:'unknown'}],15),null);
+ assert.equal(creditSummary([{model:'unknown'}],15),null);
+ for(const model of ['autoreview','gpt-6.3-astra-autoreview','unknown']){
+   const mixed=creditSummary([{model,input:1000000,cached:10000,output:2},m],16);
+   assert.deepEqual(mixed.missing,[model]);
+   for(const k of ['used','cache','share','full','remaining'])assert.equal(mixed[k],v[k]);
+ }
+ assert.equal(creditSummary([m,{...m,output:NaN}],16).used,v.used);
  const s={model:'gpt-6.2-sol',input:1000000,cached:1000000,output:1000000};
  assert.equal(creditSummary([m,s],100).used,v.used+302.5);
+});
+
+test('included credits weight input, cache and output by requested speed',()=>{
+ const m={model:'gpt-6.2-sol',input:1e6,cached:1e6,output:1e6};
+ const fast={...m,speed:'Fast'}, ultra={...m,speed:'Ultrafast'};
+ const v=creditSummary([m,fast,ultra],50);
+ assert.equal(v.used,302.5*9);
+ assert.equal(v.cache,2.5*9);
+ assert.equal(v.full,v.used*2);
+ assert.equal(creditSummary([{...ultra,model:'gpt-6.1-sol'}],10).used,302.5*8);
+ assert.equal(creditSummary([{...ultra,model:'gpt-6.3-astra'}],10),null);
+ assert.equal(creditSummary([{...fast,business:true}],10).used,302.5);
 });

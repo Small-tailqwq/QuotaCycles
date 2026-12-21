@@ -436,6 +436,7 @@ export class StateManager {
   private summaries = new Map<string, FileUsageSummary>();
   private state: AppState;
   private fastTimer: NodeJS.Timeout | null = null;
+  private codexPollTimer: NodeJS.Timeout | null = null;
   private heavyTimer: NodeJS.Timeout | null = null;
   private quotaRefreshTimer: NodeJS.Timeout | null = null;
   private watcher: chokidar.FSWatcher | null = null;
@@ -1046,6 +1047,7 @@ export class StateManager {
     this.startTimers();
     this.startWatcher();
     this.startDebugMemTimer();
+    this.codexPollTimer = setInterval(() => this.pollCodexFiles(), 10_000);
 
     this.quotaRefreshTimer = setInterval(() => {
       void this.refreshProviderQuotas(this.getSettings(), false).catch(() => {});
@@ -1053,6 +1055,7 @@ export class StateManager {
   }
 
   stop() {
+    if (this.codexPollTimer) clearInterval(this.codexPollTimer);
     if (this.fastTimer) clearInterval(this.fastTimer);
     if (this.heavyTimer) clearInterval(this.heavyTimer);
     if (this.quotaRefreshTimer) clearInterval(this.quotaRefreshTimer);
@@ -2015,6 +2018,28 @@ export class StateManager {
         ? 'session-count-spike'
         : undefined,
     };
+  }
+
+  // Windows can delay change notifications while a rollout stays open. Check
+  // bounded recent and active paths so rotated feedback tags are captured in time.
+  private pollCodexFiles(): void {
+    const settings = this.getSettings();
+    const codex = this.sourceBackedProviders(settings).find(p => p.id === 'codex');
+    if (!codex) return;
+    const limit = StateManager.HIDDEN_CODEX_WATCH_LIMIT;
+    const files = new Set(this.collectTrackedSessionFiles('codex', limit));
+    for (const source of codex.listRecentSources(this.providerContext({ settings }), limit).sources) {
+      files.add(normalizeFileKey(source.filePath));
+    }
+    const changedFiles = new Set<string>();
+    for (const file of files) {
+      try {
+        const { size, mtimeMs } = fs.statSync(file);
+        const previous = this.getSummary(file);
+        if (previous?.size !== size || previous.mtimeMs !== mtimeMs) changedFiles.add(file);
+      } catch { /* The session may have been archived. */ }
+    }
+    if (changedFiles.size) void this.requestRefresh({ mode: 'fast', reason: 'timer', changedFiles });
   }
 
   private debouncedFastRefresh(filePath?: string) {

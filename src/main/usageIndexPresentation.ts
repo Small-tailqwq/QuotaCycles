@@ -262,9 +262,13 @@ export function computeUsageFromUsageIndex(
         const stats = entryStats.get(target.entryKey) ?? emptyWindow();
         addMetrics(stats, metrics);
         const models = stats.cycleModels ??= [];
-        let row = models.find(m=>m.model===model);
-        if (!row) { row={model,tokens:0,cost:0}; models.push(row); }
-        if(provider==='codex') addCodexCounts(row,metrics);
+        const speed = provider === 'codex' ? entries.speeds?.[index] : undefined;
+        let row = models.find(m=>m.model===model && m.speed===speed);
+        if (!row) { row={model,...(speed ? {speed} : {}),tokens:0,cost:0}; models.push(row); }
+        if (provider === 'codex') {
+          if (speed && /business|team/i.test(providerQuotas.codex?.planName ?? '')) row.business = true;
+          addCodexCounts(row, metrics);
+        }
         row.tokens += metrics.totalTokens;
         row.cost += metrics.costUSD;
         entryStats.set(target.entryKey, stats);

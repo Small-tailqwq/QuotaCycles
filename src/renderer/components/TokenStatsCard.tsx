@@ -256,7 +256,7 @@ function TokenStatsCard({
   const breakdownTokens = stats.inputTokens + stats.outputTokens + stats.cacheCreationTokens + stats.cacheReadTokens;
 
   const family = provider.replace(/ models$/i,'').replace(/Claude and GPT/i,'Claude/GPT');
-  const displayTitle = isAg ? 'Antigravity · '+family+' '+(quotaEntry.period==='7d'?'周':quotaEntry.period==='5h'?'5h':period) : `${provider} ${period}`;
+  const displayTitle = quotaEntry.key.startsWith('antigravity.summary.') ? 'Antigravity · '+family+' '+(quotaEntry.period==='7d'?'周':quotaEntry.period==='5h'?'5h':period) : `${provider} ${period}`;
   const displayTitleTooltip = accountTooltip ? `${displayTitle} · ${accountTooltip}` : displayTitle;
   const displayLimitSourceLabel = pendingLimit ? (pendingLimitLabel ?? t('tokenStatsCard.syncing')) : limitSourceLabel;
   const displayLimitSourceTitle = pendingLimitTitle ?? limitSourceTitle ?? displayLimitSourceLabel ?? '';
@@ -292,9 +292,10 @@ function TokenStatsCard({
         padding: '8px 12px 8px',
         background: C.bgCard,
       }}>
+        {isAg && <div style={{fontSize:10,color:C.textDim}}>Antigravity</div>}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 2 }}>
-          <span title={displayTitleTooltip} style={{ whiteSpace: isAg ? 'normal' : 'nowrap', fontSize: 10, fontWeight: 700, color: C.textMuted, textTransform: isAg?'none':'uppercase', letterSpacing: isAg?0:1, minWidth: 0, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {isAg ? <><span style={{display:'block',color:C.textDim}}>Antigravity</span>{family} {quotaEntry.period==='7d'?'周':quotaEntry.period==='5h'?'5h':period}</> : displayTitle}
+          <span title={displayTitleTooltip} style={{ whiteSpace: 'nowrap', fontSize: 10, fontWeight: 700, color: C.textMuted, textTransform: isAg?'none':'uppercase', letterSpacing: isAg?0:1, minWidth: 0, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {quotaEntry.key.startsWith('antigravity.summary.') ? displayTitle.replace('Antigravity · ','') : displayTitle}
             {!displayLimitSourceLabel && apiConnected === false && barPct > 0 && (
               <span style={{ opacity: 0.6, fontWeight: 400, marginLeft: 4 }}>{t('tokenStatsCard.cachedSuffix')}</span>
             )}
@@ -349,13 +350,16 @@ function TokenStatsCard({
           )}
         </div>
 
-        {codex && <div style={rowStyle} title="按标准 API 美元价格和官方 Standard Credits 费率分别估算。扣除可估算的 Skydive 占比后，已用满 5% 再反推整期。">
+        {codex && <div style={rowStyle} title="API 美元按标准价估算。Credits 按套餐内费率和请求速度估算，速度未知按 Standard 计算。扣除可估算的 Skydive 占比后，已用满 5% 再反推整期。">
           <span/><span>API 美元</span><span>Credits</span>
           <span>Codex 已用</span><span>{'$'+num(stats.costUSD)}</span><span>{cr?num(cr.used):'—'}</span>
           <span style={{color:C.accent}}>{quotaEntry.period==='7d'?'整周':'全期'}{quotaEntry.cycle?.includes('暂估')?'暂估':'估算'}</span>
           <b style={{color:C.accent}}>{fullUSD?'$'+num(fullUSD):'采样中'}</b>
           <b style={{color:C.accent}}>{cr?.full?num(cr.full):cr?'采样中':'—'}</b>
           {fullUSD!=null && <><span>剩余</span><span>{'$'+num(fullUSD*(1-barPct/100))}</span><span>{cr?.full!=null?num(cr.full*(1-barPct/100)):'—'}</span></>}
+        </div>}
+        {codex && !!cr?.missing.length && <div title={cr.missing.join(', ')} style={{fontSize:10,lineHeight:1.4,color:C.textDim,marginBottom:6,overflowWrap:'anywhere'}}>
+          Credits 仅计已知费率，未计入 {cr.missing.join('、')}
         </div>}
         {sky && <div style={{fontSize:10,color:C.textDim,marginBottom:6,display:'flex',gap:4,flexWrap:'wrap',justifyContent:'space-between'}} title="按本机活动时间估算，静默监听可能未记录。">
           <b>Skydive</b><span>{sky.covered?skyDuration(sky.seconds):'暂无记录'}{sky.share!=null?' · 约 '+sky.share.toFixed(2)+'%':''}</span>

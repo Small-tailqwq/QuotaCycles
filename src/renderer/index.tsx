@@ -38,4 +38,6 @@ window.wmt.isDebugInstrumentationEnabled().then((enabled) => {
 
 const el = document.getElementById('root');
 if (!el) throw new Error('root not found');
-createRoot(el).render(<App />);
+createRoot(el, {
+  onUncaughtError: () => window.dispatchEvent(new Event('quota-render-failed')),
+}).render(<App />);

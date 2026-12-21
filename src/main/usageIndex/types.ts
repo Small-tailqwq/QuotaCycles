@@ -44,6 +44,7 @@ export interface UsageSourceCheckpoint {
 }
 
 export interface UsageEntry {
+  speed?: import('../../shared/cycleReport').CodexSpeed;
   /** Provider execution identity, independent of physical source and presentation time. */
   identityKey?: string;
   identityAliases?: readonly string[];
@@ -62,6 +63,7 @@ export interface UsageEntry {
 }
 
 export interface UsageEntryProjection {
+  speeds?: Array<UsageEntry['speed']>;
   count: number;
   providers: ProviderId[];
   models: string[];

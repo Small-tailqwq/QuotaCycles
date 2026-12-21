@@ -8,6 +8,7 @@ type ProjectionEntryInput = Pick<
   | 'timestampMs'
   | 'provider'
   | 'model'
+  | 'speed'
   | 'inputTokens'
   | 'outputTokens'
   | 'cacheCreationTokens'
@@ -69,6 +70,7 @@ export class UsageEntryProjectionBuilder {
   private readonly providers: ProviderId[] = [];
   private readonly providerIndexesByName = new Map<ProviderId, number>();
   private readonly models: string[] = [];
+  private readonly speeds: Array<UsageEntry['speed']> = [];
   private readonly modelIndexesByName = new Map<string, number>();
   private providerIndexes: Uint32Array<ArrayBufferLike>;
   private timestampMs: Float64Array<ArrayBufferLike>;
@@ -98,6 +100,7 @@ export class UsageEntryProjectionBuilder {
     const index = this.count;
     this.providerIndexes[index] = this.providerIndex(entry.provider);
     this.timestampMs[index] = entry.timestampMs;
+    if (entry.speed) this.speeds[index] = entry.speed;
     this.modelIndexes[index] = this.modelIndex(entry.model);
     this.inputTokens[index] = entry.inputTokens;
     this.outputTokens[index] = entry.outputTokens;
@@ -112,6 +115,7 @@ export class UsageEntryProjectionBuilder {
     if (this.count === 0) return emptyUsageEntryProjection();
     return {
       count: this.count,
+      ...(this.speeds.length ? { speeds: this.speeds } : {}),
       providers: [...this.providers],
       models: [...this.models],
       providerIndexes: trimUint32(this.providerIndexes, this.count),

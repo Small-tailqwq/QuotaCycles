@@ -77,6 +77,9 @@ export default function CycleDetails({data=[]}:{data?:CycleReport[]}) {
           <div style={{fontSize:10,color:C.textDim}}>{sky.state==='ambiguous'?'发现多个本地账户，暂停修正。':sky.state==='unavailable'?'本机记录暂不可用，仅保留已有样本。':!sky.covered?'本机记录未覆盖该期。':sky.minutesPerWeek==null?'该套餐不适用当前折算。':'按本机活动间隔估时，静默监听可能漏记。'}</div>
         </div>}
         {codex && <div style={{marginTop:9,color:C.textDim,fontSize:11}}>
+          {cr && cr.missing.length>0 && <div style={{color:C.textDim,marginBottom:5,overflowWrap:'anywhere'}}>
+            Credits 和缓存占比仅按已知费率统计，未计入 {cr.missing.join('、')}。
+          </div>}
           {cr ? <>
             <div style={{display:'flex',justifyContent:'space-between'}}>
               <span>缓存读取占 Credits</span><b style={{color:C.accent}}>{cr.share==null?'—':cr.share.toFixed(2)+'%'}</b>
@@ -87,19 +90,23 @@ export default function CycleDetails({data=[]}:{data?:CycleReport[]}) {
           </> : '缺少模型费率或用量明细，无法折算 Credits'}
         </div>}
         <div style={{...line,color:C.textMuted,marginTop:5}}><span>模型</span><span style={{textAlign:'right'}}>Token</span><span style={{textAlign:'right'}}>{codex?'API 美元':'已用美元'}</span>{codex && <span style={{textAlign:'right'}}>Credits</span>}</div>
-        {models.map(m=><div key={m.model} style={{...line,borderTop:'1px solid '+C.border}}>
-          <span style={{overflowWrap:'anywhere'}}>{m.model}</span>
+        {models.map(m=>{
+          const credits = codex ? modelCredits(m) : null;
+          return <div key={m.model+'-'+m.speed} style={{...line,borderTop:'1px solid '+C.border}}>
+          <span style={{overflowWrap:'anywhere'}}>{m.model}
+            {codex && <small style={{display:'block',color:C.textMuted}}>{m.speed ?? '速度未知'}{credits && ' · '+credits.multiplier+'×'}</small>}
+          </span>
           <span style={{textAlign:'right'}}>{count(m.tokens)}</span>
           <span style={{textAlign:'right'}}>{money(m.cost)}</span>
-          {codex && <span style={{textAlign:'right'}} title={m.cached==null?undefined:'缓存读取 '+count(m.cached)+' Token'}>{modelCredits(m)?units(modelCredits(m)!.used):'—'}</span>}
-        </div>)}
+          {codex && <span style={{textAlign:'right'}} title={m.cached==null?undefined:'缓存读取 '+count(m.cached)+' Token'}>{credits?units(credits.used):'未计入'}</span>}
+        </div>})}
         <div style={{...line,color:C.text,fontWeight:700,borderTop:'1px solid '+C.border}}>
           <span>合计</span><span style={{textAlign:'right'}}>{count(tokens)}</span><span style={{textAlign:'right'}}>{money(cost)}</span>
-          {codex && <span style={{textAlign:'right'}}>{cr?units(cr.used):'—'}</span>}
+          {codex && <span style={{textAlign:'right'}}>{cr?(cr.missing.length?'小计 ':'')+units(cr.used):'—'}</span>}
         </div>
         <div style={{fontSize:10,color:C.textMuted,lineHeight:1.6}}>
           {r.partial?'记录不全 · ':''}{r.source==='replay'?'本机日志回放':'本机采样'} · {stamp(r.asOf)}<br/>
-          {codex?'含缓存 Token。按当前官方 Standard 费率估算 Credits，未计加速倍率。':'含缓存 Token，按标准 API 价格折算。'}有效用量达到 5% 后估算整期。
+          {codex?'含缓存 Token。Credits 按套餐内费率和请求速度估算，速度未知按 Standard 计算。':'含缓存 Token，按标准 API 价格折算。'}有效用量达到 5% 后估算整期。
         </div>
       </div>)}
   </div>;
