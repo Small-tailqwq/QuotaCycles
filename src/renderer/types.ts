@@ -336,6 +336,8 @@ declare global {
       getState:           () => Promise<AppState>;
       forceRefresh:       () => Promise<AppState>;
       resetIndex:         () => Promise<AppState>;
+      bindSkyProfile: (id:string,label:string|null)=>Promise<void>;
+      getAccountEstimates: () => Promise<import('../shared/accountEstimate').AccountEstimates | null>;
       getBreakdown:       (grain: BreakdownGrain, bucketKey: string) => Promise<BucketBreakdown>;
       getSettings:        () => Promise<AppSettings>;
       setSettings:        (p: Partial<AppSettings>) => Promise<AppSettings>;

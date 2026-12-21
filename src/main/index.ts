@@ -913,6 +913,9 @@ app.whenReady().then(async () => {
   app.setLoginItemSettings({ openAtLogin: settings.openAtLogin });
 
   // App quit IPC
+  ipcMain.handle('codex:bind-sky', (_event,id:string,label:string|null)=>manager.bindSkyProfile(id,label));
+  ipcMain.handle('codex:account-estimates', () =>
+    manager.getAccountEstimates(path.join(app.getPath('userData'), 'usage-index.sqlite')));
   ipcMain.handle('app:quit', () => { app.quit(); });
   ipcMain.handle('debug-renderer-event', (_event, payload: Record<string, unknown>) => {
     if (!isDebugInstrumentationEnabled()) return;

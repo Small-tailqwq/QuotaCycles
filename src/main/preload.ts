@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('wmt', {
     ipcRenderer.on('usage-accounting:updated', handler);
     return () => ipcRenderer.removeListener('usage-accounting:updated', handler);
   },
+  bindSkyProfile: (id:string,label:string|null)=>ipcRenderer.invoke('codex:bind-sky',id,label),
+  getAccountEstimates:  () => ipcRenderer.invoke('codex:account-estimates'),
   getBreakdown:         (grain: string, bucketKey: string) => ipcRenderer.invoke('breakdown:get', grain, bucketKey),
   getSettings:          () => ipcRenderer.invoke('settings:get'),
   setSettings:          (p: Record<string, unknown>) => ipcRenderer.invoke('settings:set', p),

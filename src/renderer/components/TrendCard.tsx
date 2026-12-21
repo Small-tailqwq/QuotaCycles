@@ -6,6 +6,7 @@ import { useTheme } from '../ThemeContext';
 import { fmtCost, fmtTokens } from '../theme';
 import { weekKey } from '../../shared/bucketKey';
 import { nextSelection, selectionAfterGrainChange } from '../trendSelection';
+import AccountEstimatePanel from './AccountEstimatePanel';
 import TrendBreakdownCard from './TrendBreakdownCard';
 
 type Grain = 'day' | 'week' | 'month';
@@ -13,6 +14,7 @@ type Metric = 'cost' | 'tokens';
 type CacheView = 'work' | 'billing';
 
 interface Props {
+  showAccountTrend?: boolean;
   usageTrend: UsageTrendData;
   codeOutputStats: CodeOutputStats;
   lastUpdated: number;
@@ -52,7 +54,7 @@ const GRAIN_WINDOWS: Record<Grain, { limit: number; label: string }> = {
   month: { limit: 12, label: '12m' },
 };
 
-function TrendCard({ usageTrend, codeOutputStats, lastUpdated, currency, usdToKrw }: Props) {
+function TrendCard({ showAccountTrend, usageTrend, codeOutputStats, lastUpdated, currency, usdToKrw }: Props) {
   const C = useTheme();
   const { t } = useTranslation();
   const cacheViewLabels: Record<CacheView, string> = {
@@ -369,6 +371,7 @@ function TrendCard({ usageTrend, codeOutputStats, lastUpdated, currency, usdToKr
         </div>
       </div>
 
+      {showAccountTrend && <AccountEstimatePanel trend/>}
       {selectedKey !== null && <TrendBreakdownCard breakdown={breakdown} loading={loading} error={breakdownError} />}
     </div>
   );

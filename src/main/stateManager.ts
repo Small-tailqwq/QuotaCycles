@@ -1,5 +1,6 @@
-import {SkyReader} from './skydive';
+import {SkyReader,type SkyProfiles} from './skydive';
 import {measureSky, type Interval} from '../shared/skydive';
+import { readAccountEstimates } from './providers/codex/accountEstimates';
 import { updateReport } from './cycleReport';
 import type { CycleReport } from '../shared/cycleReport';
 import * as fs from 'fs';
@@ -598,6 +599,37 @@ export class StateManager {
     }, undefined, () => isProviderEnabled(this.getSettings(), 'claude'));
   }
 
+  async getAccountEstimates(file: string) {
+    const settings=this.getSettings();
+    const coverage=this.usageIndexProjections.find(p=>p.provider==='codex')?.monthly.coverage;
+    if (!settings.enabledProviders.includes('codex') || coverage?.state!=='complete' || coverage.failedSourceCount) return null;
+    const active=getCodexAuthIdentityHash();
+    const snapshot=this.state.providerQuotas.codex;
+    const reset=active && active===this.codexUsageAuthIdentityHash && (snapshot?.source==='api' || snapshot?.source==='cache')
+      ? snapshot.entries.find(e=>e.key==='codex.account.7d' && e.resetsAt && e.resetsAt>Date.now())?.resetsAt : null;
+    const sky=this.skyReader;
+    const result=await readAccountEstimates(file,active,settings.excludedProjects??[],reset??undefined,sky?.byAccount());
+    result.currentLabel=active?.slice(0,6).toUpperCase();
+    result.profiles=Object.entries(sky?.profiles??{}).map(([id,p])=>({
+      id, owner:p.owner?.slice(0,6).toUpperCase()??null,inferred:!!p.inferred,
+      seconds:p.intervals.reduce((sum,[a,b])=>sum+(b-a)/1000,0),last:p.intervals[p.intervals.length-1]?.[1]??0,
+    }));
+    if (active!==getCodexAuthIdentityHash() || !this.getSettings().enabledProviders.includes('codex')) return null;
+    return result;
+  }
+
+  bindSkyProfile(id:string, label:string|null) {
+    const active=getCodexAuthIdentityHash();
+    if (!this.skyReader || !this.getSettings().enabledProviders.includes('codex') ||
+        typeof id!=='string' || (label!==null && (!active || active.slice(0,6).toUpperCase()!==label))) {
+      throw new Error('Account changed');
+    }
+    this.skyReader.refresh(Date.now(),active);
+    this.skyReader.bind(id,label===null?null:active);
+    this.setPersistedValue('_skyProfilesV2',this.skyReader.profiles);
+    this.publishState();
+  }
+
   async getBreakdown(grain: BreakdownGrain, bucketKey: string): Promise<BucketBreakdown> {
     const settings = this.getSettings();
     const git = this.gitOutputLedgerStore.getSnapshot();
@@ -757,10 +789,11 @@ export class StateManager {
         this.pendingCodexHistory = undefined;
       }
       if(this.state.settings.enabledProviders.includes('codex')){
-        const sky=this.skyReader??=new SkyReader(this.getPersistedValue('_skyActivityV1',[]) as Interval[]);
-        const old=sky.intervals;
-        sky.refresh(Date.now());
-        if(old!==sky.intervals && JSON.stringify(old)!==JSON.stringify(sky.intervals))this.setPersistedValue('_skyActivityV1',sky.intervals);
+        const sky=this.skyReader??=new SkyReader(this.getPersistedValue('_skyActivityV1',[]) as Interval[],
+          undefined,this.getPersistedValue('_skyProfilesV2',{}) as SkyProfiles);
+        const old=JSON.stringify(sky.profiles);
+        sky.refresh(Date.now(),getCodexAuthIdentityHash());
+        if(old!==JSON.stringify(sky.profiles))this.setPersistedValue('_skyProfilesV2',sky.profiles);
       }
       let display = this.report;
       for(const q of Object.values(this.state.providerQuotas)) if(q){
@@ -1723,6 +1756,7 @@ export class StateManager {
     this.report=[];
     this.skyReader=undefined;
     this.deletePersistedValue('_skyActivityV1');
+    this.deletePersistedValue('_skyProfilesV2');
     this.deletePersistedValue('_cycleReportV1');
     this.state.cycleReport=[];
     this.clearHistoryWarmup();

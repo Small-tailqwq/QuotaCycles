@@ -2313,7 +2313,7 @@ export default function MainView({ state, onNav, onQuit, onRefresh, onScrollActi
       case 'trend':
         return (
           <RenderErrorBoundary key={sectionId} label={t('mainView.errorBoundary.trendCard')}>
-            <TrendCard usageTrend={state.usageTrend} codeOutputStats={state.codeOutputStats} lastUpdated={state.lastUpdated} currency={currency} usdToKrw={usdToKrw} />
+            <TrendCard showAccountTrend={settings.enabledProviders.includes('codex')} usageTrend={state.usageTrend} codeOutputStats={state.codeOutputStats} lastUpdated={state.lastUpdated} currency={currency} usdToKrw={usdToKrw} />
           </RenderErrorBoundary>
         );
       case 'sessions':

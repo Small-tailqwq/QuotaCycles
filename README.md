@@ -4,7 +4,7 @@
 
 在 Windows 托盘里查看 Codex、Claude Code 和 Antigravity 的用量与重置倒计时，按实际额度窗口比较每个模型的 Token、API 等值美元和 Codex Credits。
 
-**[下载 Windows x64 便携版](https://github.com/Small-tailqwq/QuotaCycles/releases/latest/download/QuotaCycles-v1.1.0-win-x64.zip)** · [版本说明与 SHA-256 校验](https://github.com/Small-tailqwq/QuotaCycles/releases/latest)
+**[下载 Windows x64 便携版](https://github.com/Small-tailqwq/QuotaCycles/releases/latest/download/QuotaCycles-v1.2.0-win-x64.zip)** · [版本说明与 SHA-256 校验](https://github.com/Small-tailqwq/QuotaCycles/releases/latest)
 
 ## 快速使用
 
@@ -25,6 +25,16 @@
 | 整周估算 | 本机累计用量除以有效已用比例，达到 5% 后显示。剩余按共享额度剩余比例估算。 |
 
 显示值用于比较工作负载。跨设备、切换账号、ChatGPT Work 共享消耗、静默监听、日志缺失和百分比取整都会影响结果。订阅的剩余额度和实际扣款请以服务商为准。周窗口和短窗口可能重叠。
+
+## 账号周额与额度指数
+
+在「趋势」下方点「查看额度指数」，或在 Codex 周期明细里点「查看账号周额」。账号周额按本机日志的创建账号、套餐和主要模型分别估算，主卡仍显示本机合计。每期的 C 点消耗除以已用比例得到推算周额。一个模型占本期可计价消耗至少 90% 才归入该模型，混合使用的周期单列。
+
+从最近 90 天选取最多 6 个有效结束周期，已用至少 30%，且记录、费率和归属明确。满 2 期计算均值，满 3 期计算第 75 百分位作为乐观周额。额度指数为当期推算周额除以此前均值再乘 100，100 表示与历史均值持平。进行中的周期只显示暂估，不改变学习结果。Pro 100 的可调参考值仅供对比。
+
+面板通过本地后台线程读取会话头和用量索引，以账号摘要作区分。缺失账号标识、跨账号续用同一会话、未知速度及其他设备或 ChatGPT 的共享消耗都可能影响估算。指数不表示官方额度或账号信用。
+
+打开「Skydive 账号归属」可将本机活动库绑定到当前账号或取消绑定。单账号、单库时会推定归属，切换账号不会自动转移时长。多个库归入同一账号时，重叠时段只统计一次。按周期扣除已有记录的 Skydive 份额，无法归属或没有记录的周期保留原比例。
 
 ## 数据与隐私
 

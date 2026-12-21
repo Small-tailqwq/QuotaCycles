@@ -1,3 +1,4 @@
+import AccountEstimatePanel from './AccountEstimatePanel';
 import {creditNote} from './creditNote';
 import {adjustedPct,skyDuration} from '../../shared/skydive';
 import {creditSummary, modelCredits, creditIssue} from '../../shared/codexCredits';
@@ -53,6 +54,7 @@ export default function CycleDetails({data=[]}:{data?:CycleReport[]}) {
           style={{...ctl,width:'100%',marginBottom:6}}>
           {groups.map(g=><option key={g.key} value={g.key}>{g.label} · {period(g)}额度</option>)}
         </select>
+        {key==='codex.account.7d' && <AccountEstimatePanel/>}
         <div style={{display:'flex',gap:5}}>
           <button aria-label="上一期" disabled={!rows[i+1]} onClick={()=>choose(rows[i+1].reset)} style={{...ctl,opacity:rows[i+1]?1:.3}}><ChevronLeft size={14}/></button>
           <select aria-label="选择周期" title={stamp(r.start)+' – '+stamp(r.end)} style={{...ctl,flex:1}} value={i}

@@ -114,7 +114,7 @@ function cluster(samples: Sample[], active?: number) {
 
 export function replayWeeks(
   previous: CycleReport[], histories: CodexHistory[], excluded: (projects: string[]) => boolean,
-  now: number, active?: number,
+  now: number, active?: number, includeOpen = false,
 ): CycleReport[] {
   const weeks = cluster(histories.flatMap(h => Object.values(h.limits)), active);
   if (!weeks.length) return previous;
@@ -126,7 +126,7 @@ export function replayWeeks(
   for (const [index, {reset, group}] of weeks.entries()) {
     const start = reset - WEEK;
     const end = Math.min(reset, (weeks[index+1]?.reset ?? Infinity) - WEEK);
-    if (end > now || reset === active || !group.length ||
+    if ((!includeOpen && (end > now || reset === active)) || !group.length ||
         live.some(r => Math.abs(r.reset - reset) <= RESET_DRIFT)) continue;
     const first = group.reduce((a,b) => a.first <= b.first ? a : b);
     const last = group.reduce((a,b) => a.last >= b.last ? a : b);
