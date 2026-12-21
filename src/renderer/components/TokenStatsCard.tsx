@@ -1,3 +1,4 @@
+import {creditNote} from './creditNote';
 import {adjustedPct,skyDuration} from '../../shared/skydive';
 import {creditSummary} from '../../shared/codexCredits';
 import React from 'react';
@@ -350,12 +351,13 @@ function TokenStatsCard({
         </div>
 
         {codex && <div style={rowStyle} title="按标准 API 美元价格和官方 Standard Credits 费率分别估算。扣除可估算的 Skydive 占比后，已用满 5% 再反推整期。">
-          <span/><span>API 美元</span><span>Credits</span>
+          <span/><span>API 美元</span><span>Credits{cr?.skipped.length?' 小计':''}</span>
           <span>Codex 已用</span><span>{'$'+num(stats.costUSD)}</span><span>{cr?num(cr.used):'—'}</span>
           <span style={{color:C.accent}}>{quotaEntry.period==='7d'?'整周':'全期'}{quotaEntry.cycle?.includes('暂估')?'暂估':'估算'}</span>
           <b style={{color:C.accent}}>{fullUSD?'$'+num(fullUSD):'采样中'}</b>
-          <b style={{color:C.accent}}>{cr?.full?num(cr.full):cr?'采样中':'—'}</b>
-          {fullUSD!=null && <><span>剩余</span><span>{'$'+num(fullUSD*(1-barPct/100))}</span><span>{cr?.full!=null?num(cr.full*(1-barPct/100)):'—'}</span></>}
+          <b style={{color:C.accent}}>{cr?.blocked?'未估算':cr?.full?(cr.approximate?'≈':'')+num(cr.full):cr?'采样中':'—'}</b>
+          {fullUSD!=null && <><span>剩余</span><span>{'$'+num(fullUSD*(1-barPct/100))}</span><span>{cr?.blocked?'未估算':cr?.full!=null?(cr.approximate?'≈':'')+num(cr.full*(1-barPct/100)):'—'}</span></>}
+          {!!cr?.skipped.length && <span style={{gridColumn:'1 / -1',textAlign:'left',overflowWrap:'anywhere'}}>{creditNote(cr)}</span>}
         </div>}
         {sky && <div style={{fontSize:10,color:C.textDim,marginBottom:6,display:'flex',gap:4,flexWrap:'wrap',justifyContent:'space-between'}} title="按本机活动时间估算，静默监听可能未记录。">
           <b>Skydive</b><span>{sky.covered?skyDuration(sky.seconds):'暂无记录'}{sky.share!=null?' · 约 '+sky.share.toFixed(2)+'%':''}</span>

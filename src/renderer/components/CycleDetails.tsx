@@ -1,5 +1,6 @@
+import {creditNote} from './creditNote';
 import {adjustedPct,skyDuration} from '../../shared/skydive';
-import {creditSummary, modelCredits} from '../../shared/codexCredits';
+import {creditSummary, modelCredits, creditIssue} from '../../shared/codexCredits';
 import React, {useState} from 'react';
 import type {CycleReport} from '../../shared/cycleReport';
 import {useTheme} from '../ThemeContext';
@@ -62,7 +63,7 @@ export default function CycleDetails({data=[]}:{data?:CycleReport[]}) {
         </div>
         <div style={{display:'flex',justifyContent:'space-between',margin:'12px 0 5px',gap:6}}>
           <span>{sky?'共享已用':'已用'} {Number(r.pct.toFixed(2))}%</span>
-          <b style={{color:C.accent}}>{period(r)==='周'?'整周':'全期'}{r.partial?'暂估':'估算'} {r.full?money(r.full):'样本不足'}{cr?.full!=null?' · '+units(cr.full)+' Credits':''}</b>
+          <b style={{color:C.accent}}>{period(r)==='周'?'整周':'全期'}{r.partial?'暂估':'估算'} {r.full?money(r.full):'样本不足'}{cr?.full!=null?' · '+(cr.approximate?'≈':'')+units(cr.full)+' Credits':''}</b>
         </div>
         <div style={{height:4,background:C.accentDim,borderRadius:4,overflow:'hidden'}}><div style={{width:r.pct+'%',height:4,background:C.accent}}/></div>
         {sky && <div style={{background:C.bgRow,borderRadius:6,padding:9,marginTop:9,lineHeight:1.7}}>
@@ -72,26 +73,27 @@ export default function CycleDetails({data=[]}:{data?:CycleReport[]}) {
           </div>
           {sky.share!=null && <>
             <div>{sky.sessions} 段活动 · 按每周 {sky.minutesPerWeek} 分钟估算 · {netPct>=0?'扣除后 '+netPct.toFixed(2)+'%':'等待额度同步'}</div>
-            {original?.full!=null && r.originalFull!=null && sky.seconds>0 && <div style={{fontSize:10}}>修正前 {money(r.originalFull)} · {units(original.full)} Credits</div>}
+            {original?.full!=null && r.originalFull!=null && sky.seconds>0 && <div style={{fontSize:10}}>修正前 {money(r.originalFull)} · {original.approximate?'≈':''}{units(original.full)} Credits</div>}
           </>}
           <div style={{fontSize:10,color:C.textDim}}>{sky.state==='ambiguous'?'发现多个本地账户，暂停修正。':sky.state==='unavailable'?'本机记录暂不可用，仅保留已有样本。':!sky.covered?'本机记录未覆盖该期。':sky.minutesPerWeek==null?'该套餐不适用当前折算。':'按本机活动间隔估时，静默监听可能漏记。'}</div>
         </div>}
         {codex && <div style={{marginTop:9,color:C.textDim,fontSize:11}}>
+          {!!cr?.skipped.length && <div style={{marginBottom:5,overflowWrap:'anywhere'}}>{creditNote(cr)}</div>}
           {cr ? <>
             <div style={{display:'flex',justifyContent:'space-between'}}>
-              <span>缓存读取占 Credits</span><b style={{color:C.accent}}>{cr.share==null?'—':cr.share.toFixed(2)+'%'}</b>
+              <span>缓存读取占 Credits{cr.skipped.length?' 小计':''}</span><b style={{color:C.accent}}>{cr.share==null?'—':cr.share.toFixed(2)+'%'}</b>
             </div>
             <div style={{display:'flex',justifyContent:'space-between',color:C.textDim,marginTop:3}}>
               <span>缓存 {count(cr.cachedTokens)} Token</span><span>{units(cr.cache)} / {units(cr.used)} Credits</span>
             </div>
           </> : '缺少模型费率或用量明细，无法折算 Credits'}
         </div>}
-        <div style={{...line,color:C.textMuted,marginTop:5}}><span>模型</span><span style={{textAlign:'right'}}>Token</span><span style={{textAlign:'right'}}>{codex?'API 美元':'已用美元'}</span>{codex && <span style={{textAlign:'right'}}>Credits</span>}</div>
+        <div style={{...line,color:C.textMuted,marginTop:5}}><span>模型</span><span style={{textAlign:'right'}}>Token</span><span style={{textAlign:'right'}}>{codex?'API 美元':'已用美元'}</span>{codex && <span style={{textAlign:'right'}}>Credits{cr?.skipped.length?' 小计':''}</span>}</div>
         {models.map(m=><div key={m.model} style={{...line,borderTop:'1px solid '+C.border}}>
           <span style={{overflowWrap:'anywhere'}}>{m.model}</span>
           <span style={{textAlign:'right'}}>{count(m.tokens)}</span>
           <span style={{textAlign:'right'}}>{money(m.cost)}</span>
-          {codex && <span style={{textAlign:'right'}} title={m.cached==null?undefined:'缓存读取 '+count(m.cached)+' Token'}>{modelCredits(m)?units(modelCredits(m)!.used):'—'}</span>}
+          {codex && <span style={{textAlign:'right'}} title={m.cached==null?undefined:'缓存读取 '+count(m.cached)+' Token'}>{modelCredits(m)?units(modelCredits(m)!.used):creditIssue(m)==='missing-rate'?'缺少费率':'明细不全'}</span>}
         </div>)}
         <div style={{...line,color:C.text,fontWeight:700,borderTop:'1px solid '+C.border}}>
           <span>合计</span><span style={{textAlign:'right'}}>{count(tokens)}</span><span style={{textAlign:'right'}}>{money(cost)}</span>

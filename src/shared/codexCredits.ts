@@ -16,22 +16,43 @@ export function addCodexCounts(m: CycleModel, v: Counts) {
   m.cached=(m.cached??0)+v.cacheReadTokens;
   m.output=(m.output??0)+v.outputTokens;
 }
-export function modelCredits(m: CycleModel) {
-  const price=rates[m.model.trim().toLowerCase()];
-  if(!Array.isArray(price) || m.input==null || m.cached==null || m.output==null) return null;
-  const cache=m.cached*price[1]/1e6;
-  return {cache, used:(m.input*price[0]+m.cached*price[1]+m.output*price[2])/1e6};
-}
-export function creditSummary(models:CycleModel[], pct:number, eligible=true) {
-  if (!models.length) return null;
-  let used=0, cache=0, cachedTokens=0;
-  for (const m of models) {
-    const value=modelCredits(m);
-    if (!value) return null;
-    used+=value.used;
-    cache+=value.cache;
-    cachedTokens+=m.cached??0;
+export function creditIssue(m: CycleModel) {
+  if (![m.input, m.cached, m.output].every(n => n != null && Number.isFinite(n) && n >= 0)) {
+    return 'missing-counts';
   }
-  const full=eligible && pct>=5 && pct<=100 && used>0 ? used*100/pct : null;
-  return {used,cache,cachedTokens,share:used>0?cache*100/used:null,full,remaining:full==null?null:Math.max(0,full-used)};
+  return Array.isArray(rates[m.model.trim().toLowerCase()]) ? null : 'missing-rate';
+}
+
+export function modelCredits(m: CycleModel) {
+  if (creditIssue(m)) return null;
+  const price = rates[m.model.trim().toLowerCase()];
+  const cache = m.cached! * price[1] / 1e6;
+  return { cache, used: (m.input! * price[0] + m.cached! * price[1] + m.output! * price[2]) / 1e6 };
+}
+
+export function creditSummary(models: CycleModel[], pct: number, eligible = true) {
+  const skipped: {model: string; issue: NonNullable<ReturnType<typeof creditIssue>>}[] = [];
+  let used = 0, cache = 0, cachedTokens = 0;
+  for (const m of models) {
+    const value = modelCredits(m);
+    if (!value) {
+      skipped.push({ model: m.model, issue: creditIssue(m)! });
+      continue;
+    }
+    used += value.used;
+    cache += value.cache;
+    cachedTokens += m.cached ?? 0;
+  }
+  if (skipped.length === models.length) return null;
+  // Auto-review has no published rate in this table. Do not invent a zero
+  // price. A projection from the other models is explicitly approximate.
+  const blocked = skipped.some(s =>
+    s.issue !== 'missing-rate' || s.model.trim().toLowerCase() !== 'codex-auto-review');
+  const full = !blocked && eligible && pct >= 5 && pct <= 100 && used > 0 ? used * 100 / pct : null;
+  return {
+    used, cache, cachedTokens, skipped, blocked, full,
+    approximate: skipped.length > 0 && full != null,
+    share: used > 0 ? cache * 100 / used : null,
+    remaining: full == null ? null : Math.max(0, full - used),
+  };
 }
