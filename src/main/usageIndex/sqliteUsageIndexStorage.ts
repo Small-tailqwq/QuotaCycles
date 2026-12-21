@@ -1,3 +1,4 @@
+import { reviseHistory } from '../providers/codex/cycleHistory';
 import * as fs from 'fs';
 import * as path from 'path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
@@ -588,7 +589,9 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         }
         const hot = this.database.prepare('SELECT payload_json FROM usage_session_hot WHERE source_id=?').get(update.known.sourceId) as { payload_json: string } | undefined;
         if (hot) {
-          const revised = reviseClaudePayload(JSON.parse(hot.payload_json), e.requestId, commit.batch.sessionProjection?.payload ?? {});
+          const payload = JSON.parse(hot.payload_json);
+          const revised = reviseHistory(payload, [e], [update.previous])
+            ?? reviseClaudePayload(payload, e.requestId, commit.batch.sessionProjection?.payload ?? {});
           if (revised) this.database.prepare('UPDATE usage_session_hot SET payload_json=? WHERE source_id=?').run(JSON.stringify(revised), update.known.sourceId);
         }
       }
@@ -600,6 +603,8 @@ export class SqliteUsageIndexStorage implements UsageIndexStorage {
         this.database.prepare('DELETE FROM usage_session_hot WHERE source_id = ?').run(commit.source.sourceId);
       } else if (commit.batch.sessionProjection) {
         const projection = canonicalSessionProjection(commit.batch.sessionProjection, owner);
+        const history = reviseHistory(projection.payload, entriesToCommit, replacedEntries.values(), commit.source.projectKeys);
+        if (history) projection.payload = history;
         this.database.prepare(`
           INSERT INTO usage_session_hot (source_id, provider, updated_at, byte_size, payload_json)
           VALUES (?, ?, ?, ?, ?)

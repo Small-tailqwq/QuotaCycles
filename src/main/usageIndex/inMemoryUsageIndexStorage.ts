@@ -1,3 +1,4 @@
+import { reviseHistory } from '../providers/codex/cycleHistory';
 import { emptyBreakdownDelta, type BreakdownDelta } from '../../shared/breakdownTypes';
 import type { ProviderId } from '../../shared/quotaTypes';
 import {
@@ -256,7 +257,8 @@ export class InMemoryUsageIndexStorage implements UsageIndexStorage {
       }
       const hot = nextSessions.get(update.known.sourceId);
       if (hot) {
-        const payload = reviseClaudePayload(hot.payload, e.requestId, commit.batch.sessionProjection?.payload ?? {});
+        const payload = reviseHistory(hot.payload, [e], [update.previous])
+          ?? reviseClaudePayload(hot.payload, e.requestId, commit.batch.sessionProjection?.payload ?? {});
         if (payload) nextSessions.set(update.known.sourceId, { ...hot, payload });
       }
     }
@@ -297,7 +299,10 @@ export class InMemoryUsageIndexStorage implements UsageIndexStorage {
     if (commit.batch.sessionProjection === null || (commit.mode === 'rebuild' && commit.batch.sessionProjection === undefined)) {
       nextSessions.delete(commit.source.sourceId);
     } else if (commit.batch.sessionProjection) {
-      nextSessions.set(commit.source.sourceId, canonicalSessionProjection(commit.batch.sessionProjection, owner));
+      const projection = canonicalSessionProjection(commit.batch.sessionProjection, owner);
+      const history = reviseHistory(projection.payload, entriesToCommit, replacedEntries.values(), commit.source.projectKeys);
+      if (history) projection.payload = history;
+      nextSessions.set(commit.source.sourceId, projection);
     }
 
     this.sources = nextSources;

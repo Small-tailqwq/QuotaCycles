@@ -74,6 +74,7 @@ import {
   getClaudeCompatibilityCredentialMarker,
   invalidateClaudeCompatibilityUsageCache,
 } from './providers/claude/readOnlyUsage';
+import { replayWeeks, type CodexHistory } from './providers/codex/cycleHistory';
 import { isCodexArchive } from './providers/codex/archive';
 import { CodexProviderQuotaSnapshot, isCodexQuotaSnapshot } from './providers/codex/quota';
 import {
@@ -706,6 +707,7 @@ export class StateManager {
   }
 
   private report?: CycleReport[];
+  private pendingCodexHistory?: CodexHistory[];
   private skyReader?: SkyReader;
   private attachSky(rows:CycleReport[],live:boolean){
     const sky=this.skyReader;
@@ -731,6 +733,14 @@ export class StateManager {
       const before=JSON.stringify(book);
       this.report ??= this.getPersistedValue('_cycleReportV1',[]) as CycleReport[];
       const oldReport = JSON.stringify(this.report);
+      if (this.pendingCodexHistory && this.state.settings.enabledProviders.includes('codex')) {
+        const now = Date.now();
+        const active = this.state.providerQuotas.codex?.entries.find(e =>
+          e.key === 'codex.account.7d' && e.resetsAt && e.resetsAt > now)?.resetsAt;
+        this.report = replayWeeks(this.report, this.pendingCodexHistory,
+          makeExcludedMatcher(this.state.settings.excludedProjects), now, active ?? undefined);
+        this.pendingCodexHistory = undefined;
+      }
       if(this.state.settings.enabledProviders.includes('codex')){
         const sky=this.skyReader??=new SkyReader(this.getPersistedValue('_skyActivityV1',[]) as Interval[]);
         const old=sky.intervals;
@@ -1652,6 +1662,7 @@ export class StateManager {
   }
 
   async resetUsageIndex(): Promise<void> {
+    this.pendingCodexHistory = undefined;
     this.report=[];
     this.skyReader=undefined;
     this.deletePersistedValue('_skyActivityV1');
@@ -2752,6 +2763,7 @@ export class StateManager {
     let sessionCount = 0;
     let codexRateLimits: SessionSnapshot['codexRateLimits'] | null = null;
     let scannedFiles = 0;
+    const histories: CodexHistory[] = [];
     let sourceListPartial = false;
     let scanPartial = false;
     let scanElapsedMs = 0;
@@ -2883,6 +2895,8 @@ export class StateManager {
           const summary = sessionSummaryFromProjection(projection, indexedSource.descriptor);
           sessionCount += 1;
           if (provider.id === 'codex') {
+            const history = projection.payload.codexHistory as CodexHistory | undefined;
+            if (history) histories.push(history);
             codexRateLimits = this.mergeCodexRateLimits(codexRateLimits, summary.sessionSnapshot.codexRateLimits);
           }
           summaries.set(normalizeFileKey(source.filePath), summary);
@@ -2913,6 +2927,10 @@ export class StateManager {
     }
 
     await this.refreshUsageIndexProjections(settings);
+    const coverage = this.usageIndexProjections.find(p => p.provider === 'codex')?.monthly.coverage;
+    if (histories.length && coverage?.state === 'complete' && !coverage.failedSourceCount && !scanPartial) {
+      this.pendingCodexHistory = histories;
+    }
 
     return {
       summaries,

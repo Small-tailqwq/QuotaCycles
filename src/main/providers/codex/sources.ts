@@ -121,7 +121,7 @@ export function buildCodexUsageIndexSource(_ctx: ProviderContext, source: Provid
       kind: 'file' as const,
       parserVersion: 7,
       version: {
-        token: `${isCodexArchive(source.filePath) ? 'zst:' : ''}${stat.size}:${stat.mtimeMs}`,
+        token: `cycle-v1:${isCodexArchive(source.filePath) ? 'zst:' : ''}${stat.size}:${stat.mtimeMs}`,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
       },
