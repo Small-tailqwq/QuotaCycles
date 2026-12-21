@@ -7,6 +7,7 @@ import type { DiscoveredSession, ExcludedProjectMatcher, ProviderContext, Provid
 import { describeRepoContext, projectKeysForCwd } from '../shared/repoContext';
 import { isSourcePathInside, listJsonlFiles, normalizeSourcePath, sessionStateFromMtime, statMtimeMs, statMtimeMsOrNull } from '../shared/sourceFiles';
 import { CODEX_SESSIONS_DIR, CODEX_USAGE_DIRS } from './paths';
+import { isCodexArchive } from './archive';
 import { createCodexUsageIndexScanner } from './usageIndexScanner';
 
 function sourceFromFile(filePath: string): ProviderSource {
@@ -64,9 +65,10 @@ export function listRecentCodexSources(_ctx: ProviderContext, limit: number): Pr
 }
 
 function codexSessionDedupeKey(filePath: string): string {
-  const basename = path.basename(filePath, '.jsonl');
+  const basename = path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, '');
   const filenameSessionId = basename.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)?.[1];
   if (filenameSessionId) return filenameSessionId.toLowerCase();
+  if (isCodexArchive(filePath)) return basename.toLowerCase();
   const header = readCodexSessionHeader(filePath);
   const sessionId = typeof header?.payload.id === 'string' && header.payload.id.trim()
     ? header.payload.id.trim()
@@ -84,9 +86,13 @@ export function listAllCodexSources(): ProviderSourceList {
 
   for (const root of CODEX_USAGE_DIRS) {
     if (!fs.existsSync(root)) continue;
-    for (const filePath of listJsonlFiles(root, Number.POSITIVE_INFINITY, false)) {
-      const rank = codexUsageRootRank(filePath);
-      if (rank == null) continue;
+    for (const filePath of listJsonlFiles(root, Number.POSITIVE_INFINITY, false, true)) {
+      const rootRank = codexUsageRootRank(filePath);
+      if (rootRank == null) continue;
+      // Keep following a writable log while the compressor is rotating it.
+      const packed = isCodexArchive(filePath);
+      if (packed && fs.existsSync(filePath.slice(0, -4))) continue;
+      const rank = rootRank + (packed ? CODEX_USAGE_DIRS.length : 0);
       const mtimeMs = statMtimeMsOrNull(filePath);
       if (mtimeMs == null) continue;
       const key = codexSessionDedupeKey(filePath);
@@ -115,7 +121,7 @@ export function buildCodexUsageIndexSource(_ctx: ProviderContext, source: Provid
       kind: 'file' as const,
       parserVersion: 7,
       version: {
-        token: `${stat.size}:${stat.mtimeMs}`,
+        token: `cycle-v1:${isCodexArchive(source.filePath) ? 'zst:' : ''}${stat.size}:${stat.mtimeMs}`,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
       },
@@ -125,12 +131,13 @@ export function buildCodexUsageIndexSource(_ctx: ProviderContext, source: Provid
 }
 
 export function readCodexSourceCwd(source: ProviderSource): string | null {
-  return readJsonlCwd(source.filePath, 'codex');
+  return isCodexArchive(source.filePath) ? null : readJsonlCwd(source.filePath, 'codex');
 }
 
 export function codexWatchTargets(_ctx: ProviderContext, mode: 'recent' | 'wide'): string[] {
-  if (mode !== 'wide' || !fs.existsSync(CODEX_SESSIONS_DIR)) return [];
-  return [CODEX_SESSIONS_DIR.replace(/\\/g, '/') + '/**/*.jsonl'];
+  if (mode !== 'wide') return [];
+  return CODEX_USAGE_DIRS.filter(root => fs.existsSync(root))
+    .map(root => root.replace(/\\/g, '/') + '/**/*.jsonl{,.zst}');
 }
 
 export function buildStartupCodexSession(_ctx: ProviderContext, source: ProviderSource): DiscoveredSession | null {

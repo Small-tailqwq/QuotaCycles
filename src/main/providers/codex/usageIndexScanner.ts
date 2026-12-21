@@ -19,6 +19,8 @@ import type {
 import { codexSpeed, turnSpeeds } from './speed';
 import { codexQuotaEntries } from './quota';
 import { codexUsageDecision, newCodexAccountingState, type CodexAccountingState } from './accounting';
+import { addHistoryUsage, newHistory, observeWeek, type CodexHistory } from './cycleHistory';
+import { beginArchiveScan, isCodexArchive, scanArchiveLines } from './archive';
 import { beginFileScan, checkpointFingerprint, usageTimestamp } from '../shared/fileCheckpoint';
 import { validUsageRevision } from '../../usageIndex/executionIdentity';
 import {
@@ -141,7 +143,15 @@ export function createCodexUsageIndexScanner(
           if (JSON.parse(checkpoint.resumeState)?.accounting?.version !== 4) checkpoint = { ...checkpoint, resumeState: undefined };
         } catch { checkpoint = { ...checkpoint, resumeState: undefined }; }
       }
-      const start = beginFileScan(filePath, { ...plan, checkpoint }, now, options.endOffsetExclusive, options.onValidationBytesRead);
+      const prior = plan.previousSessionProjection?.payload.codexHistory as CodexHistory | undefined;
+      const history = prior ? structuredClone(prior) : newHistory();
+      // Upgrade a pre-history index once. Only rebuild the projection for
+      // executions already owned by this source, never charge the prefix again.
+      const bootstrap = !prior && !!checkpoint?.byteOffset && !!checkpoint.resumeState;
+      if (bootstrap && checkpoint) checkpoint = { ...checkpoint, resumeState: undefined };
+      const packed = isCodexArchive(filePath);
+      const begin = packed ? beginArchiveScan : beginFileScan;
+      const start = await begin(filePath, { ...plan, checkpoint }, now, options.endOffsetExclusive, options.onValidationBytesRead);
       const resume = start.resume;
       const accounting: CodexAccountingState = resume?.accounting?.version === 4
         ? resume.accounting : newCodexAccountingState(start.generation);
@@ -162,7 +172,7 @@ export function createCodexUsageIndexScanner(
       const localIdentities = new Set<string>();
       const identitySource = (key: string): string | undefined => localIdentities.has(key) ? plan.source.sourceId : plan.identitySource?.(key);
 
-      await scanJsonlLines(filePath, start.startOffset, options.onPayloadBytesRead, (line, offsetAfterLine) => {
+      const onLine = (line: string, offsetAfterLine: number) => {
         checkpointOffset = offsetAfterLine;
         let object: Record<string, unknown>;
         try { object = JSON.parse(line); } catch { return; }
@@ -176,6 +186,13 @@ export function createCodexUsageIndexScanner(
           isPrefix ? undefined : identitySource);
         if (object.type === 'event_msg' && payload.type === 'task_started') pending = newPendingTurn();
         const observedAt = usageTimestamp(object.timestamp, lastValidTimestampMs, accounting.createdMs, start.fallbackTimestampMs);
+        if (object.type === 'session_meta' && typeof payload.model_provider === 'string') {
+          history.external = !/^(openai|openai-chatgpt|chatgpt)$/i.test(payload.model_provider);
+        }
+        if (history.external) return;
+        if (!accounting.inherited && (!isPrefix || (bootstrap && !start.rebased))) {
+          observeWeek(history, payload, observedAt);
+        }
         const rateLimits = parseRateLimits(payload, observedAt, offsetAfterLine);
         if (rateLimits && (!snapshot.codexRateLimits || rateLimits.capturedAt > snapshot.codexRateLimits.capturedAt
           || rateLimits.capturedAt === snapshot.codexRateLimits.capturedAt && rateLimits.position >= snapshot.codexRateLimits.position)) {
@@ -204,6 +221,22 @@ export function createCodexUsageIndexScanner(
           return;
         }
         if (!decision) return;
+        if (bootstrap && isPrefix && !start.rebased) {
+          if (decision.kind !== 'alias') {
+            const item = extractCodexUsageLine(physicalId, line, observedAt, rawModel, decision.usage);
+            if (item) {
+              rawModel = item.rawModel;
+              if (!localIdentities.has(decision.identityKey) && plan.identitySource?.(decision.identityKey) === plan.source.sourceId) {
+                addHistoryUsage(history, item.entry);
+              }
+            }
+            for (const key of [decision.identityKey, decision.responseKey, decision.observationKey]) {
+              if (key) localIdentities.add(key);
+            }
+            pending = newPendingTurn();
+          }
+          return;
+        }
         if (decision.kind === 'alias') {
           for (const alias of new Set([decision.observationKey, decision.responseKey].filter((key): key is string => !!key && key !== decision.identityKey))) {
             identityLinks.push({ alias, target: decision.identityKey });
@@ -255,11 +288,20 @@ export function createCodexUsageIndexScanner(
         for (const key of TOOL_ACTIVITY_KEYS) snapshot.activityBreakdown[key] += pending.toolCounts[key];
         pending = newPendingTurn();
         lastUsageTimestamp = Math.max(lastUsageTimestamp, entry.timestampMs);
-      }, start.endOffset);
+      };
+
+      let fingerprint: string;
+      if (packed) {
+        const result = await scanArchiveLines(filePath, start, onLine, options.onPayloadBytesRead);
+        checkpointOffset = result.byteOffset;
+        fingerprint = result.fingerprint;
+      } else {
+        await scanJsonlLines(filePath, start.startOffset, options.onPayloadBytesRead, onLine, start.endOffset);
+        fingerprint = checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead);
+      }
 
       return {
-        checkpoint: { byteOffset: checkpointOffset,
-          fingerprint: checkpointFingerprint(filePath, checkpointOffset, options.onValidationBytesRead),
+        checkpoint: { byteOffset: checkpointOffset, fingerprint,
           generation: start.generation, fallbackTimestampMs: start.fallbackTimestampMs,
           resumeState: JSON.stringify({ version: 2, accounting, snapshot, pending, speedTurn, turnTier, lastValidTimestampMs }),
           ...(rawModel ? { rawModel } : {}) },
@@ -269,7 +311,7 @@ export function createCodexUsageIndexScanner(
         ...(discoveredProjectKeys ? { projectKeys: discoveredProjectKeys } : {}),
         sessionProjection: { sourceId: plan.source.sourceId, provider: 'codex',
           updatedAt: lastUsageTimestamp || start.fallbackTimestampMs,
-          byteSize: plan.source.version.size ?? checkpointOffset, payload: { sessionSnapshot: snapshot } },
+          byteSize: plan.source.version.size ?? checkpointOffset, payload: { sessionSnapshot: snapshot, codexHistory: history } },
       };
     },
   };

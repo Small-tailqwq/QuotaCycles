@@ -14,7 +14,7 @@ export function isSourcePathInside(parentPath: string, childPath: string): boole
   return relative === '' || (!!relative && !relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
-export function listJsonlFiles(dir: string, maxFiles = Number.POSITIVE_INFINITY, descending = false): string[] {
+export function listJsonlFiles(dir: string, maxFiles = Number.POSITIVE_INFINITY, descending = false, includeZstd = false): string[] {
   const files: string[] = [];
 
   const walk = (currentDir: string): void => {
@@ -29,7 +29,7 @@ export function listJsonlFiles(dir: string, maxFiles = Number.POSITIVE_INFINITY,
           walk(fullPath);
           continue;
         }
-        if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push(fullPath);
+        if (entry.isFile() && (entry.name.endsWith('.jsonl') || (includeZstd && /\.jsonl\.zst$/i.test(entry.name)))) files.push(fullPath);
       }
     } catch { /* skip */ }
   };

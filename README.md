@@ -20,7 +20,7 @@
 | --- | --- |
 | Codex 周期 | 从下次重置时间减去官方窗口长度。新周期提前开始时截断上期，同一窗口允许 10 秒时间波动。 |
 | API 等值美元 | 按本机逐请求的标准 API 费率折算，适用时计入长上下文加价。 |
-| Credits | 按 [OpenAI 公布的 Standard 费率](https://help.openai.com/en/articles/12642688) 估算，未计 Fast、Ultrafast 或活动倍率。缓存占比是缓存读取消耗的 Credits 占总估算 Credits 的比例。 |
+| Credits | 按 [OpenAI 公布的 Standard 费率](https://help.openai.com/en/articles/12642688) 估算，未计 Fast、Ultrafast 或活动倍率。缺费率或用量明细时，仅汇总可折算的模型，缓存占比也按该小计计算。如果只有 codex-auto-review 缺费率，整期和剩余估算标为 ≈，可能偏低。 |
 | Skydive | 从本机活动时间戳推算时长。Pro 100 按每周 300 分钟估算占比，先从共享已用比例中扣除，再推算整周 Codex 额度。缺少活动历史时保留原估算。 |
 | 整周估算 | 本机累计用量除以有效已用比例，达到 5% 后显示。剩余按共享额度剩余比例估算。 |
 
@@ -32,7 +32,8 @@
 - Codex 读取本机日志和登录状态，通过 OpenAI 接口查询配额。Claude 优先使用 statusLine，必要时读取已有登录凭据向 Anthropic 请求用量。不会替你刷新 Claude 凭据。
 - Antigravity 优先使用官方 agy CLI，也支持已运行客户端的 local RPC。Antigravity integration does not use Google OAuth, refresh tokens, Google cloud usage endpoints, or offline database fallback directly.
 - Skydive 只查询本地 history_items 表的 created 时间。间隔不超过 60 秒的事件合为一段，保留活动区间用于重算。没有可用历史时无法还原精确监听时长。
-- 本机周期明细从运行时开始积累，每类最多保留 52 期。关闭期间可能漏记重置。重建索引会清空周期明细。本版本未打包可选的任务栏助手。
+- Codex 会在本机流式读取 `.jsonl` 和 `.jsonl.zst`，索引与趋势图沿用同一套请求去重规则。首次读取大量归档可能需要几分钟，无须手动解压。索引会保留本机按模型和秒汇总的用量及周额度快照，用于回放历史周期。
+- 周期明细每类最多保留 52 期。完整扫描后，根据仍可读取的周额度快照补回已结束的 Codex 周期，并优先保留实时记录。提前重置会截断前一期。旧日志重置时间存在分钟级偏差，缺少周额度快照时可能只有用量趋势。重建索引会清空已有周期，再按现存日志回放。本版本未打包可选的任务栏助手。
 
 ## 从源码运行
 

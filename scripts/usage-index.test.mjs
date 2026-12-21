@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { newHistory, observeWeek, addHistoryUsage, replayWeeks, reviseHistory } from '../dist/main/providers/codex/cycleHistory.js';
+import { zstdCompressSync } from 'node:zlib';
+import { listJsonlFiles } from '../dist/main/providers/shared/sourceFiles.js';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -1368,4 +1371,141 @@ test('Codex tier joins by thread and turn, survives log rotation and SQLite reop
     const speeds = Array.from(data.timestampMs,(ts,i)=>[ts,data.speeds?.[i]]).sort((a,b)=>a[0]-b[0]);
     assert.deepEqual(speeds.map(x=>x[1]),['Fast','Ultrafast','Standard',undefined,undefined,'Fast',undefined]);
   } finally { await reopened.close(); }
+});
+
+test('Codex archive rotation keeps decoded offsets, one identity and one contribution per request', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-rotate-'));
+  const file = path.join(dir, 'rollout-2026-01-10T00-00-00-01234567-1234-1234-1234-123456789abc.jsonl');
+  const archive = file + '.zst';
+  const now = Date.parse('2026-01-10T01:00:00Z');
+  const index = new DefaultUsageIndex(new SqliteUsageIndexStorage(':memory:'), () => now);
+  t.after(async () => {
+    await index.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const record = n => codexTokenLine(new Date(now - 10000 + n).toISOString(), 100, 40, 20) + '\r\n';
+  const initial = codexLine('session_meta', new Date(now - 20000).toISOString(),
+    { id: 'rotated', model: 'gpt-6.3-astra' }) + '\n' + record(1)
+    + codexLine('event_msg', new Date(now - 9000).toISOString(), { type: 'turn_aborted' }) + '\n';
+  const source = filePath => buildCodexUsageIndexSource({}, { filePath });
+  const scan = filePath => {
+    const { descriptor, scanner } = source(filePath);
+    return index.refreshSource(descriptor, scanner);
+  };
+  fs.writeFileSync(file, initial);
+  assert.equal((await scan(file)).scannedEntries, 1);
+  fs.writeFileSync(archive, zstdCompressSync(initial));
+  assert.equal(source(file).descriptor.sourceId, source(archive).descriptor.sourceId);
+  assert.equal((await scan(archive)).scannedEntries, 0);
+  assert.equal((await scan(archive)).status, 'unchanged');
+  fs.writeFileSync(archive, zstdCompressSync(initial + record(2)));
+  assert.equal((await scan(archive)).scannedEntries, 1);
+  fs.writeFileSync(archive, 'broken archive');
+  await assert.rejects(scan(archive));
+  fs.writeFileSync(file, initial + record(2) + record(3));
+  assert.equal((await scan(file)).scannedEntries, 1);
+  const query = await index.queryUsage({ grain: 'month' });
+  assert.equal(query.aggregate.requestCount, 3);
+  assert.equal(query.aggregate.totalTokens, 360);
+});
+
+test('archive-only discovery indexes the last line without a newline and respects project attribution', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-archive-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const name = 'rollout-2026-07-16T00-00-00-12345678-1234-1234-1234-123456789abc.jsonl.zst';
+  const file = path.join(dir, name);
+  const timestamp = '2026-07-16T01:00:00Z';
+  const lines = [codexLine('session_meta', timestamp, {id:'archived', model:'gpt-6.3-astra', cwd:dir}),
+    codexLine('response_item', timestamp, { type: 'message', role:'user', content: 'x'.repeat(300000) }),
+    codexTokenLine(timestamp,100,40,20)];
+  const input = lines.join('\n');
+  fs.writeFileSync(file, zstdCompressSync(input));
+  assert.deepEqual(listJsonlFiles(dir), []);
+  assert.deepEqual(listJsonlFiles(dir, Infinity, false, true), [file]);
+  const { descriptor, scanner } = buildCodexUsageIndexSource({}, {filePath:file});
+  const batch = await scanner.scan({mode:'rebuild',source:descriptor,checkpoint:null,previousSessionProjection:null});
+  assert.equal(batch.checkpoint.byteOffset, Buffer.byteLength(input));
+  assert.equal(batch.entries.length, 1);
+  assert.equal(batch.entries[0].cacheReadTokens, 40);
+  assert.ok(batch.projectKeys?.length);
+});
+
+const week = 7 * 86400000;
+function sample(h, start, offset, pct, jitter = 0) {
+  observeWeek(h, {rate_limits: {limit_id:'codex', plan_type:'example',
+    secondary:{window_minutes:10080, used_percent:pct, resets_at:(start+week+jitter)/1000}}},
+    start+offset);
+}
+function pricedUsage(time, input = 100) {
+  return {timestampMs:time,model:'gpt-6.3-astra',inputTokens:input,
+    cacheReadTokens:20,outputTokens:10,costUSD:input/100};
+}
+
+test('replay truncates at an early reset, coalesces drift, filters projects, and preserves live rows', () => {
+  const h = newHistory();
+  const start = Date.UTC(2025, 1, 1);
+  // Put both requests in the same minute, on opposite sides of the reset.
+  const next = start + 2 * 86400000 + 16000;
+  sample(h,start,5000,0);
+  sample(h,start,3600000,20,30000);
+  sample(h,next,2000,0);
+  sample(h,next,3600000,40);
+  addHistoryUsage(h,pricedUsage(next-1));
+  addHistoryUsage(h,pricedUsage(next,200));
+  const excluded = {...newHistory(),projects:['hidden']};
+  addHistoryUsage(excluded,pricedUsage(start+5000,5000));
+  const ignore = keys => keys.includes('hidden');
+  const now = next+week+10000;
+  const results = replayWeeks([], [h,excluded], ignore, now);
+  assert.equal(results.length,2);
+  assert.equal(results[1].end,next);
+  assert.equal(results[1].pct,20);
+  assert.equal(results[1].models[0].tokens,130);
+  assert.equal(results[0].models[0].tokens,230);
+  assert.equal(results[0].full,5);
+  const live = {...results[0],source:'live',pct:60};
+  const merged = replayWeeks([live,results[1]], [h],ignore,now);
+  assert.deepEqual(merged,[live,results[1]]);
+  assert.deepEqual(replayWeeks([], [h],ignore,next+10000,next+week),[results[1]]);
+});
+
+test('cycle projections apply corrections, suppress suspect estimates and never invent missing windows', () => {
+  const start = Date.UTC(2025,1,1);
+  const original = pricedUsage(start+1);
+  const h = newHistory();
+  addHistoryUsage(h,original);
+  assert.deepEqual(replayWeeks([], [h],()=>false,start+2*week),[]);
+  sample(h,start,1,40);
+  sample(h,start,2000,20);
+  const {codexHistory} = reviseHistory({codexHistory:h}, [pricedUsage(start+1,125)], [original]);
+  const [r] = replayWeeks([], [codexHistory],()=>false,start+2*week);
+  assert.equal(r.models[0].input,125);
+  assert.equal(r.partial,true);
+  assert.equal(r.full,null);
+  assert.equal(r.source,'replay');
+});
+
+test('both stores replay an archived week once and keep it after an unchanged refresh', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-replay-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const start = Date.UTC(2025,0,1);
+  const at = new Date(start+60000).toISOString();
+  const file = path.join(dir,'example.jsonl.zst');
+  const line = JSON.parse(codexTokenLine(at,100,40,20));
+  line.payload.rate_limits.secondary = {window_minutes:10080,used_percent:10,resets_at:(start+week)/1000};
+  fs.writeFileSync(file,zstdCompressSync(codexLine('session_meta',at,
+    {id:'local',model:'gpt-6.3-astra'})+'\n'+JSON.stringify(line)+'\n'));
+  for (const storage of [new InMemoryUsageIndexStorage(),new SqliteUsageIndexStorage(':memory:')]) {
+    const index = new DefaultUsageIndex(storage,()=>start+2*week);
+    try {
+      const {descriptor,scanner} = buildCodexUsageIndexSource({}, {filePath:file});
+      await index.refreshSource(descriptor,scanner);
+      assert.equal((await index.refreshSource(descriptor,scanner)).status,'unchanged');
+      const [p] = await index.readSessionProjections();
+      const [r] = replayWeeks([], [p.payload.codexHistory],()=>false,start+2*week);
+      assert.equal(r.models[0].tokens,120);
+      assert.equal(r.models[0].cached,40);
+      assert.equal(r.pct,10);
+    } finally { await index.close(); }
+  }
 });
