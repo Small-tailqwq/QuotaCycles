@@ -1,4 +1,4 @@
-/// User-selected Codex calibration is independent of the packed v4 history.
+/// User-selected Codex calibration is independent of the packed history.
 namespace store.pins
 
 pub fn load(path: str) -> core.pins.Book needs { std.sys.Fs } {

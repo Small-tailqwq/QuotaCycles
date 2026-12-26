@@ -12,17 +12,17 @@ cc=(xcrun clang -std=c23 -Wall -Wextra -Werror -O2)
 "${cc[@]}" -fobjc-arc macOS/tests/tray_tests.m -framework AppKit -o target/tests/tray
 "${cc[@]}" -fobjc-arc macOS/tests/http_tests.m -framework Foundation -framework CFNetwork -lcurl -o target/tests/http
 "${cc[@]}" -fobjc-arc macOS/tests/platform_tests.m -framework Foundation -framework Security -framework LocalAuthentication -o target/tests/platform
+"${cc[@]}" -fobjc-arc macOS/tests/live_tests.m -framework Foundation -framework CoreServices -o target/tests/live
 target/tests/sqlite
 target/tests/http
 target/tests/platform
 target/tests/tray
+target/tests/live
 
 "$BLOOD" build hemoquota.main --dev -o target/tests/HemoQuota
 python3 macOS/tests/logs_test.py target/tests/HemoQuota
 
 if [[ "${1:-}" == --gui ]]; then
-    "${cc[@]}" -fobjc-arc macOS/tests/live_tests.m -framework Foundation -framework CoreServices -o target/tests/live
-    target/tests/live
     target/tests/tray --appkit --demo --track
     target/tests/HemoQuota --demo --lang en --height 1630 --headless-render target/tests/demo.png
     target/tests/HemoQuota --demo --lang zh --view settings --headless-render target/tests/settings.png

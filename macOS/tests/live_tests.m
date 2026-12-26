@@ -5,7 +5,10 @@
 #import "../../ffi/macos_live.m"
 
 static unsigned wakes;
-void hq_wake_ui(void) { ++wakes; }
+void hq_refresh_ready(uint64_t mapped_bytes) {
+    (void)mapped_bytes;
+    ++wakes;
+}
 
 static void pump(double seconds) {
     [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];

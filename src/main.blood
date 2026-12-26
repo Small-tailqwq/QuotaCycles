@@ -292,14 +292,14 @@ priv fn run_dump_live_summary() -> u8 needs {
 }
 
 priv fn declare_shell(s: hemoquota.ui.UiState, mut sh: ui.app.Shell<hemoquota.ui.WinId, hemoquota.ui.UiMsg>) {
-    // Blood initializes AppKit at first window creation. On a menu-only
-    // Mac launch, bootstrap once and then release the hidden render resources.
-    if s.dashboard_visible || s.bootstrap_hidden_window {
+    // Omit hidden windows so Runner disposes their swapchains and text atlases.
+    // The windowless runner still dispatches timers and wakes on tray/worker messages.
+    if s.dashboard_visible {
         let main_spec = ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size.new(540.0, 960.0)
                 min: .Some(ui.app.Size.new(440.0, 680.0))
-                visible: s.dashboard_visible
+                visible: true
             }
             theme: .Dark
             capacity: 512u64
@@ -420,7 +420,8 @@ priv fn bg_worker_loop(
         }
         let snap = if local_pins { svc.refresh_local_pins(now_wall_ms()) }
             else { svc.refresh(manual, now_wall_ms()) }
-        // Only park after saving. A local pin scan can be newer than the map.
+        // Local measurements have unsaved index changes. Keep them in memory
+        // until a full refresh writes a matching ledger generation.
         parked = if local_pins { std.ReadMap.empty() }
             else { store.snapshot.park_indexes(svc.ledger_path, mut svc.ledger, svc.last_save) }
         let _ = snap_tx.try_send(app.state.RefreshResult {
@@ -478,7 +479,7 @@ priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.
             let action = hemoquota.ffi.tray_poll_action()
             if action != .None { r.wake_now(); r.invalidate_all() }
             match action {
-                .OpenSettings => { st.dashboard_visible = true; st.page = .Settings; st.bump_rev() }
+                .OpenSettings => { st.show_dashboard(true); st.page = .Settings }
                 .ToggleUsd => { st.usd = !st.usd; st.bump_rev() }
                 .ToggleDashboard => {
                     st.show_dashboard(!st.dashboard_visible)
@@ -548,7 +549,6 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
         }
     }
     update_tray_menu(st)
-    st.bootstrap_hidden_window = std.os.macos() && !st.dashboard_visible && !st.hud_open
     // Transfer the single decoded ledger to the worker. No second disk read or clone.
     let boot = std.sync.Channel.new<app.service.AppService>(1u64)
     defer std.sync.Channel.release(move boot)
@@ -573,10 +573,6 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
         let r = ui.app.Runner.open<hemoquota.ui.WinId, hemoquota.ui.UiMsg>()
         if tray_ok { r.set_quit_policy(.Explicit) }
         while r.next(mut st, declare_shell, draw_window, hemoquota.ui.update_ui_state) {
-            if st.bootstrap_hidden_window {
-                st.bootstrap_hidden_window = false
-                r.wake_now()
-            }
             track_scroll(mut r, mut st)
             if st.config_dirty {
                 st.config_dirty = false
@@ -597,7 +593,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 let action = hemoquota.ffi.tray_poll_action()
                 if action != .None { r.wake_now(); r.invalidate_all() }
                 match action {
-                    .OpenSettings => { st.dashboard_visible = true; st.page = .Settings; st.bump_rev() }
+                    .OpenSettings => { st.show_dashboard(true); st.page = .Settings }
                     .ToggleUsd => { st.usd = !st.usd; st.bump_rev() }
                     .ToggleDashboard => {
                         st.show_dashboard(!st.dashboard_visible)

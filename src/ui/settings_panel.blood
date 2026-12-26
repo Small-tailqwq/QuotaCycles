@@ -66,7 +66,7 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
             v.row("lang_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.text("lbl", t(lang, "显示语言", "Language"), body_st)
                 v.space()
-                draw_choice_btn(mut v, "lang_zh", "中文", cfg.lang is .Zh, .SetLang(.Zh))
+                draw_choice_btn(mut v, "lang_zh", t(lang, "中文", "Chinese"), cfg.lang is .Zh, .SetLang(.Zh))
                 draw_choice_btn(mut v, "lang_en", "English", cfg.lang is .En, .SetLang(.En))
             }
 
@@ -131,12 +131,12 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
             if !s.usd {
                 v.rect("div_base", ui.Box { h: .Fixed(1.0), style: div_st })
                 v.row("base_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("b_lbl", t(lang, "Pro 100 参考", "Pro 100 Ref"), quiet_st)
+                    v.text("b_lbl", t(lang, "Pro 100 参考（C 点）", "Pro 100 credits"), quiet_st)
                     v.space()
-                    draw_choice_btn(mut v, "b_25k", "25k C", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
-                    draw_choice_btn(mut v, "b_27k", "27k C", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
-                    draw_choice_btn(mut v, "b_28k", "28k C", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
-                    draw_choice_btn(mut v, "b_30k", "30k C", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
+                    draw_choice_btn(mut v, "b_25k", "25k", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
+                    draw_choice_btn(mut v, "b_27k", "27k", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
+                    draw_choice_btn(mut v, "b_28k", "28k", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
+                    draw_choice_btn(mut v, "b_30k", "30k", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
                 }
             }
         }

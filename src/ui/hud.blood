@@ -25,7 +25,7 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
 
     let amounts = codex_amounts(s, s.snap.codex_7d, true)
     let rem_7d_c_str = match amounts.left {
-        .Some(rc) => if amounts.pinned || amounts.reference.is_some() { "≈${codex_short(rc, s.usd)}" } else { codex_short(rc, s.usd) }
+        .Some(rc) => if amounts.pinned || amounts.reference.is_some() { "≈${codex_short(rc, s.usd, lang)}" } else { codex_short(rc, s.usd, lang) }
         .None => fmt_pct_int(rem_7d)
     }
     let reset_str = if has_5h {
@@ -58,7 +58,11 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
             if has_5h {
                 v.text("k5", "5h", label_st)
                 let short_value = match pinned_estimate(s, s.snap.codex_5h, false) {
-                    .Some(p) => "≈${codex_short(p.left, s.usd)}"
+                    .Some(p) => {
+                        let amount = if !is_zh(lang) && amounts.left.is_some() { codex_amount(p.left, s.usd) }
+                            else { codex_short(p.left, s.usd, lang) }
+                        "≈$amount"
+                    }
                     .None => fmt_pct_int(rem_5h)
                 }
                 v.text("v5", short_value, val_pri_st)

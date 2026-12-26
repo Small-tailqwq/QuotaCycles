@@ -1,17 +1,17 @@
 # HemoQuota for Mac
 
-HemoQuota runs on **macOS 15 or later** on Apple silicon and Intel Macs with Metal. The app is self-contained. The original Blood code still draws the dashboard, rings, charts and mini HUD and computes the estimates.
+This community port of [HemoQuota 2.1.0](https://github.com/Small-tailqwq/HemoQuota/tree/923ab28ca021a555a24e2d3f3c7399437ea2ec7e) runs on **macOS 15 or later** on Apple silicon and Intel Macs with Metal. The app is self-contained. The original Blood code still draws the dashboard, rings, charts and mini HUD and computes the estimates.
 
 ## Get started
 
 1. If you have the ZIP, double-click it to extract **HemoQuota.app**. You can move the app to Applications or open it where it is. The local build is ad-hoc signed and has not been notarized by Apple. A downloaded copy may be blocked by Gatekeeper. You can also build the app locally from this source.
-2. Double-click the app. The first launch starts a local log scan and opens the dashboard. The initial language follows the Mac's preferred language, with English as the fallback. Change it using **中文** or **EN**.
+2. Double-click the app. The first launch starts a local log scan and opens the dashboard. The initial language follows the Mac's preferred language, with English as the fallback. Change it using **ZH** or **EN**.
 3. Click the blood drop in the menu bar to show or hide the dashboard. Closing the live window leaves the menu item running. Subsequent launches can start with the dashboard hidden. **Control-click** or **right-click** the drop for settings, refresh, Codex API USD, mini HUD, Keychain access and quit.
 4. Drag the drop on the left of the mini HUD to move it. Click the numbers to open the dashboard. Use **⌘,** for settings, **⌘R** to refresh, **⌘W** to close the dashboard and **⌘Q** to quit.
 
 **Strict Local Proxy** is the default. Without a supported local proxy, HemoQuota can still show data found in local logs and caches. To permit direct connections to the providers, choose **Settings → Auto / Direct**. To use an existing Keychain login, Control-click the menu bar drop, enable **Use Keychain Logins**, then click **Refresh** if necessary. macOS may ask for access. Sign in or renew expired credentials in the provider's own app.
 
-API USD and C-points are estimates. Dollar values compare usage at API rates and have no cash value. Missing observations, multiple devices and changes of account can affect the estimates. No current quota window means HemoQuota has no usable percentage for that period.
+Codex credits and API USD are estimates. Dollar values compare usage at API rates and have no cash value. Missing observations, multiple devices and changes of account can affect the estimates. No current quota window means HemoQuota has no usable percentage for that period.
 
 ## Live Codex estimates
 
@@ -22,11 +22,11 @@ API USD and C-points are estimates. Dollar values compare usage at API rates and
 
 While a pin is open, macOS file notifications trigger incremental checks of Codex session logs. A new reading normally appears within a few seconds of the log update. This check makes no network or Keychain requests. Normal provider cooldowns and the periodic refresh still apply. If spending arrives before the next quota reading, the last matched estimate stays on screen. Before the first drop there is no interval estimate.
 
-For example, if the quota moves from 80% to 75% while local spending increases by 500 C, estimated capacity is 10,000 C. At 70% with 1,200 C spent since the same start, capacity rises to 12,000 C. Lock it there and at 60% the estimate is still 12,000 C full with 7,200 C left. **API USD** uses the cost change over the same interval.
+For example, if the quota moves from 80% to 75% while local spending increases by 500 credits, estimated capacity is 10,000 credits. At 70% with 1,200 credits spent since the same start, capacity rises to 12,000 credits. Lock it there and at 60% the estimate is still 12,000 credits with 7,200 left. **API USD** uses the cost change over the same interval.
 
 Aim for at least five percentage points to reduce rounding error. ChatGPT, Skydive or other devices using the same allowance during the measurement can skew it. Earlier usage does not enter the calculation. A new cycle, account or plan invalidates the affected pair. Historical learning stays independent.
 
-When a delayed Fast tag arrives, the app checks that the API-equivalent cost of the work before the start pin still matches. If so, it applies the same pricing correction to the live baseline. This keeps old work out of the new interval and leaves locked pairs unchanged.
+A late Fast tag can change the price of an earlier turn. For an open pin, HemoQuota checks the API-equivalent cost of work preceding the start. If it still matches, the app corrects that baseline too, so work before the start stays out of the interval. Locked estimates stay fixed.
 
 The start and any locked endpoint persist locally in `codex-pins.json` beside the ledger. The live endpoint is calculated in memory. An open measurement resumes after restart, including an open pin saved by the earlier Mac build. The file holds only an opaque profile key, observation/reset times, meter values, local totals and the enabled state. **Reset Cache** clears both windows. Demo pins are temporary.
 
@@ -42,10 +42,13 @@ The start and any locked endpoint persist locally in `codex-pins.json` beside th
 
 ## Build and test
 
+[GitHub Actions](https://github.com/Small-tailqwq/HemoQuota/actions/workflows/macos.yml) runs the offline suite on Apple silicon and builds a universal ZIP. Both Apple silicon and Intel runners extract the same archive, verify both slices and the ad-hoc signature, and run the packaged executable against synthetic logs. Download **HemoQuota-macOS-universal.zip** from a successful run within 14 days. GUI checks run separately on a Mac with a graphical session.
+
 Use an Apple silicon Mac with macOS 15+ and Xcode Command Line Tools 16.3+ including Git and Clang. Run from the repository root.
 
 ```sh
 ./scripts/build-macos.sh
+./scripts/verify-macos.sh
 ./scripts/test-macos.sh --gui
 ```
 
@@ -71,9 +74,9 @@ Use `--bench-scan DIR` for a read-only cold and warm Codex scan. The separate `-
 
 ## Port notes
 
-The macOS link section in `package.blood` selects the native implementations under `ffi/macos_*`. The Windows section retains the original C sources. AppKit provides the status item and callbacks, Blood uses Metal and CoreText, SQLite opens the existing databases read-only, and system libcurl uses CFNetwork proxy information. The scanner migrates v4 ledgers to v5 for late-arriving speed tags. After a successful full save, the worker can release its scan indexes and reload them from a read-only map. An optional older QuotaCycles database under `~/Library/Application Support/QuotaCycles/usage-index.sqlite` is opened read-only to recover speed tiers on unique matches. The accompanying tests cover both incomplete writes and rewritten or compressed session files.
+The macOS link section in `package.blood` selects the native implementations under `ffi/macos_*`. Windows continues to use Win32. AppKit provides the status item and callbacks, Blood uses Metal and CoreText, SQLite opens the existing databases read-only, and system libcurl uses CFNetwork proxy information. The app reads version 4 and 5 ledgers and saves version 5 with per-turn speed information. The accompanying tests cover both incomplete writes and rewritten or compressed session files.
 
-HemoQuota is distributed under the [MIT license](../LICENSE). The app bundles the license and third-party notices from the [Blood 0.0.23 distribution](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The build script retrieves that verified distribution if a separately installed compiler is missing these notices.
+HemoQuota is distributed under the [MIT license](../LICENSE). The app includes the [Blood license](licenses/Blood/LICENSE) and [third-party notices](licenses/Blood/THIRD-PARTY-NOTICES.md). The macOS port was contributed by the community. HemoQuota is independent of the supported providers.
 
 ## 中文快速上手
 

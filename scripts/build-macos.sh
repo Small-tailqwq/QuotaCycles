@@ -25,17 +25,7 @@ resources="$app/Contents/Resources"
 mkdir -p "$resources/Licenses" "$app/Contents/MacOS" target/HemoQuota.iconset
 cp macOS/Info.plist "$app/Contents/Info.plist"
 cp LICENSE "$resources/Licenses/HemoQuota.txt"
-# Ship the unchanged license texts from the pinned compiler distribution.
-notices="$(dirname "$(realpath "$(command -v "$BLOOD")")")"
-for name in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
-    if [[ ! -f "$notices/$name" ]]; then
-        hemoquota_unpack_blood
-        notices="$distribution"
-        break
-    fi
-done
-mkdir -p "$resources/Licenses/Blood"
-cp "$notices"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$resources/Licenses/Blood/"
+cp -R macOS/licenses/Blood "$resources/Licenses/"
 plutil -lint "$app/Contents/Info.plist"
 xcrun clang -std=c23 -fobjc-arc -framework AppKit macOS/icon.m -o target/icon
 target/icon target/HemoQuota.iconset

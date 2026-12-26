@@ -66,7 +66,6 @@ pub struct UiState {
     pub dashboard_visible: bool = true
     pub headless_only_hud: bool = false
     pub headless: bool = false
-    pub bootstrap_hidden_window: bool = false
     pub pulse_anim: bool = false
     pub odo_moving: bool = false
     pub tray_active: bool = false
@@ -199,6 +198,38 @@ pub fn t(lang: app.state.Lang, zh: str, en: str) -> str {
     }
 }
 
+/// The v4/v5 ledger stores the original reason, regardless of display language.
+/// Keep those values intact for history eligibility and translate at draw time.
+priv fn label_cycle_reason(lang: app.state.Lang, reason: str) -> str {
+    match reason {
+        "" => t(lang, "计入", "Counted")
+        "归属不明" => t(lang, "归属不明", "Unattributed")
+        "记录不全" => t(lang, "记录不全", "Incomplete")
+        "费率不全" => t(lang, "费率不全", "Missing rates")
+        "混合模型" => t(lang, "混合模型", "Mixed models")
+        "消耗不足" => t(lang, "消耗不足", "Low usage")
+        "不可外推" => t(lang, "不可外推", "No estimate")
+        "进行中" | "Active" => t(lang, "进行中", "Active")
+        _ => t(lang, "未计入", "Excluded")
+    }
+}
+
+/// Never display a message formatted in the language of a previous refresh.
+priv fn label_claude_status(s: UiState) -> str {
+    let lang = s.snap.config.lang
+    let .Some(status) = s.info.claude_status else {
+        return t(lang, "正在读取 Claude 用量…", "Reading Claude usage…")
+    }
+    app.service.claude_status_source_and_text(status, s.snap.claude_local.has_data, lang).1
+}
+
+priv fn label_codex_left(lang: app.state.Lang, usd: bool, a: CodexAmounts) -> str {
+    let unit = if usd { "USD" } else { "Credits" }
+    if a.tracking { return t(lang, "实时估算剩余", "$unit left (live)") }
+    if a.pinned { return t(lang, "双点估算剩余", "$unit left (pins)") }
+    if usd { t(lang, "剩余 API 等值", "API USD left") } else { t(lang, "剩余 C 点", "Credits left") }
+}
+
 pub fn label_source(lang: app.state.Lang, src: app.state.QuotaSourceKind) -> str {
     match src {
         .LiveApi => t(lang, "实时 API", "Live API"),
@@ -255,6 +286,12 @@ pub fn color_alert(lvl: app.state.AlertLevel) -> ui.Color {
     }
 }
 
+priv fn set_language(mut s: UiState, lang: app.state.Lang) {
+    s.snap.config.lang = lang
+    s.config_dirty = !s.snap.is_demo
+    s.bump_rev()
+}
+
 /// Shared UI state transition handler used by both `main.blood` and headless `ui_tests.blood`.
 pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
     match msg {
@@ -273,57 +310,10 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             }
         }
         .ToggleLang => {
-            let next: app.state.Lang = match s.snap.config.lang {
-                .Zh => .En
-                .En => .Zh
-            }
-            s.snap.config.lang = next
-            s.config_dirty = !s.snap.is_demo
-            if s.snap.is_demo {
-                let hud = s.hud_open
-                let proxy = s.snap.config.proxy_mode
-                let sky = s.snap.config.skydive_enabled
-                let ag3p = s.snap.config.antigravity_show_third_party
-                let warn = s.snap.config.alert_warn_pct
-                let crit = s.snap.config.alert_crit_pct
-                let current = s.snap.codex_7d.clone()
-                let stamp = s.snap.now_ms
-                s.snap = app.state.demo_snapshot(next)
-                s.snap.codex_7d = move current
-                s.snap.now_ms = stamp
-                s.snap.config.mini_hud_enabled = hud
-                s.snap.config.proxy_mode = proxy
-                s.snap.config.skydive_enabled = sky
-                s.snap.config.antigravity_show_third_party = ag3p
-                s.snap.config.alert_warn_pct = warn
-                s.snap.config.alert_crit_pct = crit
-            }
-            s.bump_rev()
+            let next: app.state.Lang = if s.snap.config.lang == .Zh { .En } else { .Zh }
+            set_language(mut s, next)
         }
-        .SetLang(next) => {
-            s.snap.config.lang = next
-            s.config_dirty = !s.snap.is_demo
-            if s.snap.is_demo {
-                let hud = s.hud_open
-                let proxy = s.snap.config.proxy_mode
-                let sky = s.snap.config.skydive_enabled
-                let ag3p = s.snap.config.antigravity_show_third_party
-                let warn = s.snap.config.alert_warn_pct
-                let crit = s.snap.config.alert_crit_pct
-                let current = s.snap.codex_7d.clone()
-                let stamp = s.snap.now_ms
-                s.snap = app.state.demo_snapshot(next)
-                s.snap.codex_7d = move current
-                s.snap.now_ms = stamp
-                s.snap.config.mini_hud_enabled = hud
-                s.snap.config.proxy_mode = proxy
-                s.snap.config.skydive_enabled = sky
-                s.snap.config.antigravity_show_third_party = ag3p
-                s.snap.config.alert_warn_pct = warn
-                s.snap.config.alert_crit_pct = crit
-            }
-            s.bump_rev()
-        }
+        .SetLang(next) => { set_language(mut s, next) }
         .Pins(action) => { s.pin_action(action) }
         .ToggleUsd => { s.usd = !s.usd; s.bump_rev() }
         .ToggleHud => {

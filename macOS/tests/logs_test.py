@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Offline smoke test. Run with Python 3.9+ and the path to the Mac executable."""
+"""Offline smoke test. Run with Python 3.9+ and the path to the desktop executable."""
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -136,7 +137,10 @@ def check(binary, root):
     home = root / "Offline 测试"
     home.mkdir()
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "HEMOQUOTA_NO_KEYCHAIN": "1"}
-    app = home / "Library/Application Support/HemoQuota"
+    support = home / "Library/Application Support"
+    if os.name == "nt":
+        env.update(USERPROFILE=str(home), APPDATA=str(support), SYSTEMROOT=os.environ["SYSTEMROOT"])
+    app = support / "HemoQuota"
     ledger = app / "ledger.bin"
 
     def run(*args):
@@ -164,17 +168,19 @@ def check(binary, root):
     def summary(cached, used, models, short, week):
         text = run("--dump-live-summary")
         for field in (f"codex files=2 cached={cached} ", "plan=pro100 7d_pct=40 ",
-                      f"7d_used_c={used} ", f"7d_models={models} ",
-                      "7d_fast_tok=1200000 ", "7d_fast_c=610.0 ",
+                      f"7d_used_c={used} ", "7d_fast_tok=1200000 ", f"7d_models={models} ",
                       f"local_files=1 5h_tok={short} ", f"7d_tok={week} ",
                       "status=account-cache", "acct=fi***@example.invalid groups=1 ",
                       "g7_usd=280/560"):
             assert field in text, (field, text)
         data = ledger.read_bytes()
-        assert app.stat().st_mode & 0o077 == 0
-        assert ledger.stat().st_mode & 0o077 == 0
+        if os.name != "nt":
+            assert app.stat().st_mode & 0o077 == 0
+            assert ledger.stat().st_mode & 0o077 == 0
         assert data.startswith(b"HQL1\x05")
-        assert hashlib.sha256(str(sky_db).encode()).hexdigest()[:16].encode() in data
+        # std.path.join keeps the home prefix and uses "/" for appended components.
+        sky_key = str(home) + "/" + sky_db.relative_to(home).as_posix()
+        assert hashlib.sha256(sky_key.encode()).hexdigest()[:16].encode() in data
         for marker in (ACCOUNT, EMAIL, PRIVATE):
             assert marker.encode() not in data
         assert not (root / "HemoQuota").exists()

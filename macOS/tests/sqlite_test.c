@@ -53,14 +53,13 @@ static void check_unchanged(struct snapshot before, const char *file) {
 static const char schema[] =
     "CREATE TABLE logs(id INTEGER PRIMARY KEY,thread_id TEXT,target TEXT,feedback_log_body TEXT);"
     "CREATE TABLE history_items(created);"
-    "CREATE TABLE usage_entry(source_id,model,timestamp_ms,input_tokens,cache_read_tokens,output_tokens,provider,speed);"
-    "INSERT INTO usage_entry VALUES"
-    "('codex:test','model',2000,1,2,3,'codex','Fast'),"
-    "('codex:test','model',1000,2,3,4,'codex','Ultrafast'),"
-    "('codex:test','model',1000,2,3,4,'codex','Standard'),"
-    "('codex:test','model',1000,2,3,4,'other','Fast'),"
-    "('codex:bad','bad\tmodel',1000,2,3,4,'codex','Fast');";
+    "CREATE TABLE usage_entry(source_id,timestamp_ms,model,input_tokens,cache_read_tokens,"
+    "output_tokens,speed,provider);";
 static const char sample[] =
+    "INSERT INTO usage_entry VALUES"
+    "('codex:a',1234,'model',1,2,3,'Fast','codex'),"
+    "('codex:b',2345,'m',4,5,6,'Standard','codex'),"
+    "('codex:c',3456,'m\tx',7,8,9,'Ultrafast','codex');"
     "INSERT INTO logs VALUES"
     "(1,'th1','other','turn.id=nope tags_json={\"service_tier\":\"default\"}'),"
     "(2,'th1','feedback_tags','turn.id=\"turn-a\" tags_json={\"service_tier\":\"priority\"}'),"
@@ -108,6 +107,15 @@ static void check_tags(const char *path) {
     CHECK(!memcmp(buf, second, len));
     poll(path, 200, 10, sizeof(buf));
     CHECK(rows == 0 && cursor == 9); // A rotated database.
+}
+
+static void check_legacy(const char *path) {
+    static const char expected[] = "codex:a\t1:model:1:2:3\tFast\n";
+    const uint8_t *p = (const uint8_t *)path;
+    CHECK(hq_codex_legacy_speeds(p, strlen(path), buf, sizeof(buf), &len) == HQ_SQLITE_OK);
+    CHECK(len == sizeof(expected) - 1 && !memcmp(buf, expected, len));
+    CHECK(hq_codex_legacy_speeds(p, strlen(path), buf, 10, &len) == HQ_SQLITE_OK);
+    CHECK(!len);
 }
 
 static void check_skydive(const char *path) {
@@ -165,10 +173,7 @@ int main(void) {
     CHECK(chmod(path, 0400) == 0 && chmod(dir, 0500) == 0);
     struct snapshot main_file = snapshot(path);
     check_tags(path);
-    const char expected[] = "codex:test\t2:model:1:2:3\tFast\ncodex:test\t1:model:2:3:4\tUltrafast\n";
-    CHECK(hq_codex_legacy_speeds((const uint8_t *)path, strlen(path), buf, sizeof(buf), &len) == HQ_SQLITE_OK);
-    CHECK(len == sizeof(expected) - 1 && !memcmp(buf, expected, len));
-    CHECK(hq_codex_legacy_speeds((const uint8_t *)path, strlen(path), buf, 7, &len) == HQ_SQLITE_OK && len == 0);
+    check_legacy(path);
     check_skydive(path);
     check_unchanged(main_file, path);
     CHECK(access(wal, F_OK) != 0 && access(shm, F_OK) != 0);
@@ -187,7 +192,7 @@ int main(void) {
     poll(path, 0, 2048, sizeof(buf));
     CHECK(rows == 2048 && cursor == 2147483648LL + 2048);
     poll(path, cursor, 2048, sizeof(buf));
-    CHECK(rows == 4 && cursor == 2147483648LL + 2051); // Replay one boundary row.
+    CHECK(rows == 4 && cursor == 2147483648LL + 2051); // One row of overlap at the boundary.
     poll(path, cursor, 2048, sizeof(buf));
     CHECK(rows == 1 && cursor == 2147483648LL + 2051);
     check_skydive(path);

@@ -204,7 +204,7 @@ static void testAppKit(void) {
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         assert(hq_tray_set_vitality(0) == -1);
         assert(hq_tray_init(NULL, 0, 0) == -1);
-        hq_wake_ui();
+        hq_refresh_ready(0);
     });
     NSEvent *wake = [NSApp nextEventMatchingMask:NSEventMaskApplicationDefined
                                        untilDate:[NSDate dateWithTimeIntervalSinceNow:2]

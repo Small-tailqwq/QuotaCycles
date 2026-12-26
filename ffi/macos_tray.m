@@ -1,7 +1,7 @@
 // AppKit implementation of the same tray ABI as the Windows host.
 // TraySys is confined to the UI thread. Only UiWake is shared with the scanner.
 #import <AppKit/AppKit.h>
-#import "tray_shim.h"
+#include "tray_shim.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -185,7 +185,7 @@ static HQStatusController *tray;
 
 - (void)sendAction:(uint32_t)action {
     enqueue(&actions, action);
-    hq_wake_ui();
+    hq_refresh_ready(0);
 }
 
 - (void)selectItem:(NSMenuItem *)sender {
@@ -341,7 +341,8 @@ static HQStatusController *tray;
 
 // Match Blood's own sentinel. Creating and posting the event is always done on
 // the main queue, so the scanner never touches AppKit or waits for menu tracking.
-void hq_wake_ui(void) {
+void hq_refresh_ready(uint64_t mapped_bytes) {
+    (void)mapped_bytes;
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             if (!NSApp) return;
@@ -351,11 +352,6 @@ void hq_wake_ui(void) {
             if (wake) [NSApp postEvent:wake atStart:NO];
         }
     });
-}
-
-void hq_refresh_ready(uint64_t mapped_bytes) {
-    (void)mapped_bytes;
-    hq_wake_ui();
 }
 
 void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud, uint32_t usd) {
@@ -439,7 +435,7 @@ uint32_t hq_tray_poll_action(void) {
         @autoreleasepool { [tray installHostActions:nil]; }
     }
     uint32_t action = dequeue(&actions);
-    if (actions.count) hq_wake_ui();
+    if (actions.count) hq_refresh_ready(0);
     return action;
 }
 

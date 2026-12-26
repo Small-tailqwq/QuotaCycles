@@ -1,6 +1,7 @@
 // Native implementation of the SQLite ABI used by src/ffi/winsqlite.blood.
 // Link with macOS libsqlite3. Only the extracted tags and timestamps cross the ABI.
 #include "winsqlite_ro.h"
+#include "legacy_speeds.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -192,57 +193,38 @@ done:
     return status;
 }
 
-// Match the existing Windows migration ABI. The caller joins each fingerprint
-// to one local usage row. No stored account, cost or balance is imported.
 int32_t hq_codex_legacy_speeds(
-    const uint8_t *path, size_t length, uint8_t *out, size_t capacity, uint64_t *out_len
+    const uint8_t *path, size_t path_len,
+    uint8_t *out, size_t cap, uint64_t *out_len
 ) {
-    if (out_len) *out_len = 0;
-    if (!out || !out_len || !capacity) return HQ_SQLITE_ERR_BAD_ARG;
+    if (!out_len || !out || !cap) return HQ_SQLITE_ERR_BAD_ARG;
+    *out_len = 0;
     sqlite3 *db = NULL;
-    int32_t status = open_readonly(path, length, &db);
+    int32_t status = open_readonly(path, path_len, &db);
     if (status != HQ_SQLITE_OK) return status;
-    sqlite3_busy_timeout(db, 200);
+
     sqlite3_stmt *stmt = NULL;
-    static const char query[] =
-        "SELECT source_id,printf('%lld:%s:%lld:%lld:%lld',timestamp_ms/1000,"
-        "model,input_tokens,cache_read_tokens,output_tokens),speed "
-        "FROM usage_entry WHERE provider='codex' AND speed IN ('Fast','Ultrafast') "
-        "AND length(source_id) BETWEEN 7 AND 128 AND length(model) BETWEEN 1 AND 96 "
-        "AND timestamp_ms>0 AND input_tokens>=0 AND output_tokens>=0 AND cache_read_tokens>=0 "
-        "ORDER BY timestamp_ms DESC LIMIT 32768";
     status = HQ_SQLITE_ERR_QUERY;
-    if (!prepare(db, query, &stmt)) goto done;
-    size_t pos = 0;
-    for (;;) {
-        int rc = sqlite3_step(stmt);
-        if (rc == SQLITE_DONE) break;
-        if (rc != SQLITE_ROW) goto done;
-        const unsigned char *parts[3];
-        size_t sizes[3];
-        size_t width = 3;
-        bool valid = true;
-        for (int i = 0; i < 3; ++i) {
-            parts[i] = sqlite3_column_text(stmt, i);
-            sizes[i] = (size_t)sqlite3_column_bytes(stmt, i);
-            if (!parts[i] || !sizes[i] || sizes[i] > 512 ||
-                strcspn((const char *)parts[i], "\t\r\n") != sizes[i]) {
-                valid = false;
-                break;
+    if (prepare(db, HQ_LEGACY_SPEEDS_SQL, &stmt)) {
+        size_t pos = 0;
+        int rc;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            size_t begin = pos;
+            for (int col = 0; col < 3; ++col) {
+                const char *value = (const char *)sqlite3_column_text(stmt, col);
+                int n = sqlite3_column_bytes(stmt, col);
+                if (!append_speed_field(out, cap, &pos, value, n, col == 2)) {
+                    pos = begin;
+                    break;
+                }
             }
-            width += sizes[i];
+            if (cap - pos < 512) break;
         }
-        if (!valid) continue;
-        if (width > capacity - pos) break;
-        for (int i = 0; i < 3; ++i) {
-            memcpy(out + pos, parts[i], sizes[i]);
-            pos += sizes[i];
-            out[pos++] = i == 2 ? '\n' : '\t';
+        if (rc == SQLITE_DONE || rc == SQLITE_ROW) {
+            *out_len = pos;
+            status = HQ_SQLITE_OK;
         }
     }
-    *out_len = pos;
-    status = HQ_SQLITE_OK;
-done:
     sqlite3_finalize(stmt);
     sqlite3_close(db);
     return status;

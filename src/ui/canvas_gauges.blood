@@ -2,7 +2,7 @@
 /// - Blood-drop vector emblem
 /// - Dual hero vitality rings (270-deg arterial arc + outer glow halo + pace tick + GPU-only drift pulse)
 /// - Arterial burn-rate Bezier curve with translucent triangle area fill + GPU-only heartbeat pulse tracer
-/// - 7-day cycle C-point allowance trend chart with `100` prior mean baseline
+/// - 7-day cycle credit allowance trend chart with `100` prior mean baseline
 /// - Razor-thin HUD bottom arterial vitality bar
 namespace hemoquota.ui
 
@@ -233,7 +233,7 @@ priv fn bezier_pt(x0: f32, y0: f32, x1: f32, y1: f32, mid_x: f32, t: f32) -> ui.
     ui.canvas.Pt.new(bx, by)
 }
 
-/// 7-day cycle C-point allowance trend chart rendered as a Blood arterial waveform
+/// 7-day cycle credit allowance trend chart rendered as a Blood arterial waveform
 /// with drop-stems, translucent crimson gradient fill, fine dashed `100` mean baseline,
 /// and glowing arterial nodes aligned 1:1 with the x-axis grid columns below.
 pub fn allowance_trend_chart<Msg>(

@@ -68,10 +68,19 @@ pub fn codex_amount(x: f64, usd: bool) -> str {
     if usd { fmt_usd_compact(x) } else { fmt_cpoints_compact(x) }
 }
 
-pub fn codex_total(x: f64, usd: bool) -> str {
-    if usd { fmt_usd(x) } else { fmt_cpoints_full(x) }
+pub fn codex_total(x: f64, usd: bool, lang: app.state.Lang) -> str {
+    if usd { return fmt_usd(x) }
+    // English headings already identify the unit in the dashboard columns.
+    let number = fmt_credit_number(x)
+    if is_zh(lang) { with_credit_unit(number, lang) } else { number }
 }
 
-pub fn codex_short(x: f64, usd: bool) -> str {
-    if usd { fmt_usd_compact(x) } else { "${fmt_cpoints_compact(x)} C" }
+priv fn with_credit_unit(number: str, lang: app.state.Lang) -> str {
+    if number == "--" { return "--" }
+    if is_zh(lang) { return "$number C" }
+    if number == "1" || number == "1.0" { "$number credit" } else { "$number credits" }
+}
+
+pub fn codex_short(x: f64, usd: bool, lang: app.state.Lang) -> str {
+    if usd { fmt_usd_compact(x) } else { with_credit_unit(fmt_cpoints_compact(x), lang) }
 }

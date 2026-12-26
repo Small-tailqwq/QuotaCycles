@@ -19,9 +19,11 @@ priv fn pin_help(lang: app.state.Lang, status: core.pins.Status, started: bool) 
 
 priv fn pin_pct(used: f64) -> str { fmt_pct_1dp(remaining_pct_f64(used)) }
 
-priv fn pin_amount(value: f64, usd: bool) -> str {
-    if !usd && value > 0.0 && value < 10.0 { return "${fmt_f64_1dp(value)} C" }
-    codex_total(value, usd)
+priv fn pin_amount(value: f64, usd: bool, lang: app.state.Lang, unit: bool) -> str {
+    if usd { return fmt_usd(value) }
+    let number = if value > 0.0 && value < 10.0 { fmt_f64_1dp(value) }
+        else { fmt_credit_number(value) }
+    if unit || is_zh(lang) { with_credit_unit(number, lang) } else { number }
 }
 
 priv fn pin_delta(value: f64, lang: app.state.Lang) -> str {
@@ -105,19 +107,19 @@ pub fn draw_pin_panel(s: UiState, mut v: ui.View<UiMsg>) {
                     else { 0.0 }
                 if delta > 0.0 {
                     let difference = pin_delta(delta, lang)
-                    let detail = if spent > 0.0 { "${pin_amount(spent, s.usd)} · $difference" } else { difference.clone() }
+                    let detail = if spent > 0.0 { "${pin_amount(spent, s.usd, lang, true)} · $difference" } else { difference.clone() }
                     v.text("interval", detail, data_st)
                 } else if spent > 0.0 {
-                    let amount = pin_amount(spent, s.usd)
+                    let amount = pin_amount(spent, s.usd, lang, true)
                     v.text("local", t(lang, "本机已用 $amount", "$amount since start"), data_st)
                 }
             }
         }
         if point.is_some() {
             if preview is .Some(value) {
-                let cost = pin_amount(value.full / 100.0, s.usd)
-                let total = pin_amount(value.full, s.usd)
-                let left = pin_amount(value.left, s.usd)
+                let cost = pin_amount(value.full / 100.0, s.usd, lang, true)
+                let total = pin_amount(value.full, s.usd, lang, false)
+                let left = pin_amount(value.left, s.usd, lang, false)
                 v.row("result", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
                     v.text("rate", "1% ≈ $cost", hint_st)
                     v.space()
@@ -139,8 +141,8 @@ pub fn draw_pin_panel(s: UiState, mut v: ui.View<UiMsg>) {
                 }
             } else {
                 let note = if !s.usd {
-                    t(lang, "部分模型缺少 C 点费率，请切换 API 等价美元。", "Missing C-point rates. Switch to API USD for this pair.")
-                } else { t(lang, "暂无可靠的美元估算，请切换到 C 点。", "USD estimate unavailable. Switch to C-points.") }
+                    t(lang, "部分模型缺少 C 点费率，请切换 API 等价美元。", "Missing credit rates. Switch to API USD.")
+                } else { t(lang, "暂无可靠的美元估算，请切换到 C 点。", "USD estimate unavailable. Switch to credits.") }
                 v.text("unavailable", note, warn_st)
             }
         } else {

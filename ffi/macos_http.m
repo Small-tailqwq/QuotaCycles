@@ -1,7 +1,7 @@
 // macOS implementation of the Blood HttpClient ABI. CFNetwork supplies system
 // proxy policy. A fresh libcurl handle per request enforces that policy without
 // using shell commands, on-disk caches, or ambient proxy environment variables.
-#import "winhttp_shim.h"
+#include "winhttp_shim.h"
 #import <Foundation/Foundation.h>
 #import <CFNetwork/CFNetwork.h>
 #include <arpa/inet.h>

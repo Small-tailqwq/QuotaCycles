@@ -6,14 +6,22 @@ priv fn on_scene(mut s: UiState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> 
     move cmds
 }
 
-test "formatters render C-points, percentages, USD, and bilingual durations cleanly" {
+test "formatters render Codex credits, percentages, USD, and bilingual durations cleanly" {
     assert fmt_u64_commas(0u64) == "0"
     assert fmt_u64_commas(999u64) == "999"
     assert fmt_u64_commas(14816u64) == "14,816"
     assert fmt_u64_commas(1234567u64) == "1,234,567"
     assert fmt_cpoints_compact(554.79) == "555"
     assert fmt_cpoints_compact(14815.76) == "14.8k"
-    assert fmt_cpoints_full(27552.0) == "27,552 C"
+    assert codex_total(27552.0, false, .Zh) == "27,552 C"
+    assert codex_total(27552.0, false, .En) == "27,552"
+    assert label_codex_left(.En, false, CodexAmounts {}) == "Credits left"
+    assert label_codex_left(.Zh, false, CodexAmounts {}) == "剩余 C 点"
+    assert codex_short(14815.76, false, .En) == "14.8k credits"
+    assert codex_short(1.0, false, .En) == "1 credit"
+    assert codex_short(14815.76, false, .Zh) == "14.8k C"
+    assert pin_amount(1_800.0, false, .En, true) == "1,800 credits"
+    assert pin_amount(1_800.0, false, .Zh, true) == "1,800 C"
     assert fmt_pct_int(78.4) == "78%"
     assert fmt_pct_1dp(10.68) == "10.7%"
     assert fmt_usd(18.4) == "$18.40"
@@ -21,6 +29,38 @@ test "formatters render C-points, percentages, USD, and bilingual durations clea
     assert fmt_duration_ms(8_100_000i64, false) == "2h 15m"
     assert fmt_duration_ms(331_200_000i64, false) == "3d 20h"
     assert fmt_duration_ms(0i64, true) == "已重置"
+}
+
+test "cycle history localizes stored reasons including older snapshots" {
+    for (zh, en) in [
+        ("计入", "Counted"), ("归属不明", "Unattributed"), ("记录不全", "Incomplete"),
+        ("费率不全", "Missing rates"), ("混合模型", "Mixed models"), ("消耗不足", "Low usage"),
+        ("不可外推", "No estimate"), ("进行中", "Active"),
+    ] {
+        let reason = if en == "Counted" { "" } else { zh.clone() }
+        assert label_cycle_reason(.Zh, reason) == zh
+        assert label_cycle_reason(.En, reason) == en
+    }
+    assert label_cycle_reason(.Zh, "Active") == "进行中"
+    assert label_cycle_reason(.En, "未知原因") == "Excluded"
+}
+
+test "language changes apply to stale and live Claude messages without waiting for a poll" {
+    let s = UiState.from_snapshot(app.state.AppSnapshot { claude_status_text: "未检测到凭据", ..app.state.AppSnapshot {} }, false)
+    let w = ui.Scene.open<UiMsg>(512, 520.0, 820.0)
+    let sh = ui.FakeShell {}
+    let lang_btn = ui.key("root").child("header").child("toolbar").child("btn_lang")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    w.input_with(mut s, .Activate { id: lang_btn }, draw_dashboard_window, on_scene)
+    assert s.snap.config.lang == .En && s.config_dirty
+    assert label_claude_status(s) == "Reading Claude usage…"
+    s.info.claude_status = .Some(.NoCredentials)
+    assert label_claude_status(s) == "No Credentials"
+    s.snap.claude_local.has_data = true
+    assert label_claude_status(s) == "Claude Code credentials missing."
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    w.input_with(mut s, .Activate { id: lang_btn }, draw_dashboard_window, on_scene)
+    assert label_claude_status(s) == "未找到 Claude Code 登录凭据"
 }
 
 test "speed labels show observed tiers and suppress C multipliers for API prices" {
@@ -274,13 +314,17 @@ test "Codex weekly calibration uses only matching history without affecting meas
     let s = UiState.from_snapshot(move snap, false)
     let c = codex_amounts(s, s.snap.codex_7d, true)
     assert c.reference == .Some(0u64)
-    assert fmt_cpoints_full(c.full ?? 0.0) == "27,998 C"
-    assert fmt_cpoints_full(c.left ?? 0.0) == "27,201 C"
+    assert codex_total(c.full ?? 0.0, false, .Zh) == "27,998 C"
+    assert codex_total(c.left ?? 0.0, false, .Zh) == "27,201 C"
     assert codex_amounts(s, s.snap.codex_7d, false).full.is_none()
     let scene = ui.Scene.open<UiMsg>(512, 540.0, 960.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
-    let button = ui.key("root").child("header").child("toolbar").child("btn_usd")
+    let toolbar = ui.key("root").child("header").child("toolbar")
+    scene.input_with(mut s, .Activate { id: toolbar.child("btn_lang") }, draw_dashboard_window, on_scene)
+    assert s.snap.config.lang == .En && codex_amounts(s, s.snap.codex_7d, true).reference == c.reference
+    assert label_cycle_reason(s.snap.config.lang, s.snap.codex_estimates[0].points[last].exclude_reason) == "Low usage"
+    let button = toolbar.child("btn_usd")
     s.api.groups.push(app.state.ApiHistory { mean: .Some(1255.18), ..app.state.ApiHistory {} })
     scene.input_with(mut s, .Activate { id: button }, draw_dashboard_window, on_scene)
     assert s.usd

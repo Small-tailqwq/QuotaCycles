@@ -2,7 +2,7 @@
 // cross the native boundary. The existing Blood worker handles incremental I/O.
 #import <Foundation/Foundation.h>
 #import <CoreServices/CoreServices.h>
-#import "tray_shim.h"
+#include "tray_shim.h"
 
 static FSEventStreamRef stream;
 static uint64_t generation;
@@ -18,7 +18,7 @@ static void noteChange(void) {
         if (current != generation || !stream) return;
         scheduled = false;
         dirty = true;
-        hq_wake_ui();
+        hq_refresh_ready(0);
     });
 }
 

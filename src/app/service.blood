@@ -14,13 +14,13 @@ pub struct AppService {
     pub last_codex_res: Option<hemoquota.net.CodexUsageResult>
     pub last_reset_res: Option<hemoquota.net.CodexResetCreditsResult>
     pub last_claude_res: Option<hemoquota.net.ClaudeUsageResult>
+    // Process-local only. A Keychain toggle, sign-out or token rotation can
+    // change credentials between polls without changing the account ID.
     // Non-secret hashes held only until the next full account refresh.
     pin_account: Option<str> = .None
     pin_auth: str = ""
     pub pin_five_at: i64 = 0
     pub pin_week_at: i64 = 0
-    // A Keychain toggle, sign-out or token rotation can change
-    // credentials between polls without changing the account ID.
     codex_marker: Option<str> = .None
     claude_marker: Option<str> = .None
 }
@@ -164,10 +164,24 @@ priv fn codex_status_source_and_text(
     }
 }
 
-priv fn claude_status_source_and_text(
+pub fn claude_status_source_and_text(
     status: hemoquota.net.ClaudeApiStatusCode,
+    local_only: bool,
     lang: app.state.Lang,
 ) -> (app.state.QuotaSourceKind, str) {
+    if local_only {
+        let zh = lang == .Zh
+        let reason = match status {
+            .CredentialsExpired => if zh { "Claude 授权已过期，请在 Claude Code 重新登录" } else { "Sign in again to Claude Code. Authorization expired." }
+            .Unauthorized | .Forbidden => if zh { "Claude 授权被拒绝，请检查登录状态" } else { "Claude access denied. Check sign-in." }
+            .NoCredentials => if zh { "未找到 Claude Code 登录凭据" } else { "Claude Code credentials missing." }
+            .RateLimited => if zh { "Claude 接口限流，稍后自动重试" } else { "Claude rate limited. Retrying later." }
+            .ProxyRequired => if zh { "本机代理不可用，暂无法获取官方额度" } else { "Local proxy unavailable." }
+            .OkBridge | .OkOauth => if zh { "当前周期暂无官方额度数据" } else { "No current quota data." }
+            _ => if zh { "暂时无法获取 Claude 官方额度" } else { "Claude quota unavailable." }
+        }
+        return (.LocalLog, reason)
+    }
     match status {
         .OkBridge => (.LocalBridge, match lang { .Zh => "本地桥接 · 实时", .En => "Local Bridge · Live" }),
         .OkOauth => (.LiveApi, match lang { .Zh => "兼容 API · 已连接", .En => "OAuth Compat · Live" }),
@@ -824,21 +838,8 @@ pub fn AppService.refresh(
     let claude_local_view: app.state.ClaudeLocalSummaryView = convert_claude_local(claude_local_summary)
     let has_claude_local: bool = claude_local_view.has_data
     let claude_official_ok: bool = claude_5h_view.active || claude_7d_view.active
-    let claude_st: (app.state.QuotaSourceKind, str) = if !claude_official_ok && has_claude_local {
-        let zh = svc.config.lang == .Zh
-        let reason = match claude_status_code {
-            .CredentialsExpired => if zh { "Claude 授权已过期，请在 Claude Code 重新登录" } else { "Sign in again to Claude Code. Authorization expired." }
-            .Unauthorized | .Forbidden => if zh { "Claude 授权被拒绝，请检查登录状态" } else { "Claude access denied. Check sign-in." }
-            .NoCredentials => if zh { "未找到 Claude Code 登录凭据" } else { "Claude Code credentials missing." }
-            .RateLimited => if zh { "Claude 接口限流，稍后自动重试" } else { "Claude rate limited. Retrying later." }
-            .ProxyRequired => if zh { "本机代理不可用，暂无法获取官方额度" } else { "Local proxy unavailable." }
-            .OkBridge | .OkOauth => if zh { "当前周期暂无官方额度数据" } else { "No current quota data." }
-            _ => if zh { "暂时无法获取 Claude 官方额度" } else { "Claude quota unavailable." }
-        }
-        (.LocalLog, reason)
-    } else {
-        claude_status_source_and_text(claude_status_code, svc.config.lang)
-    }
+    svc.info.claude_status = .Some(claude_status_code)
+    let claude_st = claude_status_source_and_text(claude_status_code, !claude_official_ok && has_claude_local, svc.config.lang)
     let snap: app.state.AppSnapshot = app.state.AppSnapshot {
         now_ms,
         last_updated_ms: now_ms,
@@ -981,6 +982,7 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
         ingest.legacy_speeds.restore(mut next_cps, journal_idx, mut svc.ledger.legacy_speed_stamp)
         svc.ledger.checkpoints = next_cps
     }
+
     (scan_total, scan_cached)
 }
 
@@ -1176,9 +1178,15 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         )
     }
 
+    let (pin_key, pin_account) = pin_scope(active_acct_hash, visible_checkpoints, codex_home, codex_plan_raw, now_ms)
+    let business = core.types.is_business_plan(codex_plan_raw)
+    readings.five_base = pin_prefix(visible_checkpoints, active_acct_hash, codex_5h_view, svc.pin_five_at, business)
+    readings.week_base = pin_prefix(visible_checkpoints, active_acct_hash, codex_7d_view, svc.pin_week_at, business)
+
     // 7. Multi-week Codex account C-point learning & trend points.
-    // Temporarily lend the visible histories without cloning the token buckets.
     let histories: Vec<core.cycles.CodexHistory> = Vec.with_capacity(visible_count)
+    // Temporarily lend the histories to the per-account grouping pass without
+    // duplicating all of the token buckets and model names.
     for i in 0..visible_count {
         histories.push(std.mem.take(mut svc.ledger.checkpoints[i].history))
     }
@@ -1194,12 +1202,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         svc.ledger.checkpoints[i].history = std.mem.take(mut histories[i])
     }
 
-    let restored = svc.ledger.checkpoints.view_of()[0..visible_count]
-    let (pin_key, pin_account) = pin_scope(active_acct_hash, restored, codex_home, codex_plan_raw, now_ms)
     readings.scope = move pin_key
-    let business = core.types.is_business_plan(codex_plan_raw)
-    readings.five_base = pin_prefix(restored, active_acct_hash, codex_5h_view, svc.pin_five_at, business)
-    readings.week_base = pin_prefix(restored, active_acct_hash, codex_7d_view, svc.pin_week_at, business)
     let api = app.state.ApiView { readings: move readings, ..app.state.ApiView {} }
     let all_estimates: Vec<app.state.AccountEstimateView> = []
     let est_take: u64 = if account_summaries.len() < 8u64 { account_summaries.len() } else { 8u64 }
@@ -1324,7 +1327,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     let norm_plan: str = core.account_estimate.normalize_plan(codex_plan_raw)
     let (burn_curve, speed_tier) = build_burn_curve(
         mut api, codex_7d_view.start_ms, codex_7d_view.resets_at_ms,
-        core.types.is_business_plan(codex_plan_raw), restored, active_acct_hash, now_ms,
+        core.types.is_business_plan(codex_plan_raw), svc.ledger.checkpoints.view_of()[0..visible_count], active_acct_hash, now_ms,
     )
     svc.api = move api
     snap.codex_plan_key = norm_plan.clone()
