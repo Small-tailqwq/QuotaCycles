@@ -1,0 +1,49 @@
+/// Mac-specific process defaults and read-only, user-enabled CLI Keychain lookup.
+namespace hemoquota.ffi
+
+pub shareable extern service MacSys {
+    @target(os: "macos")
+    priv fn prepare() -> u32 = "hq_mac_prepare"
+    @target(os: "macos")
+    priv fn login(provider: u32, manual: u32, dir: [u8], mut bytes: [u8]) -> u64 = "hq_mac_login"
+}
+
+pub fn default_language() -> app.state.Lang needs { MacSys } {
+    if std.os.target() is .MacOs {
+        return if MacSys.prepare() == 1u32 { .Zh } else { .En }
+    }
+    .Zh
+}
+
+pub fn keychain_login(provider: u32, manual: bool, dir: str) -> Option<str> needs { MacSys } {
+    if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(131072u64, 0u8)
+            let n = MacSys.login(provider, if manual { 1u32 } else { 0u32 }, dir, mut buf)
+            if n == 0u64 || n > buf.len { return .None }
+            let json = std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+            for i in 0u64..n { buf[i] = 0u8 }
+            return .Some(json)
+        }
+    }
+    .None
+}
+
+/// Main-thread notification source. An empty home stops the watch. If
+/// unavailable, the regular refresh timer still updates open measurements.
+pub extern service PinWatch {
+    @target(os: "macos")
+    priv fn watch(home: [u8]) -> u32 = "hq_mac_watch_pins"
+    @target(os: "macos")
+    priv fn take() -> u32 = "hq_mac_take_pin_change"
+}
+
+pub fn watch_pins(home: str) -> bool needs { PinWatch } {
+    if std.os.target() is .MacOs { return PinWatch.watch(home) == 1u32 }
+    false
+}
+
+pub fn take_pin_change() -> bool needs { PinWatch } {
+    if std.os.target() is .MacOs { return PinWatch.take() == 1u32 }
+    false
+}

@@ -181,6 +181,9 @@ priv fn parse_claude_statusline_bytes(
 
 /// Resolve default Claude `statusLine` bridge file path (`%APPDATA%\WhereMyTokens\live-session.json`).
 pub fn default_claude_bridge_path() -> str needs { std.sys.Env } {
+    if std.os.macos() {
+        return std.path.join(std.path.join(store.config.mac_support_dir(), "WhereMyTokens"), "live-session.json")
+    }
     if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.trim().is_empty() {
         let p1: str = std.path.join(appdata.trim(), "WhereMyTokens")
         return std.path.join(p1, "live-session.json")
@@ -338,7 +341,7 @@ pub fn default_claude_projects_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(d) && !d.trim().is_empty() {
         return std.path.join(d.trim(), "projects")
     }
-    let home: str = std.sys.Env.var("USERPROFILE") ?? "."
+    let home: str = store.config.user_home()
     std.path.join(std.path.join(home, ".claude"), "projects")
 }
 

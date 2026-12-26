@@ -393,3 +393,103 @@ test "antigravity userTier Ultra 5x/20x and agy-powertools USD billing calibrati
     assert rem_u > 279.9 && rem_u < 280.1
     assert used_u > 279.9 && used_u < 280.1
 }
+
+test "account changes do not reuse a previous login's live quota during cooldown" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/fixture"), ("CODEX_HOME", "/fixture/codex")])?
+    provide {
+        std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed,
+        Wham404FallbackHttp, hemoquota.ffi.StubSqliteRo, hemoquota.ffi.MacSys,
+    } {
+        std.sys.Fs.make_dir_all("/fixture/codex")?
+        let path = "/fixture/codex/auth.json"
+        let config = "/fixture/codex/config.toml"
+        std.sys.Fs.write(config, std.bytes.of_str("cli_auth_credentials_store = 'file'"))?
+        std.sys.Fs.write(path, std.bytes.of_str(r#"{"tokens":{"account_id":"a","access_token":"demo-a"}}"#))?
+        let svc = app.service.AppService.init_with_paths("/fixture/config.json", "/fixture/ledger.bin")
+        svc.config.claude_enabled = false
+        svc.config.antigravity_enabled = false
+        svc.config.skydive_enabled = false
+        let now: i64 = 1_766_490_000_000
+        let a = svc.refresh(false, now)
+        assert a.codex_5h.active && a.codex_5h.used_pct == 18.0
+        let previous = svc.ledger.cached_codex_auth_hash.clone()
+        std.sys.Fs.write(path, std.bytes.of_str(r#"{"tokens":{"account_id":"b","access_token":"demo-b"}}"#))?
+        let b = svc.refresh(false, now + 1000)
+        assert b.codex_5h.active && svc.codex_schedule.last_attempt_ms == now + 1000
+        assert svc.ledger.cached_codex_auth_hash != previous
+        std.sys.Fs.write(path, std.bytes.of_str("{}"))?
+        let logged_out = svc.refresh(false, now + 2000)
+        assert !logged_out.codex_5h.active && svc.last_codex_res.is_none() && svc.last_reset_res.is_none()
+    }
+}
+
+test "macOS provider directories respect Finder home and custom CLI roots" {
+    if !std.os.macos() { return }
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/Users/Example Name"), ("APPDATA", "/unused"), ("USERPROFILE", "/unused")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert store.config.app_data_dir() == "/Users/Example Name/Library/Application Support/HemoQuota"
+        assert claude_live_session_path() == "/Users/Example Name/Library/Application Support/WhereMyTokens/live-session.json"
+        assert ingest.claude_scanner.default_claude_bridge_path() == claude_live_session_path()
+        assert codex_home_dir() == "/Users/Example Name/.codex"
+        assert ingest.claude_scanner.default_claude_projects_dir() == "/Users/Example Name/.claude/projects"
+        assert antigravity_daemon_dir() == "/Users/Example Name/.gemini/antigravity/daemon"
+    }
+    let env_custom = std.sys.EnvMap.from_in(.Exact, [("HOME", "/Users/test"), ("CLAUDE_CONFIG_DIR", "/tools/claude"), ("GEMINI_CLI_HOME", "/tools/agy"), ("CODEX_HOME", "/tools/codex")])?
+    provide { std.sys.Env.Fixed(move env_custom) } {
+        assert codex_home_dir() == "/tools/codex"
+        assert ingest.claude_scanner.default_claude_projects_dir() == "/tools/claude/projects"
+        assert antigravity_daemon_dir() == "/tools/agy/antigravity/daemon"
+    }
+}
+
+test "calibration uses the actual observation clock and prefers new logs during API cooldown" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/fixture"), ("CODEX_HOME", "/fixture/codex")])?
+    provide {
+        std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed,
+        Wham404FallbackHttp, hemoquota.ffi.StubSqliteRo, hemoquota.ffi.MacSys,
+    } {
+        let home = "/fixture/codex"
+        std.sys.Fs.make_dir_all("/fixture/codex/sessions")?
+        std.sys.Fs.write(std.path.join(home, "config.toml"), std.bytes.of_str("cli_auth_credentials_store = 'file'"))?
+        std.sys.Fs.write(std.path.join(home, "auth.json"), std.bytes.of_str(r#"{"tokens":{"account_id":"a","access_token":"demo-a"}}"#))?
+        let svc = app.service.AppService.init_with_paths("/fixture/config.json", "/fixture/ledger.bin")
+        svc.config.claude_enabled = false
+        svc.config.antigravity_enabled = false
+        svc.config.skydive_enabled = false
+        let now: i64 = 1_766_490_000_000
+        let one = svc.refresh(false, now)
+        assert one.codex_5h.active && one.codex_5h.used_pct == 18.0
+        let _ = svc.refresh(false, now + 15_000)
+        assert svc.api.readings.five_ms == now && svc.ledger.cached_codex_captured_ms == now
+        let scope = svc.api.readings.scope.clone()
+        assert !scope.is_empty()
+        let path = "/fixture/codex/sessions/rollout-11111111-2222-3333-4444-555555555555.jsonl"
+        let lines = """
+{"type":"session_meta","timestamp":"2025-12-23T11:38:20Z","payload":{"id":"11111111-2222-3333-4444-555555555555","creator_account_id":"a","account_scoped":true,"model_provider":"openai","model":"gpt-6.3-astra"}}
+{"type":"token_usage_record","timestamp":"2025-12-23T11:40:30Z","payload":{"thread_id":"11111111-2222-3333-4444-555555555555","turn_id":"first","response_id":"demo","usage":{"output_tokens":1000000},"thread_token_usage":{"output_tokens":1000000},"turn_token_usage":{"output_tokens":1000000},"service_tier":"standard"}}
+{"type":"event_msg","timestamp":"2025-12-23T11:40:30Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","plan_type":"pro100","primary":{"window_minutes":300,"used_percent":28,"resets_at":1766500000},"secondary":{"window_minutes":10080,"used_percent":37,"resets_at":1766590000}}}}
+"""
+        std.sys.Fs.write(path, std.bytes.of_str(lines))?
+        let before = std.sys.Fs.read("/fixture/ledger.bin")?
+        let poll_before = svc.codex_schedule.last_attempt_ms
+        let quick = svc.refresh_local_pins(now + 32_000)
+        assert quick.codex_5h.used_pct == 28.0 && quick.codex_5h.used_c == 1000.0
+        assert svc.api.readings.five_ms == now + 30_000 && svc.api.readings.scope == scope
+        assert svc.codex_schedule.last_attempt_ms == poll_before
+        assert std.sys.Fs.read("/fixture/ledger.bin")? == before
+        let two = svc.refresh(false, now + 60_000)
+        assert quick.codex_5h.used_c == two.codex_5h.used_c && two.scan_files_cached == 1
+        assert svc.api.readings.scope == scope
+        assert svc.codex_schedule.last_success_ms == now
+        assert two.codex_5h.used_pct == 28.0 && two.codex_5h.used_c == 1000.0
+        assert svc.api.readings.latest_usage_ms == now + 30_000
+        assert svc.api.readings.five_ms == now + 30_000
+        assert svc.api.readings.week_ms == now + 30_000
+        assert svc.api.readings.group == .Some(0u64)
+        // With the login removed the same single local account still owns this cycle.
+        std.sys.Fs.write(std.path.join(home, "auth.json"), std.bytes.of_str("{}"))?
+        let local = svc.refresh(false, now + 90_000)
+        assert local.codex_source == .LocalLog && svc.api.readings.scope == scope
+        assert svc.api.readings.group == .Some(0u64)
+    }
+}

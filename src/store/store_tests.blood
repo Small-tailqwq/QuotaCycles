@@ -96,3 +96,22 @@ test "store: parked scan indexes survive replacement without losing live state" 
         assert live == initial
     }
 }
+
+test "startup skips expired or disabled quota windows and labels cached data" {
+    provide { std.sys.MemFs } {
+        let svc = app.service.AppService.init_with_paths("/config.json", "/ledger.bin")
+        let demo = app.state.demo_snapshot(.En)
+        let now = demo.now_ms
+        svc.ledger.last_snapshot = .Some(move demo)
+        let startup = svc.cached_snapshot(now + 60_000)
+        assert startup.codex_source == .Cached && startup.claude_source == .Cached
+        assert startup.codex_7d.active && startup.codex_7d.remaining_ms == 331_140_000
+        assert startup.claude_5h.active && startup.claude_5h.remaining_ms == 11_640_000
+        svc.config.codex_enabled = false
+        let partial = svc.cached_snapshot(now + 12_000_000)
+        assert !partial.codex_7d.active && !partial.claude_5h.active && partial.claude_7d.active
+        svc.config.codex_enabled = true
+        let expired = svc.cached_snapshot(now + 605_000_000)
+        assert !expired.codex_7d.active && !expired.claude_7d.active
+    }
+}

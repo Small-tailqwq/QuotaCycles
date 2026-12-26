@@ -1,7 +1,20 @@
 namespace store.config
 
-/// Resolve the HemoQuota application data directory (`%APPDATA%\HemoQuota`).
+/// Resolve the current user's home, including when launched from Finder.
+pub fn user_home() -> str needs { std.sys.Env } {
+    if std.os.macos() {
+        return std.sys.Env.var("HOME") ?? "."
+    }
+    std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+}
+
+pub fn mac_support_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(user_home(), "Library"), "Application Support")
+}
+
+/// macOS Application Support or Windows roaming application data.
 pub fn app_data_dir() -> str needs { std.sys.Env } {
+    if std.os.macos() { return std.path.join(mac_support_dir(), "HemoQuota") }
     if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.trim().is_empty() {
         return std.path.join(appdata.trim(), "HemoQuota")
     }

@@ -23,6 +23,7 @@ pub enum UiMsg {
     ToggleLang,
     SetLang(app.state.Lang),
     ToggleUsd,
+    Pins(PinAction),
     ToggleHud,
     OpenSettings,
     CloseSettings,
@@ -44,6 +45,14 @@ pub enum UiMsg {
 pub struct UiState {
     pub usd: bool = false
     pub unit_error: bool = false
+    pub pins: core.pins.Book = core.pins.Book {}
+    // In-memory endpoints only. The saved end stays empty until the user locks it.
+    pub live_week: core.pins.Mark = core.pins.Mark {}
+    pub live_five: core.pins.Mark = core.pins.Mark {}
+    pub pin_five: bool = false
+    pub pins_dirty: bool = false
+    pub pins_error: bool = false
+    pub pin_notice: core.pins.Status = .Ready
     pub api: app.state.ApiView = app.state.ApiView {}
     pub scroll_offset: f32 = 0.0
     pub restore_scroll: bool = false
@@ -56,6 +65,8 @@ pub struct UiState {
     pub hud_open: bool = false
     pub dashboard_visible: bool = true
     pub headless_only_hud: bool = false
+    pub headless: bool = false
+    pub bootstrap_hidden_window: bool = false
     pub pulse_anim: bool = false
     pub odo_moving: bool = false
     pub tray_active: bool = false
@@ -103,6 +114,7 @@ pub fn UiState.from_snapshot(move snap: app.state.AppSnapshot, pulse_anim: bool)
         }
         api.groups.push(move demo_group)
         api.saved = 904.20
+        api.readings = core.pins.Readings { scope: "demo", five_ms: snap.now_ms, week_ms: snap.now_ms }
         let now = snap.now_ms
         let short = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_5h.resets_at_ms, duration_ms: core.types.FIVE_HOURS_MS }
         let week = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_7d.resets_at_ms, duration_ms: core.types.SEVEN_DAYS_MS }
@@ -274,7 +286,11 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
                 let ag3p = s.snap.config.antigravity_show_third_party
                 let warn = s.snap.config.alert_warn_pct
                 let crit = s.snap.config.alert_crit_pct
+                let current = s.snap.codex_7d.clone()
+                let stamp = s.snap.now_ms
                 s.snap = app.state.demo_snapshot(next)
+                s.snap.codex_7d = move current
+                s.snap.now_ms = stamp
                 s.snap.config.mini_hud_enabled = hud
                 s.snap.config.proxy_mode = proxy
                 s.snap.config.skydive_enabled = sky
@@ -294,7 +310,11 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
                 let ag3p = s.snap.config.antigravity_show_third_party
                 let warn = s.snap.config.alert_warn_pct
                 let crit = s.snap.config.alert_crit_pct
+                let current = s.snap.codex_7d.clone()
+                let stamp = s.snap.now_ms
                 s.snap = app.state.demo_snapshot(next)
+                s.snap.codex_7d = move current
+                s.snap.now_ms = stamp
                 s.snap.config.mini_hud_enabled = hud
                 s.snap.config.proxy_mode = proxy
                 s.snap.config.skydive_enabled = sky
@@ -304,6 +324,7 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             }
             s.bump_rev()
         }
+        .Pins(action) => { s.pin_action(action) }
         .ToggleUsd => { s.usd = !s.usd; s.bump_rev() }
         .ToggleHud => {
             s.hud_open = !s.hud_open
@@ -362,6 +383,11 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             s.bump_rev()
         }
         .ResetCache => {
+            s.pins = core.pins.Book {}
+            s.live_week = core.pins.Mark {}
+            s.live_five = core.pins.Mark {}
+            s.pins_dirty = !s.snap.is_demo
+            s.pin_notice = .Ready
             s.cache_reset_notice = true
             s.reset_requested = !s.snap.is_demo
             s.bump_rev()

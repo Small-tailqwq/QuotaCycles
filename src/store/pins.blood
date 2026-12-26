@@ -1,0 +1,26 @@
+/// User-selected Codex calibration is independent of the packed v4 history.
+namespace store.pins
+
+pub fn load(path: str) -> core.pins.Book needs { std.sys.Fs } {
+    let size = (try std.sys.Fs.stat(path)).ok()
+    if size is .Some(stat) && stat.len > 16_384 { return core.pins.Book {} }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() || text.len() > 16_384 { return core.pins.Book {} }
+    let book = std.json.decode<core.pins.Book>(text) ?? core.pins.Book {}
+    if book.version != 1 { return core.pins.Book {} }
+    if !core.pins.valid_pair(book.five) { book.five = core.pins.Pair {} }
+    if !core.pins.valid_pair(book.week) { book.week = core.pins.Pair {} }
+    book
+}
+
+pub fn save(path: str, book: core.pins.Book) -> bool needs { std.sys.Fs } {
+    if !core.pins.valid_pair(book.five) || !core.pins.valid_pair(book.week) { return false }
+    try {
+        if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let text = std.json.encode<core.pins.Book>(book)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

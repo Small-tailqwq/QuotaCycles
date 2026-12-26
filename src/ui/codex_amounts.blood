@@ -2,6 +2,8 @@ namespace hemoquota.ui
 
 @derive(Copy, Default)
 pub struct CodexAmounts {
+    pub pinned: bool = false
+    pub tracking: bool = false
     pub used: f64 = 0.0
     pub full: Option<f64> = .None
     pub left: Option<f64> = .None
@@ -32,6 +34,17 @@ priv fn history_group(s: UiState) -> Option<u64> {
 
 pub fn codex_amounts(s: UiState, win: app.state.CodexWindowView, weekly: bool) -> CodexAmounts {
     let a = CodexAmounts { used: if s.usd { win.cost_usd } else { win.used_c }, ..CodexAmounts {} }
+    let pair = if weekly { s.pins.week } else { s.pins.five }
+    a.tracking = pair.tracking() && win.active &&
+        core.pins.scope_status(pair, s.api.readings.scope, win, s.snap.now_ms) == .Ready
+    if pinned_estimate(s, win, weekly) is .Some(estimate) {
+        a.pinned = true
+        a.full = .Some(estimate.full)
+        a.left = .Some(estimate.left)
+        return a
+    }
+    // Do not fall back to the start of the cycle mid-measurement.
+    if a.tracking { return a }
     if !s.usd {
         a.full = win.est_full_c
         a.left = win.remaining_c

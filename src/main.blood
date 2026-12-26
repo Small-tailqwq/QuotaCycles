@@ -1,6 +1,6 @@
 /// HemoQuota desktop application entrypoint (`hemoquota.main`).
 /// Supports:
-/// - Live native Windows multi-window mode (`Standard` Dashboard + optional `FloatingPanel` Mini HUD
+/// - Live native Windows / macOS multi-window mode (`Standard` Dashboard + optional `FloatingPanel` Mini HUD
 ///   + system tray + background `AppService` worker thread)
 /// - Deterministic CLI headless PNG rendering:
 ///   `--headless-render <out.png> --frames 2 --demo [--lang zh|en] [--view dashboard|hud|settings]`
@@ -16,6 +16,8 @@ priv enum CliView {
 }
 
 priv struct CliOpts {
+    show_help: bool = false
+    show_version: bool = false
     headless_path: str = ""
     bench_scan_dir: str = ""
     dump_live_summary: bool = false
@@ -24,6 +26,9 @@ priv struct CliOpts {
     frames: u64 = 2u64
     demo: bool = false
     demo_ag_3p: bool = false
+    demo_usd: bool = false
+    demo_pins: bool = false
+    demo_live_pins: bool = false
     lang_explicit: bool = false
     lang: app.state.Lang = .Zh
     view_explicit: bool = false
@@ -33,6 +38,7 @@ priv struct CliOpts {
 @derive(Copy)
 priv enum BgCmd {
     Refresh { manual: bool },
+    PinUpdate,
     UpdateConfig(app.state.AppConfig),
     ResetCache,
 }
@@ -47,6 +53,14 @@ priv fn parse_cli_args() -> CliOpts needs { std.sys.Env } {
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
+        if a == "--help" || a == "-h" { opts.show_help = true; return opts }
+        if a == "--version" { opts.show_version = true; return opts }
+        if a == "--headless-render" || a == "--bench-scan" {
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() || args[i + 1u64].starts_with("--") {
+                opts.show_help = true
+                return opts
+            }
+        }
         if a == "--headless-render" && i + 1u64 < args.len() {
             opts.headless_path = args[i + 1u64].clone()
             i += 2u64
@@ -74,7 +88,21 @@ priv fn parse_cli_args() -> CliOpts needs { std.sys.Env } {
             i += 2u64
             continue
         }
+        if a == "--demo-pins" || a == "--demo-live-pins" {
+            opts.demo_live_pins = a == "--demo-live-pins"
+            opts.demo = true
+            opts.demo_pins = true
+            i += 1u64
+            continue
+        }
+        if a == "--demo-usd" {
+            opts.demo = true
+            opts.demo_usd = true
+            i += 1u64
+            continue
+        }
         if a == "--demo-ag-3p" {
+            opts.demo = true
             opts.demo_ag_3p = true
             i += 1u64
             continue
@@ -116,7 +144,26 @@ priv fn parse_cli_args() -> CliOpts needs { std.sys.Env } {
         }
         i += 1u64
     }
+    if opts.demo || !opts.headless_path.is_empty() {
+        if opts.dump_live_summary || !opts.bench_scan_dir.is_empty() { opts.show_help = true }
+    }
     opts
+}
+
+priv fn print_usage(version_only: bool) -> u8 needs { std.sys.Stdio } {
+    let text = "HemoQuota 2.1.0\n"
+    if !version_only {
+        text.push("  --view dashboard|settings|hud     Select the startup window\n")
+        text.push("  --lang en|zh                      Choose the interface language\n")
+        text.push("  --demo [--demo-pins|--demo-live-pins] [--demo-usd] [--demo-ag-3p]   Use sample data only\n")
+        text.push("  --headless-render FILE.png       Render a demo view with --width, --height, --frames\n")
+        text.push("  --bench-scan DIRECTORY           Benchmark a Codex log directory without saving\n")
+        text.push("  --dump-live-summary              Refresh real usage and print a diagnostic summary\n")
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch { std.sys.IoError { .. } => 1u8 }
 }
 
 priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState {
@@ -125,6 +172,13 @@ priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState 
         snap.config.antigravity_show_third_party = true
     }
     let st = hemoquota.ui.UiState.from_snapshot(move snap, false)
+    st.headless = headless
+    st.usd = opts.demo_usd
+    if opts.demo_pins {
+        st.pin_action(.Start)
+        st.pin_action(.DemoSpend)
+        if !opts.demo_live_pins { st.pin_action(.Finish) }
+    }
     match opts.view {
         .Dashboard => { st.page = .Dashboard }
         .Settings => { st.page = .Settings }
@@ -149,9 +203,7 @@ priv fn on_scene_message(mut s: hemoquota.ui.UiState, move msg: hemoquota.ui.UiM
     move cmds
 }
 
-/// Deterministic offscreen render path for `--headless-render <out.png>`.
-/// `pkg/ui/win/shell_win.c` reads `--headless-render` from `GetCommandLineW()`, opens a 2x
-/// offscreen surface, drives real DirectWrite `HostText` metrics via `Window.run_with`, and saves PNG on close.
+/// Both desktop hosts read --headless-render and save the offscreen surface on close.
 priv fn run_headless(opts: CliOpts) -> u8 needs { ui.WindowHost } {
     let is_hud = opts.view is .Hud
     let w_pt: f32 = if is_hud {
@@ -178,7 +230,15 @@ priv fn run_headless(opts: CliOpts) -> u8 needs { ui.WindowHost } {
 
     let st = build_demo_state(opts, true)
     let scene = ui.Scene.open<hemoquota.ui.UiMsg>(512, w_pt, h_pt)
-    sh.run_with(mut scene, mut st, 12u64, draw_headless_view, on_scene_message)
+    if std.os.macos() {
+        // The silent Metal host otherwise waits indefinitely when --frames is omitted.
+        for _ in 0u64..opts.frames {
+            let frame = scene.step_host_with(st, mut sh, draw_headless_view)
+            let _ = sh.present(mut scene, frame, false)
+        }
+    } else {
+        sh.run_with(mut scene, mut st, 12u64, draw_headless_view, on_scene_message)
+    }
     sh.close()
     0u8
 }
@@ -208,6 +268,7 @@ priv fn run_dump_live_summary() -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Stdio,
+    hemoquota.ffi.MacSys,
     hemoquota.ffi.HttpClient,
     hemoquota.ffi.SqliteRo,
 } {
@@ -223,14 +284,14 @@ priv fn run_dump_live_summary() -> u8 needs {
 }
 
 priv fn declare_shell(s: hemoquota.ui.UiState, mut sh: ui.app.Shell<hemoquota.ui.WinId, hemoquota.ui.UiMsg>) {
-    // Omit hidden windows so Runner disposes their swapchains and text atlases.
-    // The windowless runner still dispatches timers and wakes on tray/worker messages.
-    if s.dashboard_visible {
+    // Blood initializes AppKit at first window creation. On a menu-only
+    // Mac launch, bootstrap once and then release the hidden render resources.
+    if s.dashboard_visible || s.bootstrap_hidden_window {
         let main_spec = ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size.new(540.0, 960.0)
                 min: .Some(ui.app.Size.new(440.0, 680.0))
-                visible: true
+                visible: s.dashboard_visible
             }
             theme: .Dark
             capacity: 512u64
@@ -275,9 +336,17 @@ priv fn draw_window(id: hemoquota.ui.WinId, s: hemoquota.ui.UiState, mut v: ui.V
 }
 
 priv fn tray_tooltip_for(s: hemoquota.ui.UiState) -> str {
-    let rem_5h = hemoquota.ui.remaining_pct_f64(s.snap.codex_5h.used_pct)
-    let rem_7d = hemoquota.ui.remaining_pct_f64(s.snap.codex_7d.used_pct)
-    "HemoQuota · 5h ${hemoquota.ui.fmt_pct_int(rem_5h)} · 7d ${hemoquota.ui.fmt_pct_int(rem_7d)}"
+    let text = "HemoQuota"
+    if s.snap.codex_5h.active || s.snap.codex_7d.active {
+        text.push(" · Codex")
+        if s.snap.codex_5h.active { text.push(" · 5h ${hemoquota.ui.fmt_pct_int(hemoquota.ui.remaining_pct_f64(s.snap.codex_5h.used_pct))}") }
+        if s.snap.codex_7d.active { text.push(" · 7d ${hemoquota.ui.fmt_pct_int(hemoquota.ui.remaining_pct_f64(s.snap.codex_7d.used_pct))}") }
+    } else if s.snap.claude_5h.active || s.snap.claude_7d.active {
+        text.push(" · Claude")
+        if s.snap.claude_5h.active { text.push(" · 5h ${hemoquota.ui.fmt_pct_int(hemoquota.ui.remaining_pct_f64(s.snap.claude_5h.used_pct))}") }
+        if s.snap.claude_7d.active { text.push(" · 7d ${hemoquota.ui.fmt_pct_int(hemoquota.ui.remaining_pct_f64(s.snap.claude_7d.used_pct))}") }
+    }
+    text
 }
 
 priv fn update_tray_menu(s: hemoquota.ui.UiState) needs { hemoquota.ffi.TraySys } {
@@ -292,12 +361,15 @@ priv fn update_tray_menu(s: hemoquota.ui.UiState) needs { hemoquota.ffi.TraySys 
 priv fn sync_tray(tray_ok: bool, s: hemoquota.ui.UiState) needs { hemoquota.ffi.TraySys } {
     if !tray_ok { return }
     hemoquota.ffi.tray_set_tooltip(tray_tooltip_for(s))
-    let used = if s.snap.codex_5h.active { s.snap.codex_5h.used_pct } else { s.snap.codex_7d.used_pct }
+    let used = if s.snap.codex_5h.active { s.snap.codex_5h.used_pct }
+        else if s.snap.codex_7d.active { s.snap.codex_7d.used_pct }
+        else if s.snap.claude_5h.active { s.snap.claude_5h.used_pct }
+        else { s.snap.claude_7d.used_pct }
     hemoquota.ffi.tray_set_vitality(hemoquota.ui.remaining_pct_u64(used).to_u32())
 }
 
 /// Dedicated background worker owning `AppService`: performs O(1) Codex JSONL/Zstd scans,
-/// WinHTTP StrictLocalProxy API polling, and atomic `config.json`/`ledger.bin` persistence off the UI thread.
+/// Native HTTP quota polling and atomic `config.json`/`ledger.bin` persistence off the UI thread.
 priv fn bg_worker_loop(
     boot: std.sync.Channel<app.service.AppService>,
     cmd_rx: std.sync.Channel<BgCmd>,
@@ -307,6 +379,7 @@ priv fn bg_worker_loop(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
+    hemoquota.ffi.MacSys,
     hemoquota.ffi.HttpClient,
     hemoquota.ffi.SqliteRo,
 } {
@@ -324,14 +397,20 @@ priv fn bg_worker_loop(
         } else {
             store.snapshot.resume_indexes(mut svc.ledger, move parked)
         }
+        let local_pins = cmd is .PinUpdate
         let manual = match move cmd {
+            .PinUpdate => false
             .Refresh { manual } => manual
             .UpdateConfig(cfg) => { svc.update_config(cfg); false }
             .ResetCache => { svc.reset_cache(); true }
         }
-        let snap = svc.refresh(manual, now_wall_ms())
-        parked = store.snapshot.park_indexes(svc.ledger_path, mut svc.ledger, svc.last_save)
+        let snap = if local_pins { svc.refresh_local_pins(now_wall_ms()) }
+            else { svc.refresh(manual, now_wall_ms()) }
+        // Only park after saving. A local pin scan can be newer than the map.
+        parked = if local_pins { std.ReadMap.empty() }
+            else { store.snapshot.park_indexes(svc.ledger_path, mut svc.ledger, svc.last_save) }
         let _ = snap_tx.try_send(app.state.RefreshResult {
+            local_pins,
             snapshot: move snap,
             info: svc.info.clone(),
             api: std.mem.replace(mut svc.api, app.state.ApiView {}),
@@ -374,6 +453,8 @@ priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.
     st.tray_active = tray_ok
     defer { if tray_ok { hemoquota.ffi.tray_shutdown() } }
     sync_tray(tray_ok, st)
+    if std.os.macos() && tray_ok && opts.view is .Hud { st.dashboard_visible = false }
+    update_tray_menu(st)
     let r = ui.app.Runner.open<hemoquota.ui.WinId, hemoquota.ui.UiMsg>()
     if tray_ok { r.set_quit_policy(.Explicit) }
     defer r.close()
@@ -383,6 +464,7 @@ priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.
             let action = hemoquota.ffi.tray_poll_action()
             if action != .None { r.wake_now(); r.invalidate_all() }
             match action {
+                .OpenSettings => { st.dashboard_visible = true; st.page = .Settings; st.bump_rev() }
                 .ToggleUsd => { st.usd = !st.usd; st.bump_rev() }
                 .ToggleDashboard => {
                     st.show_dashboard(!st.dashboard_visible)
@@ -409,18 +491,23 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     std.tasks.Tasks,
     ui.WindowHost,
     hemoquota.ffi.TraySys,
+    hemoquota.ffi.PinWatch,
     hemoquota.ffi.UiWake,
+    hemoquota.ffi.MacSys,
     hemoquota.ffi.HttpClient,
     hemoquota.ffi.SqliteRo,
 } {
     let boot_svc = app.service.AppService.init()
-    if opts.lang_explicit {
+    if opts.lang_explicit || (std.os.macos() && !(std.sys.Fs.exists(boot_svc.config_path) ?? true)) {
         let next_cfg = app.state.AppConfig { lang: opts.lang, ..boot_svc.config }
         boot_svc.update_config(next_cfg)
     }
     let init_snap = boot_svc.cached_snapshot(now_wall_ms())
     init_snap.refreshing = true
     let st = hemoquota.ui.UiState.from_snapshot(move init_snap, false)
+    let pin_path = std.path.join(store.config.app_data_dir(), "codex-pins.json")
+    st.pins = store.pins.load(pin_path)
+    st.pin_five = st.pins.five.started() && !st.pins.week.started()
     let unit_path = std.path.join(store.config.app_data_dir(), "codex-unit.txt")
     st.usd = (std.sys.Fs.read_text(unit_path) ?? "").trim() == "usd"
     let saved_usd = st.usd
@@ -436,12 +523,18 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     defer { if tray_ok { hemoquota.ffi.tray_shutdown() } }
     sync_tray(tray_ok, st)
 
-    // Keep the app reachable if Explorer cannot create the notification icon.
-    if tray_ok && !opts.view_explicit {
-        st.dashboard_visible = false
-        st.hud_open = false
+    // Show the dashboard on the first Mac launch and restore the HUD preference thereafter.
+    if tray_ok {
+        if std.os.macos() {
+            if !opts.view_explicit { st.dashboard_visible = st.snap.last_updated_ms == 0 }
+            else if opts.view is .Hud { st.dashboard_visible = false }
+        } else if !opts.view_explicit {
+            st.dashboard_visible = false
+            st.hud_open = false
+        }
     }
     update_tray_menu(st)
+    st.bootstrap_hidden_window = std.os.macos() && !st.dashboard_visible && !st.hud_open
     // Transfer the single decoded ledger to the worker. No second disk read or clone.
     let boot = std.sync.Channel.new<app.service.AppService>(1u64)
     defer std.sync.Channel.release(move boot)
@@ -451,6 +544,12 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     let snap_ch = std.sync.Channel.new<app.state.RefreshResult>(0u64)
     let snap_tx = snap_ch.sink()
 
+    let pin_home = hemoquota.net.codex_home_dir()
+    let watching_pins = false
+    let watch_ok = false
+    let pin_busy = false
+    defer { if watching_pins { let _ = hemoquota.ffi.watch_pins("") } }
+
     // Trigger immediate first background scan + quota poll without blocking first paint.
     let _ = cmd_tx.try_send(.Refresh { manual: false })
 
@@ -459,6 +558,10 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
         let r = ui.app.Runner.open<hemoquota.ui.WinId, hemoquota.ui.UiMsg>()
         if tray_ok { r.set_quit_policy(.Explicit) }
         while r.next(mut st, declare_shell, draw_window, hemoquota.ui.update_ui_state) {
+            if st.bootstrap_hidden_window {
+                st.bootstrap_hidden_window = false
+                r.wake_now()
+            }
             track_scroll(mut r, mut st)
             if st.config_dirty {
                 st.config_dirty = false
@@ -479,6 +582,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 let action = hemoquota.ffi.tray_poll_action()
                 if action != .None { r.wake_now(); r.invalidate_all() }
                 match action {
+                    .OpenSettings => { st.dashboard_visible = true; st.page = .Settings; st.bump_rev() }
                     .ToggleUsd => { st.usd = !st.usd; st.bump_rev() }
                     .ToggleDashboard => {
                         st.show_dashboard(!st.dashboard_visible)
@@ -499,15 +603,38 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 }
             }
             while snap_ch.try_recv() is .Ok(fresh) {
+                if fresh.local_pins {
+                    pin_busy = false
+                    // A manual refresh, Clear or Pin end may have overtaken the scan.
+                    if st.snap.refreshing || !st.pins.tracking() { continue }
+                }
                 st.api = fresh.api
                 st.info = fresh.info
+                // A settings change may have been queued during an older poll.
+                let current_config = st.snap.config
                 st.snap = fresh.snapshot
+                st.snap.config = current_config
                 st.snap.refreshing = false
+                st.reconcile_pins()
                 st.sync_odometers(true)
                 st.bump_rev()
                 r.invalidate_all()
                 r.wake_now()
                 sync_tray(tray_ok, st)
+            }
+            let tracking = st.snap.config.codex_enabled && st.pins.tracking()
+            if tracking != watching_pins {
+                watching_pins = tracking
+                watch_ok = hemoquota.ffi.watch_pins(if tracking { pin_home } else { "" })
+            }
+            if watch_ok && tracking && !pin_busy && !st.snap.refreshing && hemoquota.ffi.take_pin_change() {
+                pin_busy = cmd_tx.try_send(.PinUpdate) is .Ok
+            }
+            if st.pins_dirty {
+                st.pins_dirty = false
+                st.pins_error = !store.pins.save(pin_path, st.pins)
+                r.invalidate_all()
+                r.wake_now()
             }
             if saved_usd != st.usd {
                 saved_usd = st.usd
@@ -538,7 +665,9 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.tasks.PoolTasks,
         ui.WindowHost,
+        hemoquota.ffi.MacSys,
         hemoquota.ffi.TraySys,
+        hemoquota.ffi.PinWatch,
         hemoquota.ffi.UiWake,
         hemoquota.ffi.WinHttpSys,
         hemoquota.ffi.WinHttpClient,
@@ -546,7 +675,11 @@ pub fn main() -> u8 {
         hemoquota.ffi.WinSqliteRo,
     } {
         let opts = parse_cli_args()
-        if !opts.bench_scan_dir.is_empty() {
+        let language = hemoquota.ffi.default_language()
+        if !opts.lang_explicit { opts.lang = language }
+        if opts.show_help || opts.show_version {
+            print_usage(opts.show_version)
+        } else if !opts.bench_scan_dir.is_empty() {
             run_bench_scan(opts.bench_scan_dir)
         } else if opts.dump_live_summary {
             run_dump_live_summary()

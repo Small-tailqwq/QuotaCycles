@@ -60,7 +60,7 @@ pub fn codex_home_dir() -> str needs { std.sys.Env } {
         let trimmed = v.trim()
         if !trimmed.is_empty() { return trimmed }
     }
-    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    let home = store.config.user_home()
     std.path.join(home, ".codex")
 }
 
@@ -69,11 +69,14 @@ pub fn claude_config_dir() -> str needs { std.sys.Env } {
         let trimmed = v.trim()
         if !trimmed.is_empty() { return trimmed }
     }
-    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    let home = store.config.user_home()
     std.path.join(home, ".claude")
 }
 
 pub fn claude_live_session_path() -> str needs { std.sys.Env } {
+    if std.os.macos() {
+        return ingest.claude_scanner.default_claude_bridge_path()
+    }
     let appdata = std.sys.Env.var("APPDATA") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
     std.path.join(std.path.join(appdata, "WhereMyTokens"), "live-session.json")
 }
@@ -312,24 +315,48 @@ pub fn parse_codex_auth_json(raw: str, custom_base_url: Option<str>) -> Option<C
     }
 }
 
-pub fn read_codex_credentials() -> Option<CodexCredentials> needs { std.sys.Env, std.sys.Fs } {
+priv fn credential_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    raw
+}
+
+pub fn read_codex_credentials(manual: bool) -> Option<CodexCredentials> needs { std.sys.Env, std.sys.Fs, hemoquota.ffi.MacSys } {
     let home = codex_home_dir()
     let auth_path = std.path.join(home, "auth.json")
-    let raw = try {
-        std.sys.Fs.read_text(auth_path)?
-    } catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
-    }
     let cfg_path = std.path.join(home, "config.toml")
-    let custom_base = try {
-        let cfg_text = std.sys.Fs.read_text(cfg_path)?
-        parse_chatgpt_base_url_from_toml(cfg_text)
-    } catch {
-        std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
+    let cfg = std.sys.Fs.read_text(cfg_path) ?? ""
+    let custom_base = parse_chatgpt_base_url_from_toml(cfg)
+    let store_mode = if std.os.macos() { codex_login_store(cfg) } else { "file" }
+    if store_mode == "ephemeral" { return .None }
+    if store_mode != "keyring" && store_mode != "auto" {
+        if credential_file(auth_path) is .Some(text) {
+            return parse_codex_auth_json(text, custom_base)
+        }
+        if store_mode == "file" { return .None }
     }
-    parse_codex_auth_json(raw, custom_base)
+    if hemoquota.ffi.keychain_login(1u32, manual, home) is .Some(raw) {
+        return parse_codex_auth_json(raw, custom_base)
+    }
+    if store_mode == "auto" && credential_file(auth_path) is .Some(text) {
+        return parse_codex_auth_json(text, custom_base)
+    }
+    .None
+}
+
+/// A profile that explicitly uses a keyring must not use a stale auth.json.
+priv fn codex_login_store(config: str) -> str {
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { break }
+        if !line.starts_with("cli_auth_credentials_store") { continue }
+        let parts = line.split("=")
+        if parts.len() < 2 || parts[0].trim() != "cli_auth_credentials_store" { continue }
+        let mode = parts[1].split("#")[0].trim()
+        for key in ["file", "auto", "keyring", "ephemeral"] {
+            if mode == "'$key'" || mode == "\"$key\"" { return key.clone() }
+        }
+    }
+    ""
 }
 
 priv fn plan_from_claude_oauth(rate_limit_tier: str, subscription_type: str) -> str {
@@ -372,19 +399,16 @@ pub fn parse_claude_credentials_json(raw: str) -> Option<ClaudeCredentials> {
     }
 }
 
-pub fn read_claude_credentials() -> Option<ClaudeCredentials> needs { std.sys.Env, std.sys.Fs } {
+pub fn read_claude_credentials(manual: bool) -> Option<ClaudeCredentials> needs { std.sys.Env, std.sys.Fs, hemoquota.ffi.MacSys } {
     let path = std.path.join(claude_config_dir(), ".credentials.json")
-    let raw = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
-    }
+    if credential_file(path) is .Some(text) { return parse_claude_credentials_json(text) }
+    let profile = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let .Some(raw) = hemoquota.ffi.keychain_login(2u32, manual, profile) else { return .None }
     parse_claude_credentials_json(raw)
 }
 
 pub fn claude_profile_json_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    let home = store.config.user_home()
     std.path.join(home, ".claude.json")
 }
 
@@ -422,4 +446,10 @@ pub fn read_claude_account_plan() -> Option<str> needs { std.sys.Env, std.sys.Fs
         std.Malformed { .. } => return .None
     }
     parse_claude_account_plan_json(raw)
+}
+
+test "Codex credential selection respects the top-level setting only" {
+    assert codex_login_store("cli_auth_credentials_store = 'keyring' # comment") == "keyring"
+    assert codex_login_store("cli_auth_credentials_store = \"auto\"") == "auto"
+    assert codex_login_store("[profile.other]\ncli_auth_credentials_store = 'keyring'") == ""
 }

@@ -1,0 +1,164 @@
+/// A fixed starting observation and a rolling or locked endpoint. These estimates never enter cycle history.
+/// The official meter includes earlier activity the local log cannot account for.
+/// Only the interval between the two pins is used to infer the per-point cost.
+namespace core.pins
+
+@derive(Copy, Eq, Default, std.Json)
+pub struct Mark {
+    pub observed_ms: i64 = 0
+    pub reset_ms: i64 = 0
+    pub used_pct: f64 = 0.0
+    pub credits: f64 = 0.0
+    pub usd: f64 = 0.0
+    pub unpriced: u64 = 0
+}
+
+@derive(Eq, Default, std.Json)
+pub struct Pair {
+    pub scope: str = ""
+    pub start: Mark = Mark {}
+    pub end: Mark = Mark {}
+    pub enabled: bool = false
+}
+
+@derive(Eq, Default, std.Json)
+pub struct Book {
+    pub version: u64 = 1
+    pub five: Pair = Pair {}
+    pub week: Pair = Pair {}
+}
+
+/// Actual observation times, separate from a later redraw or cache read.
+@derive(Default)
+pub struct Readings {
+    pub scope: str = ""
+    pub five_ms: i64 = 0
+    pub week_ms: i64 = 0
+    pub latest_usage_ms: i64 = 0
+    pub group: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ready
+    Missing
+    MixedAccounts
+    CatchingUp
+    NewCycle
+    ChangedAccount
+    NoDrop
+    NoSpend
+    Recount
+    Unpriced
+}
+
+@derive(Copy, Eq, Default)
+pub struct Projection {
+    pub drop: f64 = 0.0
+    pub spent: f64 = 0.0
+    pub full: f64 = 0.0
+    pub left: f64 = 0.0
+}
+
+pub fn Pair.started(p: Pair) -> bool { p.start.observed_ms > 0 }
+pub fn Pair.complete(p: Pair) -> bool { p.end.observed_ms > 0 }
+pub fn Pair.tracking(p: Pair) -> bool { p.started() && !p.complete() }
+
+pub fn Book.tracking(b: Book) -> bool {
+    b.five.tracking() || b.week.tracking()
+}
+
+/// Store both units together, so changing display units never changes a pin.
+pub fn mark(w: app.state.CodexWindowView, observed_ms: i64) -> Mark {
+    let unpriced: u64 = 0
+    if w.blocked {
+        for row in w.models {
+            if row.unpriced && !core.credits.is_autoreview_model(row.model) {
+                unpriced += row.total_tokens
+            }
+        }
+    }
+    Mark {
+        observed_ms, reset_ms: w.resets_at_ms, used_pct: w.used_pct,
+        credits: w.used_c, usd: w.cost_usd, unpriced,
+    }
+}
+
+priv fn valid_mark(m: Mark) -> bool {
+    m.observed_ms > 0 && m.reset_ms > m.observed_ms &&
+        m.used_pct >= 0.0 && m.used_pct <= 100.0 &&
+        m.credits >= 0.0 && m.credits < 1.0e12 && m.usd >= 0.0 && m.usd < 1.0e12
+}
+
+/// Codex reset timestamps can drift by a few seconds between the API and logs.
+priv fn same_cycle(a: Mark, b: Mark) -> bool {
+    a.reset_ms > 0 && b.reset_ms > 0 &&
+        core.types.abs_diff_i64(a.reset_ms, b.reset_ms) <= 10_000
+}
+
+pub fn scope_status(p: Pair, scope: str, w: app.state.CodexWindowView, now_ms: i64) -> Status {
+    if !p.started() { return .Ready }
+    if p.start.reset_ms <= now_ms { return .NewCycle }
+    if !w.active { return .Missing }
+    if scope.is_empty() { return .MixedAccounts }
+    if p.scope != scope { return .ChangedAccount }
+    if w.resets_at_ms <= now_ms || core.types.abs_diff_i64(w.resets_at_ms, p.start.reset_ms) > 10_000 {
+        return .NewCycle
+    }
+    .Ready
+}
+
+priv fn interval_status(a: Mark, b: Mark) -> Status {
+    if !valid_mark(a) || !valid_mark(b) { return .Missing }
+    if !same_cycle(a, b) { return .NewCycle }
+    if b.observed_ms < a.observed_ms { return .CatchingUp }
+    if b.used_pct < a.used_pct { return .NewCycle }
+    if b.credits + 0.0000001 < a.credits || b.usd + 0.0000001 < a.usd || b.unpriced < a.unpriced {
+        return .Recount
+    }
+    if b.used_pct <= a.used_pct || b.observed_ms == a.observed_ms { return .NoDrop }
+    if b.credits <= a.credits && b.usd <= a.usd { return .NoSpend }
+    .Ready
+}
+
+pub fn sample_status(p: Pair, r: Readings, w: app.state.CodexWindowView, now_ms: i64, weekly: bool) -> Status {
+    if !w.active || w.resets_at_ms <= now_ms { return .Missing }
+    if r.scope.is_empty() { return .MixedAccounts }
+    let stamp = if weekly { r.week_ms } else { r.five_ms }
+    if stamp <= 0 || stamp > now_ms + 10_000 { return .Missing }
+    let consistency = scope_status(p, r.scope, w, now_ms)
+    if consistency != .Ready { return consistency }
+    // A log refresh may have consumed more tokens than the most recent quota
+    // observation covers. Do not pair those tokens with an older percentage.
+    if r.latest_usage_ms > stamp + 5_000 { return .CatchingUp }
+    let m = mark(w, stamp)
+    if !valid_mark(m) { return .Missing }
+    if p.started() { return interval_status(p.start, m) }
+    if m.used_pct >= 100.0 { return .NewCycle }
+    .Ready
+}
+
+pub fn valid_pair(p: Pair) -> bool {
+    if !p.started() { return p == Pair {} }
+    if p.scope.is_empty() || p.scope.len() > 128 || !valid_mark(p.start) || p.start.used_pct >= 100.0 { return false }
+    if !p.complete() { return !p.enabled && p.end == Mark {} }
+    interval_status(p.start, p.end) == .Ready
+}
+
+pub fn project(p: Pair, current_pct: f64, usd: bool) -> Option<Projection> {
+    project_interval(p.start, p.end, current_pct, usd)
+}
+
+/// Both the live preview and the saved pair use this exact formula. Only
+/// the endpoint changes, and only the current meter affects the amount left.
+pub fn project_interval(start: Mark, end: Mark, current_pct: f64, usd: bool) -> Option<Projection> {
+    if interval_status(start, end) != .Ready { return .None }
+    if !(current_pct >= end.used_pct && current_pct <= 100.0) { return .None }
+    if !usd && end.unpriced != start.unpriced { return .None }
+    let drop = end.used_pct - start.used_pct
+    let spent = if usd { end.usd - start.usd } else { end.credits - start.credits }
+    let full = spent * 100.0 / drop
+    if !(spent > 0.0 && full > 0.0 && full < 1.0e12) { return .None }
+    // Prior shared usage is already reflected in the percentage still left.
+    .Some(Projection { drop, spent, full, left: full * (100.0 - current_pct) / 100.0 })
+}

@@ -1,0 +1,159 @@
+namespace hemoquota.ui
+
+/// Localized instructions for the next available action.
+priv fn pin_help(lang: app.state.Lang, status: core.pins.Status, started: bool) -> str {
+    match status {
+        .Missing => t(lang, "等待本周期的新额度数据。", "Waiting for a current quota reading.")
+        .MixedAccounts => t(lang, "检测到多个账号，请先登录需要校准的 Codex 账号。", "Sign in to Codex to select one account for these pins.")
+        .CatchingUp => t(lang, "正在等待额度同步，本机用量已更新。", "Waiting for the quota reading to catch up with local usage.")
+        .NewCycle => t(lang, "额度已重置，请在新周期重新标记。", "Quota reset. Start a new pair in this cycle.")
+        .ChangedAccount => t(lang, "账号或套餐已更改，请重新标记。", "Account or plan changed. Start a new pair.")
+        .NoDrop => t(lang, "仅使用 Codex。剩余比例下降后会自动开始估算。", "Use only Codex. The estimate starts when quota drops.")
+        .NoSpend => t(lang, "本机用量未增加。若此次消耗来自聊天，请清除后重试。", "No local spend. If Chat used that quota, clear and start again.")
+        .Recount => t(lang, "本地统计已变动，请清除后重新标记。", "Local totals decreased. Clear the pins and start again.")
+        .Unpriced => t(lang, "这段用量无法计价，请重新标记。", "No reliable price for this interval. Start a new pair.")
+        .Ready => if started { t(lang, "随用量自动更新。标记终点可锁定估算满额。", "Updates as you work. Pin end locks the estimated capacity.") }
+            else { t(lang, "标记起点后仅使用 Codex，估算将自动更新。", "Pin your starting percentage, then use only Codex.") }
+    }
+}
+
+priv fn pin_pct(used: f64) -> str { fmt_pct_1dp(remaining_pct_f64(used)) }
+
+priv fn pin_amount(value: f64, usd: bool) -> str {
+    if !usd && value > 0.0 && value < 10.0 { return "${fmt_f64_1dp(value)} C" }
+    codex_total(value, usd)
+}
+
+priv fn pin_delta(value: f64, lang: app.state.Lang) -> str {
+    let number = if value > 0.0 && value < 0.05 { "<0.1" } else { fmt_f64_1dp(value) }
+    t(lang, "下降 $number 个百分点", "Down $number pts")
+}
+
+pub fn draw_pin_panel(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let weekly = pin_week(s)
+    let win = if weekly { s.snap.codex_7d } else { s.snap.codex_5h }
+    let pair = if weekly { s.pins.week } else { s.pins.five }
+    let has_both = s.snap.codex_5h.active && s.snap.codex_7d.active
+    let period = if weekly { "7d" } else { "5h" }
+    // Never expose a saved pair while the profile is still being resolved.
+    let matched = core.pins.scope_status(pair, s.api.readings.scope, win, s.snap.now_ms) == .Ready
+    let started = matched && pair.started()
+    let complete = matched && pair.complete()
+    let ready = core.pins.sample_status(pair, s.api.readings, win, s.snap.now_ms, weekly)
+    let point = pin_endpoint(s, win, weekly)
+    let preview: Option<core.pins.Projection> = match point {
+        .Some(endpoint) => core.pins.project_interval(pair.start, endpoint, win.used_pct, s.usd)
+        .None => .None
+    }
+    let active = preview.is_some() && (!complete || pair.enabled)
+    let live = active && !complete
+    let name = if live { t(lang, "实时估算", "Live estimate") }
+        else if active { t(lang, "估算已锁定", "Estimate locked") }
+        else if complete { t(lang, "标记已保存", "Pins saved") }
+        else if started { t(lang, "已标记起点", "Start pinned") }
+        else { t(lang, "双点估算", "Quota pins") }
+    let title = if has_both { name.clone() } else { "$period · $name" }
+    let title_st = v.style(ui.Style { font: font_section(), color: .Some(if live { c_link() } else if active { c_ok() } else { c_text() }) })
+    let data_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
+    let hint_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let warn_st = v.style(ui.Style { font: font_caption(), color: .Some(c_warn()) })
+    let btn = v.style(style_ghost_btn(false))
+    let action = v.style(style_primary_btn())
+    let gauge = pin_pct(win.used_pct)
+
+    v.col("quota_pins", ui.Box { gap: 6.0, style: v.style(style_card()) }) { mut v =>
+        v.row("actions", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", title, title_st)
+            if has_both {
+                v.button_styled("five", "5h", v.style(style_ghost_btn(!weekly)), .Pins(.Five))
+                v.button_styled("week", "7d", v.style(style_ghost_btn(weekly)), .Pins(.Week))
+            }
+            v.space()
+            if complete && preview.is_some() {
+                let toggle = if pair.enabled { t(lang, "改用自动", "Use auto") } else { t(lang, "使用双点", "Use pins") }
+                v.button_styled("toggle", toggle, btn, .Pins(.Toggle))
+            } else if complete {
+                v.text("automatic", t(lang, "自动估算", "Auto estimate"), hint_st)
+            } else if s.snap.refreshing {
+                v.text("sync", t(lang, "同步中…", "Syncing…"), hint_st)
+            } else if ready == .Ready && !started {
+                v.button_styled("start", t(lang, "标记起点 · $gauge", "Pin start · $gauge"), action, .Pins(.Start))
+            } else if live {
+                v.button_styled("end", t(lang, "标记终点", "Pin end"), action, .Pins(.Finish))
+            } else if s.snap.is_demo && started && ready == .NoDrop {
+                v.button_styled("demo", t(lang, "模拟消耗", "Simulate usage"), action, .Pins(.DemoSpend))
+            } else if ready != .Recount && ready != .MixedAccounts && ready != .NewCycle {
+                v.button_styled("refresh", t(lang, "刷新", "Refresh"), btn, .Refresh)
+            }
+            if started {
+                v.button_styled("clear", t(lang, "清除", "Clear"), btn, .Pins(.Clear))
+            }
+        }
+        if started {
+            let a = pin_pct(pair.start.used_pct)
+            let b = if complete { "B  ${pin_pct(pair.end.used_pct)}" } else { t(lang, "当前  $gauge", "Now  $gauge") }
+            let delta = if preview is .Some(x) { x.drop } else { win.used_pct - pair.start.used_pct }
+            v.row("points", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("a", "A  $a", data_st)
+                v.text("arrow", "→", hint_st)
+                v.text("b", b, data_st)
+                v.space()
+                let spent = if preview is .Some(x) { x.spent }
+                    else if !complete && s.usd { win.cost_usd - pair.start.usd }
+                    else if !complete { win.used_c - pair.start.credits }
+                    else { 0.0 }
+                if delta > 0.0 {
+                    let difference = pin_delta(delta, lang)
+                    let detail = if spent > 0.0 { "${pin_amount(spent, s.usd)} · $difference" } else { difference.clone() }
+                    v.text("interval", detail, data_st)
+                } else if spent > 0.0 {
+                    let amount = pin_amount(spent, s.usd)
+                    v.text("local", t(lang, "本机已用 $amount", "$amount since start"), data_st)
+                }
+            }
+        }
+        if point.is_some() {
+            if preview is .Some(value) {
+                let cost = pin_amount(value.full / 100.0, s.usd)
+                let total = pin_amount(value.full, s.usd)
+                let left = pin_amount(value.left, s.usd)
+                v.row("result", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("rate", "1% ≈ $cost", hint_st)
+                    v.space()
+                    v.text("full", t(lang, "满额 $total", "Full $total"), data_st)
+                    v.space()
+                    v.text("left", t(lang, "剩余 $left", "Left $left"), data_st)
+                }
+                if live && ready == .CatchingUp {
+                    v.text("lag", t(lang, "等待新额度读数，暂时保留上次估算。", "Showing the last estimate while the quota catches up."), hint_st)
+                } else if value.drop < 5.0 {
+                    let hint = if live {
+                        t(lang, "变化较小，继续测量可减小误差。标记终点可锁定估算。", "Small drop. Keep measuring for accuracy or pin the end to lock.")
+                    } else { t(lang, "变化较小。相差至少 5 个百分点可减小取整误差。", "A gap of 5 points or more reduces rounding error.") }
+                    v.text("precision", hint, warn_st)
+                } else if live {
+                    v.text("live_help", pin_help(lang, .Ready, true), hint_st)
+                } else if active {
+                    v.text("locked_help", t(lang, "满额已锁定，剩余估算随额度比例更新。", "Capacity is locked. The amount left follows the gauge."), hint_st)
+                }
+            } else {
+                let note = if !s.usd {
+                    t(lang, "部分模型缺少 C 点费率，请切换 API 等价美元。", "Missing C-point rates. Switch to API USD for this pair.")
+                } else { t(lang, "暂无可靠的美元估算，请切换到 C 点。", "USD estimate unavailable. Switch to C-points.") }
+                v.text("unavailable", note, warn_st)
+            }
+        } else {
+            let notice = if s.snap.refreshing { core.pins.Status.Missing }
+                else if complete { core.pins.Status.CatchingUp }
+                else if s.pin_notice != .Ready { s.pin_notice } else { ready }
+            let help = if s.snap.is_demo && started && ready == .NoDrop {
+                t(lang, "演示模式下，模拟消耗即可查看实时估算。", "Demo only. Simulate usage to see the live estimate.")
+            } else { pin_help(lang, notice, started) }
+            v.text("help", help, if notice == .Ready || notice == .NoDrop { hint_st } else { warn_st })
+        }
+        if s.pins_error {
+            v.text("error", t(lang, "标记保存失败，本次更改仅在本次运行生效。", "Could not save pins. Changes apply to this session only."), warn_st)
+        }
+    }
+}

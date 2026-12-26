@@ -814,6 +814,7 @@ pub struct RuntimeInfo {
 }
 
 pub struct RefreshResult {
+    pub local_pins: bool = false
     pub api: ApiView
     pub snapshot: AppSnapshot
     pub info: RuntimeInfo

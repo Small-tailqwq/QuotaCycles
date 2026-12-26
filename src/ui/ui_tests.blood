@@ -175,6 +175,9 @@ test "compact USD formatter, Antigravity 3P toggle, and unified Claude live/loca
     let w880 = ui.Scene.open<UiMsg>(512, 880.0, 1280.0)
     assert !(w880.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
 
+    // Bring the lower card into the viewport before activating its button.
+    w540.input_with(mut s, .Wheel { x: 260.0, y: 800.0, dy: 520.0 }, draw_dashboard_window, on_scene)
+    let _ = w540.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
     // Toggle 3rd-party Claude/GPT models ON via header button
     let tog_btn = ui.key("root").child("body_scroll").child("ag_card").child("head").child("btn_ag_3p")
     w540.input_with(mut s, .Activate { id: tog_btn }, draw_dashboard_window, on_scene)
@@ -297,4 +300,213 @@ test "Codex weekly calibration uses only matching history without affecting meas
     assert current.full == .Some(15940.0) && current.reference.is_none()
     s.usd = true
     assert std.f64.round(codex_amounts(s, s.snap.codex_7d, true).full ?? 0.0) == 638.0
+}
+
+test "empty windows do not render the full quota ring and the HUD remains clickable" {
+    let s = UiState.from_snapshot(app.state.AppSnapshot {}, false)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<UiMsg>(512, 440.0, 680.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    let body = ui.key("root").child("body_scroll")
+    assert w.rect_of(body.child("codex_waiting")).is_some()
+    assert w.rect_of(body.child("codex_hero")).is_none()
+    let hud = ui.Scene.open<UiMsg>(128, HUD_WIDTH_PT, HUD_HEIGHT_PT)
+    let _ = hud.step_with(s, mut sh, ui.OutlineText {}, draw_hud_window)
+    s.dashboard_visible = false
+    hud.input_with(mut s, .Activate { id: ui.key("hud_empty") }, draw_hud_window, on_scene)
+    assert s.dashboard_visible
+}
+
+test "pin start, end, unit switch, disable and clear all work through dashboard buttons" {
+    for lang in [app.state.Lang.En, app.state.Lang.Zh] {
+        let s = UiState.from_snapshot(app.state.demo_snapshot(lang), false)
+        let history = s.snap.codex_estimate.clone()
+        let actions = ui.key("root").child("body_scroll").child("codex_hero").child("quota_pins").child("actions")
+        let w = ui.Scene.open<UiMsg>(512, 440.0, 830.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert w.rect_of(actions.child("start")).is_some()
+        w.input_with(mut s, .Activate { id: actions.child("start") }, draw_dashboard_window, on_scene)
+        assert s.pins.week.started() && !s.pins.week.complete() && !s.pins_dirty
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert w.rect_of(actions.child("end")).is_none()
+        s.pin_action(.Finish)
+        assert !s.pins.week.complete()
+        w.input_with(mut s, .Activate { id: actions.child("demo") }, draw_dashboard_window, on_scene)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert w.rect_of(actions.child("end")).is_some()
+        let baseline = s.snap.codex_7d.est_full_c
+        let live = codex_amounts(s, s.snap.codex_7d, true)
+        assert live.tracking && live.pinned && live.full == .Some(30_000.0) && live.left == .Some(13_800.0)
+        assert !s.pins.week.complete()
+        assert w.rect_of(ui.key("root").child("body_scroll").child("codex_hero").child("quota_pins").child("result")).is_some()
+        w.input_with(mut s, .Activate { id: actions.child("end") }, draw_dashboard_window, on_scene)
+        assert s.pins.week.complete() && s.pins.week.enabled && !s.pins_dirty
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        let points = codex_amounts(s, s.snap.codex_7d, true)
+        assert points.pinned && !points.tracking && points.full == live.full && points.left == live.left
+        assert s.snap.codex_7d.est_full_c == baseline && s.snap.codex_estimate == history
+        let unit = ui.key("root").child("header").child("toolbar").child("btn_usd")
+        w.input_with(mut s, .Activate { id: unit }, draw_dashboard_window, on_scene)
+        let usd = codex_amounts(s, s.snap.codex_7d, true)
+        assert usd.pinned && fmt_usd(usd.full ?? 0.0) == "$1500.00"
+        assert fmt_usd(usd.left ?? 0.0) == "$690.00"
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        w.input_with(mut s, .Activate { id: actions.child("toggle") }, draw_dashboard_window, on_scene)
+        assert !s.pins.week.enabled && s.pins.week.complete()
+        assert !codex_amounts(s, s.snap.codex_7d, true).pinned
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        w.input_with(mut s, .Activate { id: actions.child("toggle") }, draw_dashboard_window, on_scene)
+        assert codex_amounts(s, s.snap.codex_7d, true).pinned
+        w.input_with(mut s, .Activate { id: actions.child("clear") }, draw_dashboard_window, on_scene)
+        assert !s.pins.week.started() && !s.pins_dirty
+        s.usd = false
+        assert codex_amounts(s, s.snap.codex_7d, true).full == baseline
+    }
+}
+
+test "live pins keep five-hour and weekly estimates separate across refreshes and resets" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.En), false)
+    s.snap.is_demo = false
+    s.snap.codex_5h.active = true
+    s.snap.codex_5h.resets_at_ms = s.snap.now_ms + 7_200_000
+    s.snap.codex_5h.remaining_ms = 7_200_000
+    s.snap.codex_5h.used_pct = 11.0
+    s.pin_action(.Start)
+    assert s.pins_dirty && s.pins.week.started()
+    s.pin_action(.Five)
+    s.pin_action(.Start)
+    assert s.pins.five.started()
+    s.snap.now_ms += 300_000
+    s.api.readings.week_ms = s.snap.now_ms
+    s.api.readings.five_ms = s.snap.now_ms
+    s.snap.codex_5h.used_pct = 13.0
+    s.snap.codex_5h.used_c = 100.0
+    s.snap.codex_7d.used_pct += 1.0
+    s.snap.codex_7d.used_c += 100.0
+    s.reconcile_pins()
+    s.pin_action(.Finish)
+    assert codex_amounts(s, s.snap.codex_5h, false).left == .Some(4350.0)
+    let weekly = codex_amounts(s, s.snap.codex_7d, true)
+    assert weekly.tracking && weekly.pinned && weekly.left == .Some(5100.0)
+    assert s.pins.five.complete() && !s.pins.week.complete()
+    s.pin_action(.Week)
+    s.pin_action(.Finish)
+    assert codex_amounts(s, s.snap.codex_7d, true).left == .Some(5100.0)
+    s.snap.codex_7d.used_pct = 59.0
+    s.snap.codex_7d.used_c += 7.0
+    assert codex_amounts(s, s.snap.codex_7d, true).left == .Some(4100.0)
+    s.snap.codex_5h.resets_at_ms += core.types.FIVE_HOURS_MS
+    s.reconcile_pins()
+    assert !s.pins.five.started() && s.pins.week.complete()
+    s.snap.codex_7d.active = false
+    s.reconcile_pins()
+    assert s.pins.week.complete() && !codex_amounts(s, s.snap.codex_7d, true).pinned
+    s.snap.codex_7d.active = true
+    s.api.readings.scope = "another account"
+    assert !codex_amounts(s, s.snap.codex_7d, true).pinned
+    s.reconcile_pins()
+    assert !s.pins.week.started() && s.pin_notice == .ChangedAccount
+}
+
+test "a live pin tracks every new spend vs the original start, then freezes the displayed rate" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.En), false)
+    s.snap.is_demo = false
+    s.snap.codex_7d.used_pct = 20.0
+    s.snap.codex_7d.used_c = 600.0
+    s.snap.codex_7d.cost_usd = 24.0
+    s.pin_action(.Start)
+    let saved = s.pins.clone()
+    s.pins_dirty = false
+    let waiting = codex_amounts(s, s.snap.codex_7d, true)
+    assert waiting.tracking && !waiting.pinned && waiting.full.is_none() && waiting.left.is_none()
+    assert s.pins.tracking()
+    s.snap.now_ms += 60_000
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct = 25.0
+    s.snap.codex_7d.used_c = 1100.0
+    s.snap.codex_7d.cost_usd = 44.0
+    s.reconcile_pins()
+    let first = codex_amounts(s, s.snap.codex_7d, true)
+    assert first.pinned && first.tracking && first.full == .Some(10_000.0) && first.left == .Some(7500.0)
+    // New tokens can precede the meter. Keep displaying the last aligned cost.
+    s.snap.now_ms += 30_000
+    s.api.readings.latest_usage_ms = s.snap.now_ms
+    s.snap.codex_7d.used_c += 700.0
+    s.snap.codex_7d.cost_usd += 28.0
+    s.reconcile_pins()
+    let lag = codex_amounts(s, s.snap.codex_7d, true)
+    assert lag.full == first.full && lag.left == first.left
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct = 30.0
+    s.reconcile_pins()
+    let second = codex_amounts(s, s.snap.codex_7d, true)
+    assert second.pinned && second.tracking && second.full == .Some(12_000.0) && second.left == .Some(8400.0)
+    assert s.pins == saved && !s.pins_dirty
+    s.usd = true
+    let usd = codex_amounts(s, s.snap.codex_7d, true)
+    assert usd.tracking && usd.full == .Some(480.0) && usd.left == .Some(336.0)
+    s.pin_action(.Finish)
+    assert !s.pins.tracking() && s.pins_dirty
+    assert s.pins.week.end.used_pct == 30.0 && s.pins.week.end.credits == 1800.0
+    assert codex_amounts(s, s.snap.codex_7d, true).full == usd.full
+    s.snap.now_ms += 60_000
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct = 40.0
+    s.snap.codex_7d.used_c += 42.0
+    s.snap.codex_7d.cost_usd += 2.0
+    s.reconcile_pins()
+    assert codex_amounts(s, s.snap.codex_7d, true).left == .Some(288.0)
+    s.usd = false
+    let locked = codex_amounts(s, s.snap.codex_7d, true)
+    assert !locked.tracking && locked.full == second.full && locked.left == .Some(7200.0)
+}
+
+test "live estimates survive app restart, keep the last good point during lag and respect Clear" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.En), false)
+    s.pin_action(.Start)
+    let previous = s.pins.clone()
+    s.pin_action(.DemoSpend)
+    let restored = UiState.from_snapshot(s.snap.clone(), false)
+    restored.pins = previous
+    restored.reconcile_pins()
+    let live = codex_amounts(restored, restored.snap.codex_7d, true)
+    assert live.tracking && live.full == .Some(30_000.0)
+    restored.snap.now_ms += 15_000
+    restored.api.readings.latest_usage_ms = restored.snap.now_ms
+    restored.snap.codex_7d.used_c += 900.0
+    restored.reconcile_pins()
+    restored.pin_action(.Finish)
+    let frozen = codex_amounts(restored, restored.snap.codex_7d, true)
+    assert frozen.pinned && !frozen.tracking && frozen.full == live.full
+    assert restored.pins.week.end.credits == s.snap.codex_7d.used_c
+    restored.pin_action(.Clear)
+    assert !restored.pins.tracking() && restored.live_week.observed_ms == 0
+    restored.pin_action(.Start)
+    assert !restored.pins.week.started()
+    restored.api.readings.week_ms = restored.snap.now_ms
+    restored.pin_action(.Start)
+    assert restored.pins.week.tracking() && !codex_amounts(restored, restored.snap.codex_7d, true).pinned
+    restored.pin_action(.Clear)
+    assert !restored.pins.tracking()
+}
+
+test "a stale live sample never crosses a reset or a switch of account" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    s.pin_action(.Start)
+    s.pin_action(.DemoSpend)
+    assert s.pins.tracking() && s.live_week.observed_ms > 0
+    s.snap.now_ms += 10_000
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct -= 3.0
+    s.reconcile_pins()
+    assert !s.pins.tracking() && s.live_week.observed_ms == 0
+    assert s.pin_notice == .NewCycle
+    s.pin_action(.Start)
+    s.pin_action(.DemoSpend)
+    s.api.readings.scope = "different-profile"
+    assert !codex_amounts(s, s.snap.codex_7d, true).pinned
+    s.reconcile_pins()
+    assert s.pin_notice == .ChangedAccount && !s.pins.week.started()
+    assert s.live_week.observed_ms == 0
 }

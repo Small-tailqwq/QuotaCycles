@@ -25,7 +25,7 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
 
     let amounts = codex_amounts(s, s.snap.codex_7d, true)
     let rem_7d_c_str = match amounts.left {
-        .Some(rc) => if amounts.reference.is_some() { "≈${codex_short(rc, s.usd)}" } else { codex_short(rc, s.usd) }
+        .Some(rc) => if amounts.pinned || amounts.reference.is_some() { "≈${codex_short(rc, s.usd)}" } else { codex_short(rc, s.usd) }
         .None => fmt_pct_int(rem_7d)
     }
     let reset_str = if has_5h {
@@ -35,16 +35,38 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
     }
     let strip_w = std.num.max<f32>(120.0, vw - 22.0)
 
+    if !has_5h && !s.snap.codex_7d.active {
+        let cl = if s.snap.claude_5h.active { s.snap.claude_5h } else { s.snap.claude_7d }
+        let state = if cl.active {
+            let period = if s.snap.claude_5h.active { "5h" } else { "7d" }
+            "Claude $period · ${fmt_pct_int(remaining_pct_f64(cl.used_pct))} · ${fmt_duration_ms(cl.remaining_ms, is_zh(lang))}"
+        } else {
+            t(lang, "暂无有效额度 · 打开仪表盘", "No quota data · Open dashboard")
+        }
+        v.row("hud_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, style: shell_st }) { mut v =>
+            v.on_click(.FocusDashboard)
+            blood_drop_emblem(mut v, "hud_drop", 15.0)
+            v.text("summary", state, val_sec_st)
+        }
+        return
+    }
+
     v.col("hud_root", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 4.0, style: shell_st }) { mut v =>
         v.on_click(.FocusDashboard)
         v.row("hud_top", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
             blood_drop_emblem(mut v, "hud_drop", 15.0)
             if has_5h {
                 v.text("k5", "5h", label_st)
-                v.text("v5", fmt_pct_int(rem_5h), val_pri_st)
-                v.text("sep1", "·", label_st)
-                v.text("k7", "7d", label_st)
-                v.text("v7", rem_7d_c_str, val_sec_st)
+                let short_value = match pinned_estimate(s, s.snap.codex_5h, false) {
+                    .Some(p) => "≈${codex_short(p.left, s.usd)}"
+                    .None => fmt_pct_int(rem_5h)
+                }
+                v.text("v5", short_value, val_pri_st)
+                if s.snap.codex_7d.active {
+                    v.text("sep1", "·", label_st)
+                    v.text("k7", "7d", label_st)
+                    v.text("v7", rem_7d_c_str, val_sec_st)
+                }
             } else {
                 v.text("k7", "7d", label_st)
                 v.text("v7", fmt_pct_int(rem_7d), val_pri_st)

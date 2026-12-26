@@ -1,12 +1,14 @@
 # HemoQuota
 
-在 Windows 托盘查看 Codex、Claude Code 和 Antigravity 的剩余额度、用量与重置时间。HemoQuota 是 QuotaCycles 的 Blood 原生重写版，默认使用 Win32 位图和 DirectWrite 绘制界面。
+在 Windows 托盘或 macOS 菜单栏查看 Codex、Claude Code 和 Antigravity 的剩余额度、用量与重置时间。HemoQuota 是 QuotaCycles 的 Blood 原生重写版。Windows 默认采用 Win32 位图和 DirectWrite，macOS 使用 AppKit、Metal 和 CoreText。
+
+**[macOS 15+ 构建与使用说明](macOS/README.md)** · 支持 Apple 芯片和 Intel 芯片。在 Apple 芯片 Mac 上运行 `./scripts/build-macos.sh` 可生成通用版应用。
 
 [下载 Windows x64 版](https://github.com/Small-tailqwq/HemoQuota/releases/latest) · [旧版 QuotaCycles v1.2.0](https://github.com/Small-tailqwq/HemoQuota/releases/tag/v1.2.0) · [许可](LICENSE)
 
 > `main` 分支已修复 Fast 用量统计并降低托盘内存占用。已发布的 `v2.1.0` 不包含这两项改动，想体验新版功能可[从源码构建](#从源码构建)。
 
-## 开始使用
+## Windows 版开始使用
 
 1. 下载 Windows x64 压缩包，解压后运行 HemoQuota.exe。首次启动会扫描本机日志。
 2. 单击系统托盘的血滴图标打开主窗口。如果找不到，请展开任务栏隐藏图标。
@@ -26,6 +28,8 @@
 | Skydive | 按本机活动记录估算共享额度占用。 |
 
 ### Codex 的额度估算
+
+点按「标记起点」后，仅使用本机 Codex。每当剩余比例下降且本机用量增加，应用都会从同一起点实时估算满额。可选的「标记终点」会锁定满额，剩余估值继续随官方读数更新。5 小时与 7 天各自保存，支持 C 点及 API 等价美元。「改用自动」切回原有算法，「清除」删除所选窗口的标记。测量期间的聊天、多设备活动和共享消耗可能影响精度。
 
 - Fast（极速）的原始 Token 数不变。个人套餐按请求把 C 点乘 2，Team / Business 按 1 倍。缓存读取只计一次，推理 Token 已包含在输出中。API 等价美元按模型和实际 Token 计算，不乘 C 点倍率。
 - 速度标签可能比用量晚到。HemoQuota 会按会话和轮次补算，24 小时内用过多个已知档位时显示「混合档位」。缺失或冲突的速度按 1 倍估算，界面会提示。

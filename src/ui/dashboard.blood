@@ -156,7 +156,7 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
 
     let amounts = codex_amounts(s, win, true)
     let history = amounts.reference.is_some()
-    let approx_mark = if history || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
+    let approx_mark = if history || amounts.pinned || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
     let rem_c_str = match amounts.left {
         .Some(rc) => "${approx_mark}${codex_total(rc, s.usd)}"
         .None => t(lang, "校准中", "Learning")
@@ -209,12 +209,12 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
 
             v.col("telemetry", ui.Box { w: .Fill, gap: 3.5 }) { mut v =>
                 v.row("r_rem", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", if s.usd { t(lang, "剩余 API 等值", "API USD left") } else { t(lang, "剩余 C 点", "Remaining") }, quiet_st)
+                    v.text("k", if amounts.tracking { t(lang, "实时估算剩余", "Left (live)") } else if amounts.pinned { t(lang, "双点估算剩余", "Left (pins)") } else if s.usd { t(lang, "剩余 API 等值", "API USD left") } else { t(lang, "剩余 C 点", "Remaining") }, quiet_st)
                     v.space()
                     v.text("v", rem_c_str, mono_lg_st)
                 }
                 v.row("r_used", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", if history { t(lang, "已用 / 历史参考", "Used / History") } else { t(lang, "已用 / 估算满额", "Used / Est. Full") }, quiet_st)
+                    v.text("k", if amounts.pinned || amounts.tracking { t(lang, "本地 / 估算满额", "Local / Est. full") } else if history { t(lang, "已用 / 历史参考", "Used / History") } else { t(lang, "已用 / 估算满额", "Used / Est. Full") }, quiet_st)
                     v.space()
                     v.text("v", "$used_str / $full_c_str", mono_sm_st)
                 }
@@ -262,6 +262,14 @@ priv fn draw_codex_ring_card(
     let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
     let accent_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(col) })
 
+    if !win.active {
+        v.col(key, ui.Box { w: .Fill, gap: 7.0, style: card_st }) { mut v =>
+            v.text("lbl", title, head_st)
+            v.text("none", t(lang, "暂无官方数据", "No quota data"), quiet_st)
+        }
+        return
+    }
+
     v.col(key, ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             v.text("lbl", title, head_st)
@@ -280,16 +288,16 @@ priv fn draw_codex_ring_card(
             .Some(fc) => codex_amount(fc, s.usd)
             .None => "--"
         }
-        let approx_mark = if amounts.reference.is_some() || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
+        let approx_mark = if amounts.reference.is_some() || amounts.pinned || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
 
         v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
             v.row("c_rem_row", ui.Box { align: .Center }) { mut v =>
-                v.text("k", if s.usd { t(lang, "剩余美元", "USD left") } else { t(lang, "剩余 C 点", "Left") }, quiet_st)
+                v.text("k", if amounts.tracking { t(lang, "实时剩余", "Left (live)") } else if amounts.pinned { t(lang, "双点剩余", "Left (pins)") } else if s.usd { t(lang, "剩余美元", "USD left") } else { t(lang, "剩余 C 点", "Left") }, quiet_st)
                 v.space()
                 v.text("v", "${approx_mark}${rem_c_str}", mono_md_st)
             }
             v.row("c_used_row", ui.Box { align: .Center }) { mut v =>
-                v.text("k", if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est") }, quiet_st)
+                v.text("k", if amounts.pinned || amounts.tracking { t(lang, "本地 / 满额", "Local / Full") } else if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est") }, quiet_st)
                 v.space()
                 v.text("v", "${codex_amount(amounts.used, s.usd)} / ${full_c_str}", mono_sm_st)
             }
@@ -316,6 +324,21 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
     let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
     let pulse_on = s.active_pulse()
     let show_5h = has_codex_5h_window(s)
+    if !show_5h && !s.snap.codex_7d.active {
+        let hint = if s.snap.refreshing { t(lang, "正在读取本地用量…", "Reading local usage…") }
+            else if s.snap.codex_source == .ProxyBlocked { t(lang, "请在设置中检查代理模式。", "Check the proxy mode in Settings.") }
+            else if s.snap.codex_source == .AuthRequired { t(lang, "请重新登录 Codex 后刷新。", "Sign in to Codex again, then refresh.") }
+            else { t(lang, "暂无有效额度窗口。请在 Codex 中完成一次请求后刷新。", "No active quota window. Run a Codex request, then refresh.") }
+        v.col("codex_waiting", ui.Box { gap: 8.0, style: v.style(style_card()) }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                v.text("title", "Codex", v.style(ui.Style { font: font_section(), color: .Some(c_text()) }))
+                v.space()
+                draw_pill(mut v, "src", label_source(lang, s.snap.codex_source), color_source(s.snap.codex_source))
+            }
+            v.text("hint", hint, quiet_st)
+        }
+        return
+    }
     // Root pad (16*2) + sunken well pad (10*2 + 2 border) + breathing room (6)
     let burn_curve_w = std.num.max<f32>(200.0, vw - 60.0)
 
@@ -333,12 +356,14 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             }
             let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
             v.grid("ring_grid", ui.Box { gap: 9.0 }, cols) { mut v =>
-                draw_codex_ring_card(s, false, mut v, "card_5h", t(lang, "Codex 5h 短期窗口", "Codex 5h Window"), s.snap.codex_5h, lang, pulse_on)
-                draw_codex_ring_card(s, true, mut v, "card_7d", t(lang, "Codex 7d 周期额度", "Codex 7d Cycle"), s.snap.codex_7d, lang, pulse_on)
+                draw_codex_ring_card(s, false, mut v, "card_5h", if vw < 500.0 { "Codex 5h" } else { t(lang, "Codex 5h 短期窗口", "Codex 5h Window") }, s.snap.codex_5h, lang, pulse_on)
+                draw_codex_ring_card(s, true, mut v, "card_7d", if vw < 500.0 { "Codex 7d" } else { t(lang, "Codex 7d 周期额度", "Codex 7d Cycle") }, s.snap.codex_7d, lang, pulse_on)
             }
         } else {
             draw_codex_single_hero_7d(s, mut v, pulse_on)
         }
+
+        draw_pin_panel(s, mut v)
 
         // Responsive 24h burn-rate curve strip
         v.col("pulse_strip", ui.Box { gap: 5.0, style: well_st }) { mut v =>
@@ -411,6 +436,21 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         } else { est.points = [] }
     }
     let amount = codex_amounts(s, s.snap.codex_7d, true)
+    // Adjust the displayed current point only. Closed samples and the stored
+    // multi-week statistics remain independent of manual calibration.
+    let matched_group = sel_idx < s.snap.codex_accounts.len() && est.plan_key == s.snap.codex_plan_key &&
+        (s.snap.codex_accounts[sel_idx].is_current || ((amount.pinned || amount.tracking) && s.api.readings.group == .Some(sel_idx)))
+    if (amount.pinned || amount.tracking) && matched_group {
+        for i in 0..est.points.len() {
+            if est.points[i].is_active && core.types.abs_diff_i64(est.points[i].end_ms, s.snap.codex_7d.resets_at_ms) <= 10_000 {
+                est.points[i].used_c = amount.used
+                est.points[i].net_pct = s.snap.codex_7d.net_pct
+                est.points[i].estimate_c = amount.full
+                est.current_index = if amount.full is .Some(full) && est.mean_c is .Some(mean) && mean > 0.0 { .Some(full * 100.0 / mean) } else { .None }
+                est.points[i].allowance_index = est.current_index
+            }
+        }
+    }
     let card_st = v.style(style_card())
     let sec_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
     let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
@@ -602,14 +642,15 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 for ri in 0u64..show_n {
                     let pt = est.points[total_pts - 1u64 - ri]
                     let historical = pt.is_active && amount.reference == .Some(sel_idx)
-                    let current = sel_idx < s.snap.codex_accounts.len() && s.snap.codex_accounts[sel_idx].is_current &&
-                        est.plan_key == s.snap.codex_plan_key && pt.end_ms == s.snap.codex_7d.resets_at_ms
+                    let current = matched_group && core.types.abs_diff_i64(pt.end_ms, s.snap.codex_7d.resets_at_ms) <= 10_000
                     let show_full = if pt.is_active && (historical || current && amount.reference.is_none()) { amount.full } else { pt.estimate_c }
                     let est_str = match show_full {
                         .Some(ec) => codex_amount(ec, s.usd)
                         .None => "—"
                     }
-                    let status_txt = if historical {
+                    let status_txt = if current && pt.is_active && amount.pinned {
+                        if amount.tracking { t(lang, "实时估算", "Live") } else { t(lang, "已锁定", "Locked") }
+                    } else if historical {
                         t(lang, "历史参考", "History")
                     } else if pt.is_active {
                         t(lang, "● 进行中", "● Active")
@@ -918,7 +959,7 @@ priv fn draw_claude_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 draw_claude_live_ring_card(
                     mut v,
                     "cl_5h",
-                    t(lang, "Claude 5h 短期窗口", "Claude 5h Window"),
+                    if vw < 500.0 { "Claude 5h" } else { t(lang, "Claude 5h 短期窗口", "Claude 5h Window") },
                     s.snap.claude_5h,
                     s.info.short,
                     s.snap.claude_local.window_5h,
@@ -928,7 +969,7 @@ priv fn draw_claude_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 draw_claude_live_ring_card(
                     mut v,
                     "cl_7d",
-                    t(lang, "Claude 7d 周期额度", "Claude 7d Cycle"),
+                    if vw < 500.0 { "Claude 7d" } else { t(lang, "Claude 7d 周期额度", "Claude 7d Cycle") },
                     s.snap.claude_7d,
                     s.info.week,
                     s.snap.claude_local.window_7d,
@@ -1104,7 +1145,7 @@ priv fn draw_antigravity_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                     draw_pill(mut v, "plan", ag.plan_name, c_link())
                 }
             }
-            if !ag.account_label.is_empty() {
+            if !ag.account_label.is_empty() && vw >= 540.0 {
                 v.text("acct", ag.account_label, faint_st)
             }
             v.space()
@@ -1123,20 +1164,23 @@ priv fn draw_antigravity_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             }
             draw_pill(mut v, "ag_st", pill_txt, pill_col)
         }
+        if !ag.account_label.is_empty() && vw < 540.0 {
+            v.text("narrow_account", ag.account_label, faint_st)
+        }
 
         if ag.connected && (gem_5h.is_some() || gem_7d.is_some()) {
             match (gem_5h, gem_7d) {
                 (.Some(r5), .Some(r7)) => {
                     v.grid("ag_gem_grid", ui.Box { gap: 9.0 }, dual_cols) { mut v =>
-                        draw_ag_ring_card(mut v, "ag_g5", t(lang, "Gemini 5h 短期窗口", "Gemini 5h Window"), r5, lang, pulse_on)
-                        draw_ag_ring_card(mut v, "ag_g7", t(lang, "Gemini 7d 周期额度", "Gemini 7d Cycle"), r7, lang, pulse_on)
+                        draw_ag_ring_card(mut v, "ag_g5", if vw < 500.0 { "Gemini 5h" } else { t(lang, "Gemini 5h 短期窗口", "Gemini 5h Window") }, r5, lang, pulse_on)
+                        draw_ag_ring_card(mut v, "ag_g7", if vw < 500.0 { "Gemini 7d" } else { t(lang, "Gemini 7d 周期额度", "Gemini 7d Cycle") }, r7, lang, pulse_on)
                     }
                 }
                 (.Some(r5), .None) => {
-                    draw_ag_ring_card(mut v, "ag_g5", t(lang, "Gemini 5h 短期窗口", "Gemini 5h Window"), r5, lang, pulse_on)
+                    draw_ag_ring_card(mut v, "ag_g5", if vw < 500.0 { "Gemini 5h" } else { t(lang, "Gemini 5h 短期窗口", "Gemini 5h Window") }, r5, lang, pulse_on)
                 }
                 (.None, .Some(r7)) => {
-                    draw_ag_ring_card(mut v, "ag_g7", t(lang, "Gemini 7d 周期额度", "Gemini 7d Cycle"), r7, lang, pulse_on)
+                    draw_ag_ring_card(mut v, "ag_g7", if vw < 500.0 { "Gemini 7d" } else { t(lang, "Gemini 7d 周期额度", "Gemini 7d Cycle") }, r7, lang, pulse_on)
                 }
                 _ => {}
             }
@@ -1194,7 +1238,10 @@ priv fn draw_footer(s: UiState, mut v: ui.View<UiMsg>) {
 /// Top-level draw entrypoint for the Main Dashboard window (handles both Dashboard and Settings pages).
 pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
     let vw = v.width()
-    let root_st = v.style(style_root())
+    // AppKit draws the native window controls over a full-size content view.
+    let root = style_root()
+    if std.os.macos() && !s.headless { root.pad.top = 36.0 }
+    let root_st = v.style(root)
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSettings)
 
@@ -1218,10 +1265,14 @@ pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
         v.scroll("body_scroll", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
             match s.page {
                 .Dashboard => {
-                    draw_codex_hero(s, mut v, vw)
-                    draw_account_learning_card(s, mut v, vw)
-                    draw_claude_card(s, mut v, vw)
-                    draw_antigravity_card(s, mut v, vw)
+                    if s.snap.config.codex_enabled {
+                        draw_codex_hero(s, mut v, vw)
+                        if s.snap.codex_7d.active || !s.snap.codex_estimate.points.is_empty() {
+                            draw_account_learning_card(s, mut v, vw)
+                        }
+                    }
+                    if s.snap.config.claude_enabled { draw_claude_card(s, mut v, vw) }
+                    if s.snap.config.antigravity_enabled { draw_antigravity_card(s, mut v, vw) }
                     draw_footer(s, mut v)
                 }
                 .Settings => {

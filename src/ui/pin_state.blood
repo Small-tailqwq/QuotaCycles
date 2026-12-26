@@ -1,0 +1,142 @@
+namespace hemoquota.ui
+
+@derive(Copy, Eq, Show)
+pub enum PinAction {
+    Five, Week, Start, Finish, Toggle, Clear, DemoSpend,
+}
+
+pub fn pin_week(s: UiState) -> bool {
+    !s.snap.codex_5h.active || (s.snap.codex_7d.active && !s.pin_five)
+}
+
+priv fn set_pair(mut s: UiState, weekly: bool, move pair: core.pins.Pair) {
+    if weekly {
+        s.pins.week = move pair
+        s.live_week = core.pins.Mark {}
+    } else {
+        s.pins.five = move pair
+        s.live_five = core.pins.Mark {}
+    }
+    s.pins_dirty = !s.snap.is_demo
+}
+
+/// Invalidate the interval only on a confirmed reset/account change. A
+/// temporarily unavailable provider should not destroy a saved first pin.
+pub fn UiState.reconcile_pins(mut s: UiState) {
+    for weekly in [false, true] {
+        let pair = if weekly { s.pins.week } else { s.pins.five }
+        if !pair.started() { continue }
+        let win = if weekly { s.snap.codex_7d } else { s.snap.codex_5h }
+        let r = s.api.readings
+        let stamp = if weekly { r.week_ms } else { r.five_ms }
+        let live = if weekly { s.live_week } else { s.live_five }
+        let last = if pair.complete() { pair.end } else if live.observed_ms > 0 { live } else { pair.start }
+        let status = core.pins.scope_status(pair, r.scope, win, s.snap.now_ms)
+        if status == .Ready && stamp > last.observed_ms && win.used_pct < last.used_pct {
+            status = .NewCycle
+        }
+        if status == .ChangedAccount || status == .NewCycle {
+            if weekly == pin_week(s) { s.pin_notice = status }
+            set_pair(mut s, weekly, core.pins.Pair {})
+        } else if pair.tracking() && status == .Ready {
+            let valid = core.pins.sample_status(pair, r, win, s.snap.now_ms, weekly)
+            if valid == .Ready && stamp > last.observed_ms {
+                let sample = core.pins.mark(win, stamp)
+                if weekly { s.live_week = sample } else { s.live_five = sample }
+            } else if valid == .Recount {
+                if weekly { s.live_week = core.pins.Mark {} } else { s.live_five = core.pins.Mark {} }
+            }
+        }
+    }
+}
+
+/// The point visible on screen is precisely what Pin end will save. If
+/// tokens arrive before the next quota reading, keep the last aligned
+/// endpoint instead of repricing against an old percentage.
+pub fn pin_endpoint(s: UiState, w: app.state.CodexWindowView, weekly: bool) -> Option<core.pins.Mark> {
+    let p = if weekly { s.pins.week } else { s.pins.five }
+    if !p.started() || !w.active { return .None }
+    let r = s.api.readings
+    let stamp = if weekly { r.week_ms } else { r.five_ms }
+    if core.pins.scope_status(p, r.scope, w, s.snap.now_ms) != .Ready { return .None }
+    if p.complete() {
+        return if stamp >= p.end.observed_ms { .Some(p.end) } else { .None }
+    }
+    let status = core.pins.sample_status(p, r, w, s.snap.now_ms, weekly)
+    let last = if weekly { s.live_week } else { s.live_five }
+    if status == .Ready && stamp > last.observed_ms { return .Some(core.pins.mark(w, stamp)) }
+    if last.observed_ms > 0 && stamp >= last.observed_ms && w.used_pct == last.used_pct &&
+        (status == .CatchingUp || status == .Ready) {
+        return .Some(last)
+    }
+    .None
+}
+
+pub fn pinned_estimate(s: UiState, w: app.state.CodexWindowView, weekly: bool) -> Option<core.pins.Projection> {
+    let p = if weekly { s.pins.week } else { s.pins.five }
+    if p.complete() && !p.enabled { return .None }
+    let .Some(sample) = pin_endpoint(s, w, weekly) else { return .None }
+    core.pins.project_interval(p.start, sample, w.used_pct, s.usd)
+}
+
+/// Give the static demo one reproducible six-point move without network access.
+priv fn demo_spend(mut s: UiState) {
+    if !s.snap.is_demo || !s.pins.week.started() || s.pins.week.complete() { return }
+    if s.api.readings.week_ms > s.pins.week.start.observed_ms || s.snap.codex_7d.used_pct > 94.0 { return }
+    s.snap.now_ms += 60_000
+    s.snap.last_updated_ms = s.snap.now_ms
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct += 6.0
+    s.snap.codex_7d.net_pct += 6.0
+    s.snap.codex_7d.used_c += 1800.0
+    s.snap.codex_7d.cost_usd += 90.0
+    let full = s.snap.codex_7d.used_c * 100.0 / s.snap.codex_7d.net_pct
+    s.snap.codex_7d.est_full_c = .Some(full)
+    s.snap.codex_7d.remaining_c = .Some(full - s.snap.codex_7d.used_c)
+    if !s.snap.codex_7d.models.is_empty() {
+        s.snap.codex_7d.models[0].used_c += 1800.0
+        s.snap.codex_7d.models[0].cost_usd += 90.0
+    }
+    s.sync_odometers(true)
+    s.reconcile_pins()
+}
+
+pub fn UiState.pin_action(mut s: UiState, action: PinAction) {
+    s.pin_notice = .Ready
+    s.bump_rev()
+    let weekly = pin_week(s)
+    match action {
+        .Week => { s.pin_five = false; return }
+        .Five => { s.pin_five = true; return }
+        .Clear => { set_pair(mut s, weekly, core.pins.Pair {}); return }
+        .DemoSpend => { demo_spend(mut s); return }
+        .Toggle => {
+            if weekly && s.pins.week.complete() {
+                s.pins.week.enabled = !s.pins.week.enabled
+            } else if !weekly && s.pins.five.complete() {
+                s.pins.five.enabled = !s.pins.five.enabled
+            } else { return }
+            s.pins_dirty = !s.snap.is_demo
+            return
+        }
+        .Start | .Finish => {}
+    }
+    if s.snap.refreshing || !s.snap.config.codex_enabled { return }
+    let pair = if weekly { s.pins.week } else { s.pins.five }
+    if pair.complete() || pair.started() != (action == .Finish) { return }
+    let w = if weekly { s.snap.codex_7d } else { s.snap.codex_5h }
+    let r = s.api.readings
+    if action == .Start {
+        if core.pins.sample_status(pair, r, w, s.snap.now_ms, weekly) != .Ready { return }
+        let sample = core.pins.mark(w, if weekly { r.week_ms } else { r.five_ms })
+        set_pair(mut s, weekly, core.pins.Pair { scope: r.scope.clone(), start: move sample, ..core.pins.Pair {} })
+    } else {
+        let .Some(sample) = pin_endpoint(s, w, weekly) else { return }
+        let next = core.pins.Pair { scope: pair.scope.clone(), start: pair.start, end: sample, enabled: true }
+        if core.pins.project(next, w.used_pct, s.usd).is_none() {
+            s.pin_notice = .Unpriced
+            return
+        }
+        set_pair(mut s, weekly, move next)
+    }
+}
