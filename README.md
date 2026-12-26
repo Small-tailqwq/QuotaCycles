@@ -2,7 +2,7 @@
 
 在 Windows 托盘查看 Codex、Claude Code 和 Antigravity 的剩余额度、用量与重置时间。HemoQuota 是 QuotaCycles 的 Blood 原生重写版，使用 Direct3D 12 和 DirectWrite 绘制界面。
 
-[下载 Windows x64 版](https://github.com/Small-tailqwq/QuotaCycles/releases/latest) · [旧版 QuotaCycles v1.2.0](https://github.com/Small-tailqwq/QuotaCycles/releases/tag/v1.2.0) · [许可](LICENSE)
+[下载 Windows x64 版](https://github.com/Small-tailqwq/HemoQuota/releases/latest) · [旧版 QuotaCycles v1.2.0](https://github.com/Small-tailqwq/HemoQuota/releases/tag/v1.2.0) · [许可](LICENSE)
 
 ## 开始使用
 
@@ -22,6 +22,10 @@
 | Claude Code | 5 小时和 7 天的官方使用比例、本地 Token、API 费用估值、预计耗尽时间和重置倒计时。 |
 | Antigravity | 通过本机服务查询额度分组，设置中可切换第三方模型。 |
 | Skydive | 按本机活动记录估算共享额度占用。 |
+
+### Codex 的“校准中”是什么意思？
+
+主卡片按当前周期的净消耗比例推算满额。净消耗低于 5% 时，仍显示已用 C 点和剩余百分比，满额显示“--”，剩余 C 点显示“校准中”。达到 5% 且模型用量可计价后，满额按已用 C 点除以净消耗比例估算。下方的历史周期均值单独展示。
 
 ### Claude 预测
 
