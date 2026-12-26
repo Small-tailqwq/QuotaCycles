@@ -1,0 +1,62 @@
+name: macOS universal
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build on Apple silicon
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check macOS build environment
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          xcrun clang --version
+          python3 --version
+      - name: Run Blood, native and offline integration tests
+        run: ./scripts/test-macos.sh
+      - name: Build and sign the universal app
+        run: ./scripts/build-macos.sh universal
+      - name: Verify the packaged app on Apple silicon
+        run: ./scripts/verify-macos.sh arm64
+      - name: Upload the universal ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/HemoQuota-macOS-universal.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  intel:
+    name: Verify the same ZIP on Intel
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: HemoQuota-macOS-universal.zip
+          path: target
+          skip-decompress: true
+      - name: Verify the packaged app on Intel
+        run: ./scripts/verify-macos.sh x86_64
