@@ -20,9 +20,27 @@ priv fn set_pair(mut s: UiState, weekly: bool, move pair: core.pins.Pair) {
     s.pins_dirty = !s.snap.is_demo
 }
 
+/// API cost does not change with Fast speed. Require the prefix to match
+/// that independent measurement before updating either side of a live delta.
+/// Do not rewrite the stored pin on a background refresh.
+priv fn apply_speed_correction(
+    mut pair: core.pins.Pair, mut live: core.pins.Mark, base: Option<core.pins.Mark>, scope: str,
+) {
+    if !pair.tracking() || pair.scope != scope { return }
+    let .Some(old) = base else { return }
+    if old.observed_ms != pair.start.observed_ms || core.types.abs_diff_i64(old.reset_ms, pair.start.reset_ms) > 10_000 ||
+        old.unpriced != pair.start.unpriced || old.usd <= 0.0 ||
+        !(old.usd >= pair.start.usd - 0.000001 && old.usd <= pair.start.usd + 0.000001) { return }
+    let diff = old.credits - pair.start.credits
+    pair.start.credits = old.credits
+    if live.observed_ms > 0 { live.credits += diff }
+}
+
 /// Invalidate the interval only on a confirmed reset/account change. A
 /// temporarily unavailable provider should not destroy a saved first pin.
 pub fn UiState.reconcile_pins(mut s: UiState) {
+    apply_speed_correction(mut s.pins.five, mut s.live_five, s.api.readings.five_base, s.api.readings.scope)
+    apply_speed_correction(mut s.pins.week, mut s.live_week, s.api.readings.week_base, s.api.readings.scope)
     for weekly in [false, true] {
         let pair = if weekly { s.pins.week } else { s.pins.five }
         if !pair.started() { continue }
@@ -40,7 +58,8 @@ pub fn UiState.reconcile_pins(mut s: UiState) {
             set_pair(mut s, weekly, core.pins.Pair {})
         } else if pair.tracking() && status == .Ready {
             let valid = core.pins.sample_status(pair, r, win, s.snap.now_ms, weekly)
-            if valid == .Ready && stamp > last.observed_ms {
+            let same_cost = win.cost_usd >= last.usd - 0.000001 && win.cost_usd <= last.usd + 0.000001
+            if valid == .Ready && (stamp > last.observed_ms || (stamp == last.observed_ms && same_cost)) {
                 let sample = core.pins.mark(win, stamp)
                 if weekly { s.live_week = sample } else { s.live_five = sample }
             } else if valid == .Recount {
