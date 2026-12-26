@@ -89,6 +89,24 @@ test "ingest: O(1) 8KB anchor checkpoint resumes on append and rebases on rewrit
         assert o2.skipped_unchanged
         assert o2.bytes_read == 0
 
+        // Refresh while a writer is in the middle of line 3. Its prefix must
+        // remain outside the checkpoint so the next scan reads the whole line.
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_str(line1)
+        prefix.push_str(line2)
+        prefix.push_str("{\"type\":\"token_usage_record\"")
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move prefix))?
+        let interrupted = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:11111111-2222-3333-4444-555555555555",
+            .Some(o1.checkpoint.clone()),
+            mut ids,
+            journal_idx,
+            1_797_760_150_000,
+        )?
+        assert interrupted.events_added == 0
+        assert interrupted.checkpoint.parsed_offset == line1.len() + line2.len()
+
         // Append a 3rd line -> resumes strictly from `parsed_offset` (reads only appended bytes!).
         let line3: str = "{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-20T10:02:00Z\",\"payload\":{\"thread_id\":\"11111111-2222-3333-4444-555555555555\",\"turn_id\":\"turn-2\",\"response_id\":\"resp-2\",\"usage\":{\"input_tokens\":500000,\"cached_input_tokens\":100000,\"output_tokens\":100000,\"reasoning_output_tokens\":20000},\"thread_token_usage\":{\"input_tokens\":1500000,\"cached_input_tokens\":500000,\"output_tokens\":300000,\"reasoning_output_tokens\":70000},\"turn_token_usage\":{\"input_tokens\":500000,\"cached_input_tokens\":100000,\"output_tokens\":100000,\"reasoning_output_tokens\":20000}}}\n"
         let app_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -100,7 +118,7 @@ test "ingest: O(1) 8KB anchor checkpoint resumes on append and rebases on rewrit
         let o3: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
             p,
             "codex:11111111-2222-3333-4444-555555555555",
-            .Some(o1.checkpoint.clone()),
+            .Some(interrupted.checkpoint),
             mut ids,
             journal_idx,
             1_797_760_200_000,
@@ -130,6 +148,23 @@ test "ingest: O(1) 8KB anchor checkpoint resumes on append and rebases on rewrit
         assert o4.checkpoint.generation == 1
         assert o4.events_added == 2 && o4.checkpoint.history.usage.len() == 2
         assert o4.checkpoint.history.usage[0].speed == .Fast
+
+        // A second rewrite must still suppress a request owned by another file.
+        ids.record("codex:response:resp-1", "codex:other")
+        let again = std.bytes.Bytes.new()
+        again.push_str(line1)
+        again.push_str(line2)
+        again.push_str(line3)
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move again))?
+        let o5 = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:11111111-2222-3333-4444-555555555555",
+            .Some(o4.checkpoint),
+            mut ids,
+            journal_idx,
+            1_797_760_400_000,
+        )?
+        assert o5.events_added == 1 && o5.checkpoint.history.usage[0].input == 400_000
     }
 }
 

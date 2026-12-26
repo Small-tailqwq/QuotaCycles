@@ -97,7 +97,8 @@ pub fn restore(
     mut stamp: i64,
 ) needs { std.sys.Env, std.sys.Fs, hemoquota.ffi.SqliteRo } {
     if checkpoints.is_empty() { return }
-    let .Some(base) = std.sys.Env.var("APPDATA") else { return }
+    let base = if std.os.macos() { store.config.mac_support_dir() } else { std.sys.Env.var("APPDATA") ?? "" }
+    if base.is_empty() { return }
     let db = std.path.join(std.path.join(base, "QuotaCycles"), "usage-index.sqlite")
     let .Some(st) = (try std.sys.Fs.stat(db)).ok() else { return }
     if st.modified.ns == stamp { return }

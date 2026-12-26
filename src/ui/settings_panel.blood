@@ -33,8 +33,8 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
                 "desc",
                 t(
                     lang,
-                    "默认严格仅允许本机回环系统代理 (127.0.0.1 / localhost)，无代理时不直连外网。",
-                    "Defaults to fail-closed local loopback system proxy (127.0.0.1 / localhost).",
+                    "严格模式仅通过本机代理查询外部额度。自动模式可能直连。",
+                    "Strict mode needs a local proxy. Auto mode may connect directly.",
                 ),
                 quiet_st,
             )
@@ -54,6 +54,9 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
                     .SetProxyMode(.AutoDirect),
                 )
             }
+            if std.os.macos() && !s.snap.is_demo {
+                v.text("login_hint", t(lang, "按住 Control 点按菜单栏血滴，选择「使用钥匙串登录信息」。", "Control-click the menu bar drop to enable Use Keychain Logins."), quiet_st)
+            }
         }
 
         // 2. Display & HUD preferences card
@@ -63,7 +66,7 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
             v.row("lang_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.text("lbl", t(lang, "显示语言", "Language"), body_st)
                 v.space()
-                draw_choice_btn(mut v, "lang_zh", "中文", cfg.lang is .Zh, .SetLang(.Zh))
+                draw_choice_btn(mut v, "lang_zh", t(lang, "中文", "Chinese"), cfg.lang is .Zh, .SetLang(.Zh))
                 draw_choice_btn(mut v, "lang_en", "English", cfg.lang is .En, .SetLang(.En))
             }
 
@@ -92,7 +95,7 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
             ui.kit.switch(
                 mut v,
                 "sw_ag_3p",
-                t(lang, "显示 Antigravity 第三方模型 (Claude / GPT)", "Show Antigravity 3rd-party models (Claude / GPT)"),
+                t(lang, "在 Antigravity 中显示 Claude 和 GPT", "Show Claude and GPT in Antigravity"),
                 cfg.antigravity_show_third_party,
                 .ToggleAgThirdParty,
                 .Dark,
@@ -128,12 +131,12 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
             if !s.usd {
                 v.rect("div_base", ui.Box { h: .Fixed(1.0), style: div_st })
                 v.row("base_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("b_lbl", t(lang, "Pro 100 参考", "Pro 100 Ref"), quiet_st)
+                    v.text("b_lbl", t(lang, "Pro 100 参考（C 点）", "Pro 100 credits"), quiet_st)
                     v.space()
-                    draw_choice_btn(mut v, "b_25k", "25k C", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
-                    draw_choice_btn(mut v, "b_27k", "27k C", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
-                    draw_choice_btn(mut v, "b_28k", "28k C", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
-                    draw_choice_btn(mut v, "b_30k", "30k C", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
+                    draw_choice_btn(mut v, "b_25k", "25k", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
+                    draw_choice_btn(mut v, "b_27k", "27k", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
+                    draw_choice_btn(mut v, "b_28k", "28k", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
+                    draw_choice_btn(mut v, "b_30k", "30k", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
                 }
             }
         }
@@ -142,8 +145,13 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
         v.col("sec_maint", ui.Box { gap: 8.0, style: card_st }) { mut v =>
             v.text("title", t(lang, "数据与缓存", "Data & Local Cache"), sec_st)
             v.col("paths_well", ui.Box { gap: 3.0, style: well_st }) { mut v =>
-                v.text("p1", t(lang, "配置: %APPDATA%\\HemoQuota\\config.json", "Config: %APPDATA%\\HemoQuota\\config.json"), quiet_st)
-                v.text("p2", t(lang, "账本: %APPDATA%\\HemoQuota\\ledger.bin", "Ledger: %APPDATA%\\HemoQuota\\ledger.bin"), quiet_st)
+                if std.os.macos() {
+                    v.text("p1", "~/Library/Application Support/HemoQuota", quiet_st)
+                    v.text("p2", "config.json  ·  ledger.bin  ·  codex-unit.txt", quiet_st)
+                } else {
+                    v.text("p1", t(lang, "配置: %APPDATA%\\HemoQuota\\config.json", "Config: %APPDATA%\\HemoQuota\\config.json"), quiet_st)
+                    v.text("p2", t(lang, "账本: %APPDATA%\\HemoQuota\\ledger.bin", "Ledger: %APPDATA%\\HemoQuota\\ledger.bin"), quiet_st)
+                }
             }
             if s.cache_reset_notice {
                 v.text("reset_ok", t(lang, "已请求重置本地索引缓存，下次刷新将重建。", "Cache reset queued; next sync will rebuild."), ok_st)

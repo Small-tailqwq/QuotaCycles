@@ -1,4 +1,5 @@
 #include "winsqlite_ro.h"
+#include "legacy_speeds.h"
 
 #include <windows.h>
 #include <math.h>
@@ -320,18 +321,9 @@ int32_t hq_codex_legacy_speeds(
         if (db) g_sql.close_v2(db);
         return HQ_SQLITE_ERR_OPEN;
     }
-    // Do not import usage or totals. Return only unambiguous identities and
-    // their observed tier, newest first, bounded even for very large archives.
-    static const char *SQL =
-        "SELECT source_id,printf('%lld:%s:%lld:%lld:%lld',timestamp_ms/1000,"
-        "model,input_tokens,cache_read_tokens,output_tokens),speed "
-        "FROM usage_entry WHERE provider='codex' AND speed IN ('Fast','Ultrafast') "
-        "AND length(source_id) BETWEEN 7 AND 128 AND length(model) BETWEEN 1 AND 96 "
-        "AND timestamp_ms>0 AND input_tokens>=0 AND output_tokens>=0 AND cache_read_tokens>=0 "
-        "ORDER BY timestamp_ms DESC LIMIT 32768";
     sqlite3_stmt *stmt = NULL;
     g_sql.busy_timeout(db, 200);
-    if (g_sql.prepare_v2(db, SQL, -1, &stmt, NULL) != SQLITE_OK_CODE || !stmt) {
+    if (g_sql.prepare_v2(db, HQ_LEGACY_SPEEDS_SQL, -1, &stmt, NULL) != SQLITE_OK_CODE || !stmt) {
         g_sql.close_v2(db);
         return HQ_SQLITE_ERR_QUERY;
     }
@@ -341,14 +333,10 @@ int32_t hq_codex_legacy_speeds(
         for (int col = 0; col < 3; col++) {
             const char *v = (const char *)g_sql.col_text(stmt, col);
             int n = g_sql.col_bytes(stmt, col);
-            if (!v || n <= 0 || (size_t)n >= out_cap - pos || memchr(v, 0, n) ||
-                memchr(v, '\n', n) || memchr(v, '\r', n) || memchr(v, '\t', n)) {
+            if (!append_speed_field(out_buf, out_cap, &pos, v, n, col == 2)) {
                 pos = begin;
                 break;
             }
-            memcpy(out_buf + pos, v, (size_t)n);
-            pos += (size_t)n;
-            out_buf[pos++] = col == 2 ? '\n' : '\t';
         }
         if (out_cap - pos < 512) break;
     }

@@ -785,8 +785,9 @@ pub fn scan_codex_file(
         let tail_view: [u8] = pending.view_of()
         let probe: std.json.Cursor = std.json.Cursor.new(tail_view)
         let valid_tail: bool = try {
-            let _ = probe.kind()?
-            true
+            // kind() accepts an opening brace even while a writer is mid-record.
+            probe.skip_value()?
+            probe.at_end()
         } catch {
             std.json.Bad { .. } => false
         }

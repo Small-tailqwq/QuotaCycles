@@ -19,6 +19,7 @@ pub struct ApiHistory {
 
 @derive(Default)
 pub struct ApiView {
+    pub readings: core.pins.Readings = core.pins.Readings {}
     pub groups: Vec<ApiHistory> = []
     pub burn: Vec<f64> = []
     pub saved: f64 = 0.0

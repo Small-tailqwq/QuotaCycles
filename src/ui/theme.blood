@@ -367,10 +367,10 @@ pub fn fmt_cpoints_compact(val: f64) -> str {
     }
 }
 
-pub fn fmt_cpoints_full(val: f64) -> str {
+pub fn fmt_credit_number(val: f64) -> str {
     if !std.f64.is_finite(val) || val < 0.0 { return "--" }
     let n = std.f64.round(val).to_u64()
-    "${fmt_u64_commas(n)} C"
+    fmt_u64_commas(n)
 }
 
 pub fn fmt_pct_int(pct: f64) -> str {

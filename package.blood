@@ -11,6 +11,13 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["hq_*"]
         common: Link { include_dirs: ["ffi"] }
+        macos: Link {
+            c_sources: ["ffi/macos_http.m", "ffi/macos_sqlite.c", "ffi/macos_tray.m", "ffi/macos_platform.m", "ffi/macos_live.m"]
+            include_dirs: ["ffi"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            libs: ["sqlite3", "curl"]
+            frameworks: ["Foundation", "AppKit", "CFNetwork", "Security", "LocalAuthentication", "CoreServices"]
+        }
         windows: Link {
             c_sources: ["ffi/winhttp_shim.c", "ffi/winsqlite_ro.c", "ffi/tray_shim.c"]
             include_dirs: ["ffi"]

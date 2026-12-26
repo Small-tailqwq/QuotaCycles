@@ -1,10 +1,11 @@
-/// Windows system tray (`Shell_NotifyIconW`) FFI wrapper with procedural crimson blood-drop icon.
+/// Shared menu-bar and notification-area interface.
 namespace hemoquota.ffi
 
 @derive(Copy, Eq)
 pub enum TrayAction {
     None
     ToggleDashboard
+    OpenSettings
     ToggleUsd
     ToggleHud
     Refresh
@@ -34,6 +35,7 @@ pub fn tray_set_vitality(pct_remaining: u32) needs { TraySys } {
 
 pub fn tray_poll_action() -> TrayAction needs { TraySys } {
     let code: u32 = TraySys.poll_action()
+    if code == 6u32 { return .OpenSettings }
     if code == 5u32 { return .ToggleUsd }
     if code == 1u32 {
         .ToggleDashboard

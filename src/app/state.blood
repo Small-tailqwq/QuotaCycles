@@ -546,7 +546,7 @@ pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
             is_active: true,
             early_reset: false,
             unknown_speed: false,
-            exclude_reason: match lang { .Zh => "进行中", .En => "Active" },
+            exclude_reason: "进行中",
         },
     ]
 
@@ -806,6 +806,7 @@ pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
 
 /// Ephemeral data kept outside the versioned ledger snapshot.
 pub struct RuntimeInfo {
+    pub claude_status: Option<hemoquota.net.ClaudeApiStatusCode> = .None
     pub short: core.forecast.Forecast = core.forecast.Forecast {}
     pub week: core.forecast.Forecast = core.forecast.Forecast {}
     pub config_error: bool = false
@@ -814,6 +815,7 @@ pub struct RuntimeInfo {
 }
 
 pub struct RefreshResult {
+    pub local_pins: bool = false
     pub api: ApiView
     pub snapshot: AppSnapshot
     pub info: RuntimeInfo

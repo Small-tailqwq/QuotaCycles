@@ -382,9 +382,9 @@ pub fn parse_antigravity_user_status_full(body: str, now_ms: i64) -> (str, str, 
 pub fn antigravity_daemon_dir() -> str needs { std.sys.Env } {
     let base = match std.sys.Env.var("GEMINI_CLI_HOME") {
         .Some(v) => if !v.trim().is_empty() { v.trim() } else {
-            std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+            std.path.join(store.config.user_home(), ".gemini")
         }
-        .None => std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+        .None => std.path.join(store.config.user_home(), ".gemini")
     }
     std.path.join(std.path.join(base, "antigravity"), "daemon")
 }
@@ -393,9 +393,9 @@ pub fn antigravity_daemon_dir() -> str needs { std.sys.Env } {
 pub fn agy_powertools_data_dir() -> str needs { std.sys.Env } {
     let base = match std.sys.Env.var("GEMINI_CLI_HOME") {
         .Some(v) => if !v.trim().is_empty() { v.trim() } else {
-            std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+            std.path.join(store.config.user_home(), ".gemini")
         }
-        .None => std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+        .None => std.path.join(store.config.user_home(), ".gemini")
     }
     std.path.join(std.path.join(std.path.join(base, "antigravity"), "plugin_data"), "agy-powertools")
 }

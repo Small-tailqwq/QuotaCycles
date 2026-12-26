@@ -1,0 +1,121 @@
+namespace core.pins
+
+priv fn demo_pair() -> Pair {
+    Pair {
+        scope: "fixture", enabled: true,
+        start: Mark { observed_ms: 1_000_000, reset_ms: 18_000_000, used_pct: 20.0, credits: 600.0, usd: 25.0 },
+        end: Mark { observed_ms: 2_000_000, reset_ms: 18_000_000, used_pct: 30.0, credits: 1600.0, usd: 75.0 },
+    }
+}
+
+test "two pins measure just the interval and track remaining percentage after the end" {
+    let p = demo_pair()
+    assert valid_pair(p)
+    let c = project(p, 30.0, false)
+    assert c == .Some(Projection { drop: 10.0, spent: 1000.0, full: 10_000.0, left: 7000.0 })
+    assert project(p, 30.0, true) == .Some(Projection { drop: 10.0, spent: 50.0, full: 500.0, left: 350.0 })
+    assert project(p, 60.0, false) == .Some(Projection { drop: 10.0, spent: 1000.0, full: 10_000.0, left: 4000.0 })
+    assert project(p, 100.0, false) is .Some(last) && last.left == 0.0
+    assert project(p, 10.0, false).is_none()
+    // Earlier usage is deliberately arbitrary and cannot affect the ratio.
+    let shifted = p.clone()
+    shifted.start.credits += 5000.0
+    shifted.end.credits += 5000.0
+    assert project(shifted, 30.0, false) == c
+}
+
+test "fractional and small drops work even before five percent of the whole cycle" {
+    let p = demo_pair()
+    p.start.used_pct = 1.25
+    p.end.used_pct = 1.75
+    p.start.credits = 0.0
+    p.end.credits = 12.5
+    assert project(p, 1.75, false) == .Some(Projection { drop: 0.5, spent: 12.5, full: 2500.0, left: 2456.25 })
+    p.end.unpriced = 500
+    assert project(p, 1.75, false).is_none()
+    assert project(p, 1.75, true).is_some()
+    p.start.unpriced = 500
+    assert project(p, 1.75, false).is_some()
+}
+
+test "no inferred capacity from flat usage, reversed time, a reset, or missing prices" {
+    let p = demo_pair()
+    p.end.observed_ms = p.start.observed_ms
+    assert !valid_pair(p) && project(p, 30.0, false).is_none()
+    p = demo_pair()
+    p.end.used_pct = p.start.used_pct
+    assert !valid_pair(p)
+    p.end.used_pct = p.start.used_pct - 1.0
+    assert !valid_pair(p)
+    p = demo_pair()
+    p.end.reset_ms += 9000
+    assert valid_pair(p)
+    p.end.reset_ms += 18_000_000
+    assert !valid_pair(p)
+    p = demo_pair()
+    p.end.credits = p.start.credits
+    p.end.usd = p.start.usd
+    assert !valid_pair(p)
+    p.end.usd += 1.0
+    assert valid_pair(p) && project(p, 30.0, false).is_none()
+    p.end.credits = 0.0
+    assert !valid_pair(p)
+    p = demo_pair()
+    p.end.used_pct = 101.0
+    assert !valid_pair(p)
+}
+
+test "pinned sample must match account, cycle, quota clock and new local usage" {
+    let p = demo_pair()
+    p.end = Mark {}
+    p.enabled = false
+    let r = Readings { scope: "fixture", week_ms: 2_000_000 }
+    let w = app.state.CodexWindowView {
+        active: true, used_pct: 30.0, resets_at_ms: 18_000_000, used_c: 1600.0, cost_usd: 75.0,
+    }
+    let now: i64 = 2_500_000
+    assert sample_status(p, r, w, now, true) == .Ready
+    assert sample_status(p, r, w, now, false) == .Missing
+    r.latest_usage_ms = 2_010_000
+    assert sample_status(p, r, w, now, true) == .CatchingUp
+    r.week_ms = 2_020_000
+    r.scope = "different"
+    assert sample_status(p, r, w, now, true) == .ChangedAccount
+    r.scope = ""
+    assert sample_status(p, r, w, now, true) == .MixedAccounts
+    r.scope = "fixture"
+    w.resets_at_ms += 60_000
+    assert sample_status(p, r, w, now, true) == .NewCycle
+    w.resets_at_ms -= 60_000
+    w.used_pct = 20.0
+    assert sample_status(p, r, w, now, true) == .NoDrop
+    w.used_pct = 30.0
+    w.used_c = 600.0
+    w.cost_usd = 25.0
+    assert sample_status(p, r, w, now, true) == .NoSpend
+    w.used_c = 500.0
+    assert sample_status(p, r, w, now, true) == .Recount
+}
+
+test "pin file survives restart, preserves a partial pair and ignores corruption" {
+    provide { std.sys.MemFs } {
+        let path = "/private/app/codex-pins.json"
+        let book = Book { week: demo_pair(), five: demo_pair() }
+        book.five.enabled = false
+        book.five.end = Mark {}
+        assert store.pins.load(path) == Book {}
+        assert store.pins.save(path, book)
+        assert store.pins.load(path) == book
+        book.week.enabled = false
+        assert store.pins.save(path, book)
+        assert store.pins.load(path) == book
+        let bad = book.clone()
+        bad.week.end.used_pct = -10.0
+        assert !store.pins.save(path, bad)
+        assert store.pins.load(path) == book
+        std.sys.Fs.write(path, std.bytes.of_str("{"))?
+        assert store.pins.load(path) == Book {}
+        assert store.pins.save(path, Book {})
+        assert store.pins.load(path) == Book {}
+    }
+}
