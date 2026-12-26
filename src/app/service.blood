@@ -1,0 +1,1357 @@
+namespace app.service
+
+/// Stateful runtime service uniting local log ingestion, binary ledger storage, and quota polling.
+pub struct AppService {
+    pub info: app.state.RuntimeInfo = app.state.RuntimeInfo {}
+    pub config_path: str
+    pub ledger_path: str
+    pub config: app.state.AppConfig
+    pub ledger: store.snapshot.PersistedLedger
+    pub codex_schedule: hemoquota.net.CodexPollSchedule
+    pub claude_schedule: hemoquota.net.ClaudePollSchedule
+    pub last_codex_res: Option<hemoquota.net.CodexUsageResult>
+    pub last_reset_res: Option<hemoquota.net.CodexResetCreditsResult>
+    pub last_claude_res: Option<hemoquota.net.ClaudeUsageResult>
+}
+
+/// Initialize `AppService` by loading `config.json` and `ledger.bin` from `%APPDATA%\HemoQuota`.
+pub fn AppService.init() -> AppService needs { std.sys.Env, std.sys.Fs } {
+    let cfg_path: str = store.config.default_config_path()
+    let led_path: str = store.snapshot.default_ledger_path()
+    AppService.init_with_paths(cfg_path, led_path)
+}
+
+/// Initialize `AppService` with explicit config and ledger paths (for isolated/headless tests).
+pub fn AppService.init_with_paths(config_path: str, ledger_path: str) -> AppService needs { std.sys.Fs } {
+    let config: app.state.AppConfig = store.config.load_config(config_path)
+    let ledger: store.snapshot.PersistedLedger = store.snapshot.load_ledger(ledger_path)
+    AppService {
+        config_path: config_path.clone(),
+        ledger_path: ledger_path.clone(),
+        config,
+        ledger,
+        codex_schedule: hemoquota.net.CodexPollSchedule {},
+        claude_schedule: hemoquota.net.ClaudePollSchedule {},
+        last_codex_res: .None,
+        last_reset_res: .None,
+        last_claude_res: .None,
+    }
+}
+
+/// Return the last persisted snapshot immediately on startup (or an empty initialized snapshot).
+pub fn AppService.cached_snapshot(svc: AppService, now_ms: i64) -> app.state.AppSnapshot {
+    match svc.ledger.last_snapshot {
+        .Some(snap) => app.state.AppSnapshot {
+            now_ms,
+            config: svc.config,
+            ..snap.clone()
+        },
+        .None => app.state.AppSnapshot {
+            now_ms,
+            config: svc.config,
+            ..app.state.AppSnapshot {}
+        },
+    }
+}
+
+/// Persist updated user configuration atomically to `config.json`.
+pub fn AppService.update_config(
+    mut svc: AppService,
+    next_cfg: app.state.AppConfig,
+) needs { std.sys.Fs } {
+    let clean: app.state.AppConfig = store.config.sanitize_config(next_cfg)
+    svc.config = clean
+    svc.info.config_error = !try {
+        store.config.save_config(svc.config_path, clean)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Reset binary ledger cache on disk and in memory.
+pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
+    let _removed: bool = store.snapshot.reset_ledger(svc.ledger_path)
+    svc.ledger = store.snapshot.PersistedLedger {}
+    svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
+    svc.claude_schedule = hemoquota.net.ClaudePollSchedule {}
+    svc.last_codex_res = .None
+    svc.last_reset_res = .None
+    svc.last_claude_res = .None
+}
+
+priv fn proxy_mode_u32(mode: app.state.ProxyMode) -> u32 {
+    match mode {
+        .StrictLocalProxy => hemoquota.ffi.HQ_PROXY_STRICT_LOCAL,
+        .AutoDirect => hemoquota.ffi.HQ_PROXY_AUTO_DIRECT,
+    }
+}
+
+priv fn format_short_date(ms: i64) -> str {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: ms * 1_000_000 }
+    let dt: std.time.DateTime = std.time.utc(ts)
+    let m: u64 = dt.date.month.to_u64()
+    let d: u64 = dt.date.day.to_u64()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    if m < 10 { b.push_byte('0') }
+    b.push_u64(m)
+    b.push_byte('/')
+    if d < 10 { b.push_byte('0') }
+    b.push_u64(d)
+    b.to_str() ?? ""
+}
+
+priv fn codex_status_source_and_text(
+    status: hemoquota.net.CodexApiStatusCode,
+    has_local_fallback: bool,
+    lang: app.state.Lang,
+) -> (app.state.QuotaSourceKind, str) {
+    match status {
+        .Ok => (.LiveApi, match lang { .Zh => "实时 · API", .En => "Live · API" }),
+        .ProxyRequired => (
+            if has_local_fallback { .LocalLog } else { .ProxyBlocked },
+            match lang { .Zh => "需本机代理 · 本地日志", .En => "Local Proxy Required" },
+        ),
+        .Unauthorized | .Forbidden => (
+            .AuthRequired,
+            match lang { .Zh => "登录已失效", .En => "Auth Required" },
+        ),
+        .NoCredentials => (
+            if has_local_fallback { .LocalLog } else { .Offline },
+            match lang { .Zh => "本地日志", .En => "Local Log" },
+        ),
+        .RateLimited => (
+            if has_local_fallback { .LocalLog } else { .Cached },
+            match lang { .Zh => "接口限流", .En => "Rate Limited" },
+        ),
+        .Timeout | .Network | .HttpError | .SchemaChanged | .UnsupportedEndpoint => (
+            if has_local_fallback { .LocalLog } else { .Offline },
+            match lang { .Zh => "离线 · 本地日志", .En => "Offline · Local Log" },
+        ),
+    }
+}
+
+priv fn claude_status_source_and_text(
+    status: hemoquota.net.ClaudeApiStatusCode,
+    lang: app.state.Lang,
+) -> (app.state.QuotaSourceKind, str) {
+    match status {
+        .OkBridge => (.LocalBridge, match lang { .Zh => "本地桥接 · 实时", .En => "Local Bridge · Live" }),
+        .OkOauth => (.LiveApi, match lang { .Zh => "兼容 API · 已连接", .En => "OAuth Compat · Live" }),
+        .ProxyRequired => (.ProxyBlocked, match lang { .Zh => "需本机代理", .En => "Local Proxy Required" }),
+        .Unauthorized | .Forbidden | .CredentialsExpired => (.AuthRequired, match lang { .Zh => "需要重新登录", .En => "Login Required" }),
+        .NoCredentials => (.Offline, match lang { .Zh => "未检测到凭据", .En => "No Credentials" }),
+        .RateLimited => (.Cached, match lang { .Zh => "接口限流", .En => "Rate Limited" }),
+        .Timeout | .Network | .HttpError | .SchemaChanged => (.Offline, match lang { .Zh => "离线", .En => "Offline" }),
+    }
+}
+
+/// Check whether a checkpoint belongs to the active account (when an active account hash is known).
+/// Checkpoints explicitly tagged with a different `account_hash` are excluded from active-account windows.
+priv fn checkpoint_matches_account(cp: ingest.checkpoint.FileCheckpoint, active_account: Option<str>) -> bool {
+    let .Some(act) = active_account else { return true }
+    match cp.history.account_hash {
+        .Some(h) => h == act,
+        .None => true,
+    }
+}
+
+/// Aggregate 1-second `CodexHistory` buckets in `[start_ms, end_ms)` into per-(model, speed) rows,
+/// scoped to `active_account` when known.
+priv fn collect_window_models(
+    checkpoints: [ingest.checkpoint.FileCheckpoint],
+    active_account: Option<str>,
+    start_ms: i64,
+    end_ms: i64,
+    business: bool,
+) -> Vec<core.types.CycleModel> {
+    let models: Vec<core.types.CycleModel> = []
+    for cp in checkpoints {
+        if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
+        for b in cp.history.usage {
+            if b.timestamp_ms < start_ms || b.timestamp_ms >= end_ms { continue }
+            let matched: bool = for i in 0..models.len() {
+                if models[i].model == b.model && models[i].speed == b.speed {
+                    models[i].input += b.input
+                    models[i].cached += b.cached
+                    models[i].output += b.output
+                    models[i].tokens += b.tokens
+                    models[i].cost_usd += b.cost_usd
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                models.push(core.types.CycleModel {
+                    model: b.model.clone(),
+                    speed: b.speed,
+                    business,
+                    has_counts: true,
+                    input: b.input,
+                    cached: b.cached,
+                    output: b.output,
+                    tokens: b.tokens,
+                    cost_usd: b.cost_usd,
+                })
+            }
+        }
+    }
+    models.sort_by { a, b =>
+        if b.tokens < a.tokens { Ordering.Less }
+        else if b.tokens > a.tokens { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    models
+}
+
+/// Build a 16-bucket normalized burn-rate curve (`0.0..=1.0`) over the last 24 hours,
+/// scoped to `active_account` when known.
+priv fn build_burn_curve(
+    checkpoints: [ingest.checkpoint.FileCheckpoint],
+    active_account: Option<str>,
+    now_ms: i64,
+) -> Vec<f64> {
+    let buckets: Vec<f64> = Vec.with_capacity(16)
+    for _ in 0..16 { buckets.push(0.0) }
+    let span_ms: i64 = core.types.DAY_MS
+    let start_ms: i64 = now_ms - span_ms
+    let step_ms: i64 = span_ms / 16
+
+    for cp in checkpoints {
+        if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
+        for b in cp.history.usage {
+            if b.timestamp_ms < start_ms || b.timestamp_ms >= now_ms { continue }
+            let idx_i64: i64 = (b.timestamp_ms - start_ms) / step_ms
+            if idx_i64 >= 0 && idx_i64 < 16 {
+                let cm: core.types.CycleModel = core.types.CycleModel {
+                    model: b.model.clone(),
+                    speed: b.speed,
+                    business: false,
+                    has_counts: true,
+                    input: b.input,
+                    cached: b.cached,
+                    output: b.output,
+                    tokens: b.tokens,
+                    cost_usd: b.cost_usd,
+                }
+                let c_used: f64 = match core.credits.model_credits(cm) {
+                    .Some(res) => res.used,
+                    .None => b.cost_usd * 25.0,
+                }
+                buckets[idx_i64.to_u64()] += c_used
+            }
+        }
+    }
+
+    let max_v: f64 = 0.0
+    for v in buckets {
+        if v > max_v { max_v = v }
+    }
+    if max_v > 0.0 {
+        for i in 0..16 {
+            buckets[i] = buckets[i] / max_v
+        }
+    }
+    buckets
+}
+
+priv fn build_codex_window_view(
+    window_key: str,
+    period_label: str,
+    duration_ms: i64,
+    pct_opt: Option<f64>,
+    reset_ms: i64,
+    plan: str,
+    sky_opt: Option<core.types.SkyUsage>,
+    checkpoints: [ingest.checkpoint.FileCheckpoint],
+    active_account: Option<str>,
+    cfg: app.state.AppConfig,
+    now_ms: i64,
+) -> app.state.CodexWindowView {
+    let .Some(used_pct) = pct_opt else {
+        return app.state.CodexWindowView {
+            window_key: window_key.clone(),
+            period_label: period_label.clone(),
+            active: false,
+            ..app.state.CodexWindowView {}
+        }
+    }
+    let start_ms: i64 = if reset_ms > duration_ms { reset_ms - duration_ms } else { now_ms - duration_ms }
+    let end_ms: i64 = if reset_ms > 0 { reset_ms } else { now_ms + duration_ms }
+    let rem_ms: i64 = if end_ms > now_ms { end_ms - now_ms } else { 0 }
+    let el_pct: f64 = core.types.elapsed_pct(start_ms, end_ms, now_ms)
+    let business: bool = core.types.is_business_plan(plan)
+    let models: Vec<core.types.CycleModel> = collect_window_models(checkpoints, active_account, start_ms, end_ms, business)
+    let net_pct: f64 = core.skydive.adjusted_pct(used_pct, sky_opt)
+    let cr_opt: Option<core.credits.CreditSummary> = core.credits.credit_summary(models.view_of(), net_pct, true)
+
+    let rows: Vec<app.state.ModelCreditRow> = Vec.with_capacity(models.len())
+    let total_cost: f64 = 0.0
+    let unknown_speed: bool = false
+    for m in models {
+        total_cost += m.cost_usd
+        let row_unk: bool = m.speed == .Unknown && m.tokens > 0
+        if row_unk { unknown_speed = true }
+        let (mult, used_v, cache_v, unpriced): (u64, f64, f64, bool) = match core.credits.model_credits(m) {
+            .Some(mc) => (mc.multiplier, mc.used, mc.cache, false),
+            .None => (1u64, 0.0, 0.0, true),
+        }
+        // Merge display rows sharing (model, multiplier) so e.g. Standard 1x and Unknown 1x
+        // never appear as duplicate rows while preserving exact C-point math and unknown flag.
+        let merged: bool = for ri in 0..rows.len() {
+            if rows[ri].model == m.model && rows[ri].multiplier == mult && rows[ri].unpriced == unpriced {
+                rows[ri].input_tokens += m.input
+                rows[ri].cached_tokens += m.cached
+                rows[ri].output_tokens += m.output
+                rows[ri].total_tokens += m.tokens
+                rows[ri].used_c += used_v
+                rows[ri].cache_c += cache_v
+                rows[ri].cost_usd += m.cost_usd
+                if row_unk { rows[ri].unknown_speed = true }
+                if rows[ri].speed == .Unknown && m.speed != .Unknown {
+                    rows[ri].speed = m.speed.to_view()
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            rows.push(app.state.ModelCreditRow {
+                model: m.model.clone(),
+                display_name: app.state.format_model_display(m.model),
+                speed: m.speed.to_view(),
+                multiplier: mult,
+                unknown_speed: row_unk,
+                input_tokens: m.input,
+                cached_tokens: m.cached,
+                output_tokens: m.output,
+                total_tokens: m.tokens,
+                used_c: used_v,
+                cache_c: cache_v,
+                cost_usd: m.cost_usd,
+                unpriced,
+            })
+        }
+    }
+    rows.sort_by { a, b =>
+        if b.used_c < a.used_c { Ordering.Less }
+        else if b.used_c > a.used_c { Ordering.Greater }
+        else if b.total_tokens < a.total_tokens { Ordering.Less }
+        else if b.total_tokens > a.total_tokens { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let used_c: f64 = match cr_opt { .Some(c) => c.used, .None => 0.0 }
+    let cache_c: f64 = match cr_opt { .Some(c) => c.cache, .None => 0.0 }
+    let est_full_c: Option<f64> = match cr_opt { .Some(c) => c.full, .None => .None }
+    let rem_c: Option<f64> = match cr_opt { .Some(c) => c.remaining, .None => .None }
+    let cache_share: Option<f64> = match cr_opt { .Some(c) => c.share, .None => .None }
+    let approx: bool = match cr_opt { .Some(c) => c.approximate, .None => false }
+    let blocked: bool = match cr_opt { .Some(c) => c.blocked, .None => false }
+    let sky_secs: f64 = match sky_opt { .Some(s) => s.seconds, .None => 0.0 }
+    let sky_share: Option<f64> = match sky_opt { .Some(s) => s.share, .None => .None }
+
+    app.state.CodexWindowView {
+        window_key: window_key.clone(),
+        period_label: period_label.clone(),
+        active: true,
+        used_pct,
+        net_pct,
+        elapsed_pct: el_pct,
+        start_ms,
+        resets_at_ms: end_ms,
+        remaining_ms: rem_ms,
+        used_c,
+        est_full_c,
+        remaining_c: rem_c,
+        cache_c,
+        cache_share_pct: cache_share,
+        approximate: approx,
+        blocked,
+        unknown_speed,
+        sky_seconds: sky_secs,
+        sky_share_pct: sky_share,
+        cost_usd: total_cost,
+        alert: app.state.alert_for_pct(used_pct, cfg.alert_warn_pct, cfg.alert_crit_pct),
+        models: rows,
+    }
+}
+
+/// Discover Skydive `primary.sqlite3` files under `%CODEX_HOME%\skydive\tasks\*\*`.
+priv fn refresh_skydive_profiles(
+    mut profiles: Vec<store.snapshot.SkydiveProfileCache>,
+    codex_home: str,
+    active_account: Option<str>,
+    now_ms: i64,
+) needs { std.sys.Fs, hemoquota.ffi.SqliteRo } {
+    let tasks_root: str = std.path.join(std.path.join(codex_home, "skydive"), "tasks")
+    let level1: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tasks_root)? } catch { std.sys.IoError { .. } => return }
+    let db_paths: Vec<str> = []
+    for d1 in level1 {
+        if d1.kind != .Dir { continue }
+        let p1: str = std.path.join(tasks_root, d1.name)
+        let level2: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(p1)? } catch { std.sys.IoError { .. } => continue }
+        for d2 in level2 {
+            if d2.kind != .Dir { continue }
+            let db_p: str = std.path.join(std.path.join(p1, d2.name), "primary.sqlite3")
+            let exists: bool = try { std.sys.Fs.exists(db_p)? } catch { std.sys.IoError { .. } => false }
+            if exists { db_paths.push(db_p) }
+        }
+    }
+    let min_keep_ms: i64 = now_ms - 370 * core.types.DAY_MS
+    let sole_profile: bool = db_paths.len() == 1
+    for db_p in db_paths {
+        let pid: str = core.accounting.hex_sha256(std.bytes.of_str(db_p).view_of())
+        let pid_short: view str = pid[0..16]
+        let pid_key: str = pid_short.to_owned()
+        let ts_res: hemoquota.ffi.SkydiveTimestamps = hemoquota.ffi.SqliteRo.read_skydive_timestamps(db_p, min_keep_ms)
+        if !ts_res.available { continue }
+
+        let found_i: Option<u64> = .None
+        for i in 0..profiles.len() {
+            if profiles[i].profile_id == pid_key {
+                found_i = .Some(i)
+                break
+            }
+        }
+        match found_i {
+            .Some(idx) => {
+                let merged: Vec<core.types.TimeInterval> = core.skydive.merge_activity(
+                    profiles[idx].intervals.view_of(),
+                    ts_res.timestamps_ms.view_of(),
+                )
+                let kept: Vec<core.types.TimeInterval> = []
+                for iv in merged {
+                    if iv.end_ms >= min_keep_ms { kept.push(iv) }
+                }
+                profiles[idx].intervals = kept
+                if profiles[idx].owner_account.is_none() && sole_profile && active_account.is_some() {
+                    profiles[idx].owner_account = active_account.clone()
+                }
+            },
+            .None => {
+                let merged: Vec<core.types.TimeInterval> = core.skydive.merge_activity(
+                    [],
+                    ts_res.timestamps_ms.view_of(),
+                )
+                let kept: Vec<core.types.TimeInterval> = []
+                for iv in merged {
+                    if iv.end_ms >= min_keep_ms { kept.push(iv) }
+                }
+                let owner: Option<str> = if sole_profile { active_account.clone() } else { .None }
+                profiles.push(store.snapshot.SkydiveProfileCache {
+                    profile_id: pid_key,
+                    owner_account: owner,
+                    intervals: kept,
+                })
+            },
+        }
+    }
+}
+
+/// Run one full incremental refresh (local Codex logs + speed journal + optional Skydive + scheduled online APIs)
+/// and produce a fresh `AppSnapshot`, persisting compact state to `ledger.bin`.
+pub fn AppService.refresh(
+    mut svc: AppService,
+    manual: bool,
+    now_ms: i64,
+) -> app.state.AppSnapshot needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    hemoquota.ffi.HttpClient,
+    hemoquota.ffi.SqliteRo,
+} {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let codex_home: str = hemoquota.net.codex_home_dir()
+    let p_mode: u32 = proxy_mode_u32(svc.config.proxy_mode)
+
+    // 1. Poll Codex speed tags from logs_2.sqlite (gracefully no-ops if DLL or DB absent).
+    if svc.config.codex_enabled {
+        let logs_db: str = std.path.join(codex_home, "logs_2.sqlite")
+        let _ = ingest.speed_journal.poll_speed_journal(mut svc.ledger.speed_journal, logs_db)
+    }
+
+    // 2. Discover & incrementally scan Codex JSONL / .jsonl.zst logs with O(1) 8 KB anchor checkpoints.
+    let scan_total: u64 = 0
+    let scan_cached: u64 = 0
+    if svc.config.codex_enabled {
+        let roots: Vec<str> = [
+            std.path.join(codex_home, "sessions"),
+            std.path.join(codex_home, "archived_sessions"),
+            std.path.join(codex_home, "session-cleanup-archive"),
+        ]
+        let discovered: Vec<(str, str)> = ingest.codex_scanner.discover_codex_files(roots.view_of())
+        scan_total = discovered.len()
+
+        // Rebuild in-memory identity lookup map from existing checkpoints.
+        let identities: Map<str, str> = Map.new()
+        for cp in svc.ledger.checkpoints {
+            for k in cp.accounting.recent {
+                identities.insert(k.clone(), cp.source_id.clone())
+            }
+        }
+
+        let journal_idx: ingest.speed_journal.SpeedJournalIndex = svc.ledger.speed_journal.build_index()
+        let by_source: Map<str, u64> = Map.new()
+        for i in 0..svc.ledger.checkpoints.len() {
+            by_source.insert(svc.ledger.checkpoints[i].source_id.clone(), i)
+        }
+        let next_cps: Vec<ingest.checkpoint.FileCheckpoint> = Vec.with_capacity(discovered.len())
+        for pair in discovered {
+            let sid: str = pair.0.clone()
+            let fpath: str = pair.1.clone()
+            let prev_opt: Option<ingest.checkpoint.FileCheckpoint> = .None
+            if by_source.get_view(sid) is .Some(idx) {
+                prev_opt = .Some(svc.ledger.checkpoints[idx].clone())
+            }
+            let outcome_opt: Option<ingest.codex_scanner.CodexScanOutcome> = try {
+                .Some(ingest.codex_scanner.scan_codex_file(
+                    fpath,
+                    sid,
+                    prev_opt,
+                    mut identities,
+                    journal_idx,
+                    now_ms,
+                )?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                std.compress.zstd.Error.BadMagic
+                    | std.compress.zstd.Error.Corrupt
+                    | std.compress.zstd.Error.OutputTooLarge
+                    | std.compress.zstd.Error.UnsupportedDict
+                    | std.compress.zstd.Error.DictMismatch
+                    | std.compress.zstd.Error.WindowTooLarge
+                    | std.compress.zstd.Error.ChecksumMismatch
+                    | std.compress.zstd.Error.Truncated => .None
+            }
+            match outcome_opt {
+                .Some(out) => {
+                    if out.skipped_unchanged { scan_cached += 1 }
+                    next_cps.push(out.checkpoint)
+                },
+                .None => {
+                    if prev_opt is .Some(prev) { next_cps.push(prev) }
+                },
+            }
+        }
+        svc.ledger.checkpoints = next_cps
+    }
+
+    // 3. Codex credentials & online quota API (respecting backoff & proxy mode).
+    let codex_creds: Option<hemoquota.net.CodexCredentials> = if svc.config.codex_enabled {
+        hemoquota.net.read_codex_credentials()
+    } else {
+        .None
+    }
+    let active_acct_hash: Option<str> = match codex_creds {
+        .Some(c) => match c.account_id {
+            .Some(aid) => .Some(ingest.codex_scanner.hash_creator_account(aid)),
+            .None => .Some(c.auth_identity_hash.clone()),
+        },
+        .None => .None,
+    }
+
+    if svc.config.codex_enabled && codex_creds is .Some(creds) {
+        let marker: Option<str> = .Some(creds.auth_identity_hash.clone())
+        let allowed: bool = if manual {
+            svc.codex_schedule.can_manual_poll(now_ms, marker)
+        } else {
+            svc.codex_schedule.can_auto_poll(now_ms, marker)
+        }
+        if allowed {
+            let usage_res: hemoquota.net.CodexUsageResult = hemoquota.net.fetch_codex_usage(creds, p_mode, now_ms)
+            svc.codex_schedule.record_result(now_ms, usage_res.status, usage_res.retry_after_ms, marker)
+            svc.last_codex_res = .Some(usage_res)
+            let reset_res: hemoquota.net.CodexResetCreditsResult = hemoquota.net.fetch_codex_reset_credits(creds, p_mode)
+            if reset_res.data.is_some() {
+                svc.last_reset_res = .Some(reset_res)
+            }
+        }
+    }
+
+    // 4. Optional Skydive refresh.
+    if svc.config.codex_enabled && svc.config.skydive_enabled {
+        refresh_skydive_profiles(mut svc.ledger.skydive_profiles, codex_home, active_acct_hash, now_ms)
+    }
+
+    // 5. Claude local JSONL logs + bridge + OAuth compat API.
+    let claude_creds: Option<hemoquota.net.ClaudeCredentials> = if svc.config.claude_enabled {
+        hemoquota.net.read_claude_credentials()
+    } else {
+        .None
+    }
+    let claude_local_summary: ingest.claude_scanner.ClaudeLocalSummary = ingest.claude_scanner.ClaudeLocalSummary {}
+    let short = core.forecast.Period { duration_ms: core.types.FIVE_HOURS_MS, ..core.forecast.Period {} }
+    let week = core.forecast.Period { duration_ms: core.types.SEVEN_DAYS_MS, ..core.forecast.Period {} }
+    if svc.config.claude_enabled {
+        let bridge_json = hemoquota.net.read_claude_live_session_file()
+        let claude_marker: Option<str> = match claude_creds {
+            .Some(c) => .Some(c.marker.clone()),
+            .None => .None,
+        }
+        let fresh_bridge = hemoquota.net.has_fresh_bridge(bridge_json, now_ms)
+        let should_poll_claude = fresh_bridge || svc.claude_schedule.can_poll(now_ms, claude_marker)
+        if should_poll_claude {
+            let res: hemoquota.net.ClaudeUsageResult = hemoquota.net.fetch_claude_usage(
+                claude_creds,
+                bridge_json,
+                svc.claude_schedule.paused_auth_marker,
+                p_mode,
+                now_ms,
+            )
+            if !fresh_bridge {
+                svc.claude_schedule.record_result(now_ms, res.status, res.retry_after_ms, res.credential_marker.clone())
+            }
+            svc.last_claude_res = .Some(res)
+        }
+        if svc.last_claude_res is .Some(old) && old.usage is .Some(data) {
+            if (data.from_bridge && !fresh_bridge) || now_ms - data.captured_at_ms > hemoquota.net.CLAUDE_MIN_INTERVAL_MS {
+                svc.last_claude_res = .None
+            }
+        }
+        if svc.last_claude_res is .Some(last) && last.usage is .Some(data) {
+            short.captured_ms = data.captured_at_ms
+            week.captured_ms = data.captured_at_ms
+            if data.five_hour is .Some(w) { short.reset_ms = w.resets_at_ms ?? 0 }
+            if data.seven_day is .Some(w) { week.reset_ms = w.resets_at_ms ?? 0 }
+        }
+        let proj_dir: str = ingest.claude_scanner.default_claude_projects_dir()
+        let (next_cl_cps, cl_sum) = ingest.claude_scanner.scan_claude_local_usage(
+            proj_dir,
+            mut svc.ledger.claude_checkpoints,
+            short, week,
+            now_ms,
+        )
+        svc.ledger.claude_checkpoints = next_cl_cps
+        claude_local_summary = cl_sum
+    } else {
+        svc.last_claude_res = .None
+    }
+
+    // 5b. Antigravity account data (`agy-powertools` tier + USD cycle billing) + live local LanguageServer RPC.
+    let ag_view: app.state.AntigravityView = if svc.config.antigravity_enabled {
+        let ag_snap = hemoquota.net.fetch_antigravity_usage(now_ms)
+        let ag_rows: Vec<app.state.AntigravityQuotaRow> = []
+        for b in ag_snap.buckets {
+            let rst_ms: i64 = b.resets_at_ms ?? 0i64
+            let rem_ms: i64 = if rst_ms > now_ms { rst_ms - now_ms } else { 0i64 }
+            let el_pct: f64 = match b.duration_ms {
+                .Some(dur) if dur > 0i64 && rst_ms > 0i64 => core.types.elapsed_pct(rst_ms - dur, rst_ms, now_ms)
+                _ => 0.0
+            }
+            ag_rows.push(app.state.AntigravityQuotaRow {
+                group_label: b.group_label.clone(),
+                bucket_label: b.bucket_label.clone(),
+                window_label: b.window_label.clone(),
+                pool_key: b.pool_key.clone(),
+                is_third_party: b.is_third_party,
+                remaining_pct: b.remaining_pct,
+                used_pct: b.used_pct,
+                elapsed_pct: el_pct,
+                resets_at_ms: rst_ms,
+                remaining_ms: rem_ms,
+                used_usd: b.used_usd,
+                est_full_usd: b.est_full_usd,
+                remaining_usd: b.remaining_usd,
+                usd_sample_count: b.usd_sample_count,
+                alert: app.state.alert_for_pct(b.used_pct, svc.config.alert_warn_pct, svc.config.alert_crit_pct),
+            })
+        }
+        let ag_src: app.state.QuotaSourceKind = match ag_snap.status {
+            .Connected => .LocalBridge
+            .AccountCache => .Cached
+            .NotRunning | .Unavailable => .Offline
+        }
+        app.state.AntigravityView {
+            connected: ag_snap.status == .Connected || ag_snap.status == .AccountCache,
+            source_kind: ag_src,
+            status_code: match ag_snap.status {
+                .Connected => "connected"
+                .AccountCache => "account-cache"
+                .NotRunning => "not-running"
+                .Unavailable => "unavailable"
+            },
+            plan_name: ag_snap.plan_name,
+            account_label: ag_snap.account_label,
+            rows: ag_rows,
+        }
+    } else {
+        app.state.AntigravityView {}
+    }
+
+    // 6. Assemble Codex live 5h & 7d views (preferring live API, falling back to local log rate_limits).
+    let codex_5h_pct: Option<f64> = .None
+    let codex_5h_reset: i64 = 0
+    let codex_7d_pct: Option<f64> = .None
+    let codex_7d_reset: i64 = 0
+    let codex_plan_raw: str = ""
+
+    if svc.last_codex_res is .Some(res) && res.usage is .Some(u) {
+        codex_plan_raw = u.plan.clone()
+        let fresh_5h_pct: Option<f64> = .None
+        let fresh_5h_reset: i64 = 0
+        let fresh_7d_pct: Option<f64> = .None
+        let fresh_7d_reset: i64 = 0
+        for w in u.windows {
+            if w.duration_ms == core.types.FIVE_HOURS_MS {
+                codex_5h_pct = .Some(w.used_pct)
+                codex_5h_reset = w.resets_at_ms ?? (now_ms + core.types.FIVE_HOURS_MS)
+                fresh_5h_pct = codex_5h_pct
+                fresh_5h_reset = codex_5h_reset
+            } else if w.duration_ms == core.types.SEVEN_DAYS_MS {
+                codex_7d_pct = .Some(w.used_pct)
+                codex_7d_reset = w.resets_at_ms ?? (now_ms + core.types.SEVEN_DAYS_MS)
+                fresh_7d_pct = codex_7d_pct
+                fresh_7d_reset = codex_7d_reset
+            }
+        }
+        if fresh_7d_pct.is_some() || fresh_5h_pct.is_some() {
+            svc.ledger.cached_codex_auth_hash = match codex_creds {
+                .Some(c) => c.auth_identity_hash.clone()
+                .None => ""
+            }
+            svc.ledger.cached_codex_plan = codex_plan_raw.clone()
+            svc.ledger.cached_codex_5h_pct = fresh_5h_pct
+            svc.ledger.cached_codex_5h_reset_ms = fresh_5h_reset
+            svc.ledger.cached_codex_7d_pct = fresh_7d_pct
+            svc.ledger.cached_codex_7d_reset_ms = fresh_7d_reset
+            svc.ledger.cached_codex_captured_ms = now_ms
+        }
+    }
+
+    // Local log fallback when API windows are missing (always picks the NEWEST checkpoint timestamp).
+    let need_5h_fb: bool = codex_5h_pct.is_none()
+    let need_7d_fb: bool = codex_7d_pct.is_none()
+    let best_5h_ts: i64 = 0
+    let best_7d_ts: i64 = 0
+    let best_plan_ts: i64 = 0
+    let fb_5h: Option<f64> = .None
+    let fb_5h_reset: i64 = 0
+    let fb_7d: Option<f64> = .None
+    let fb_7d_reset: i64 = 0
+    let fb_plan: str = ""
+    let (lr5, lr7, lrt) = pick_latest_codex_fallback(svc.ledger.checkpoints.view_of(), active_acct_hash)
+    if lr5.0.is_some() {
+        best_5h_ts = lr5.2
+        fb_5h = lr5.0
+        fb_5h_reset = lr5.1
+    }
+    if lr7.0.is_some() {
+        best_7d_ts = lr7.2
+        fb_7d = lr7.0
+        fb_7d_reset = lr7.1
+    }
+    if !lrt.0.is_empty() {
+        best_plan_ts = lrt.1
+        fb_plan = lrt.0
+    }
+
+    // Compare against last-good persisted API snapshot (if matching active credentials).
+    let active_auth_hash: str = match codex_creds {
+        .Some(c) => c.auth_identity_hash.clone()
+        .None => ""
+    }
+    let cache_valid: bool = !active_auth_hash.is_empty()
+        && svc.ledger.cached_codex_auth_hash == active_auth_hash
+        && svc.ledger.cached_codex_captured_ms > 0i64
+
+    if need_5h_fb {
+        if cache_valid && svc.ledger.cached_codex_5h_pct.is_some() && svc.ledger.cached_codex_captured_ms >= best_5h_ts {
+            codex_5h_pct = svc.ledger.cached_codex_5h_pct
+            codex_5h_reset = svc.ledger.cached_codex_5h_reset_ms
+        } else if fb_5h.is_some() {
+            codex_5h_pct = fb_5h
+            codex_5h_reset = fb_5h_reset
+        }
+    }
+    if need_7d_fb {
+        if cache_valid && svc.ledger.cached_codex_7d_pct.is_some() && svc.ledger.cached_codex_captured_ms >= best_7d_ts {
+            codex_7d_pct = svc.ledger.cached_codex_7d_pct
+            codex_7d_reset = svc.ledger.cached_codex_7d_reset_ms
+        } else if fb_7d.is_some() {
+            codex_7d_pct = fb_7d
+            codex_7d_reset = fb_7d_reset
+        }
+    }
+    if codex_plan_raw.is_empty() {
+        if cache_valid && !svc.ledger.cached_codex_plan.is_empty() && svc.ledger.cached_codex_captured_ms >= best_plan_ts {
+            codex_plan_raw = svc.ledger.cached_codex_plan.clone()
+        } else if !fb_plan.is_empty() {
+            codex_plan_raw = fb_plan
+        }
+    }
+
+    let sky_by_acct: Map<str, Vec<core.types.TimeInterval>> = Map.new()
+    let active_sky_intervals: Vec<core.types.TimeInterval> = []
+    if svc.config.skydive_enabled {
+        for prof in svc.ledger.skydive_profiles {
+            if prof.owner_account is .Some(owner) {
+                let existing: Vec<core.types.TimeInterval> = sky_by_acct.get_cloned(owner) ?? []
+                let merged_pts: Vec<i64> = []
+                let combined: Vec<core.types.TimeInterval> = core.skydive.merge_activity(existing.view_of(), merged_pts.view_of())
+                for iv in prof.intervals { combined.push(iv) }
+                sky_by_acct.insert(owner.clone(), combined.clone())
+                if active_acct_hash is .Some(act) && act == owner {
+                    active_sky_intervals = combined
+                }
+            }
+        }
+    }
+
+    let sky_7d: Option<core.types.SkyUsage> = if svc.config.skydive_enabled && !active_sky_intervals.is_empty() && codex_7d_reset > core.types.SEVEN_DAYS_MS {
+        let s7: i64 = codex_7d_reset - core.types.SEVEN_DAYS_MS
+        let cap7: i64 = if now_ms < codex_7d_reset { now_ms } else { codex_7d_reset }
+        .Some(core.skydive.measure_sky(active_sky_intervals.view_of(), s7, cap7, codex_plan_raw, .Ok))
+    } else {
+        .None
+    }
+
+    let codex_5h_view: app.state.CodexWindowView = build_codex_window_view(
+        core.cycles.CODEX_5H_KEY,
+        "5h",
+        core.types.FIVE_HOURS_MS,
+        codex_5h_pct,
+        codex_5h_reset,
+        codex_plan_raw,
+        .None,
+        svc.ledger.checkpoints.view_of(),
+        active_acct_hash,
+        svc.config,
+        now_ms,
+    )
+    let codex_7d_view: app.state.CodexWindowView = build_codex_window_view(
+        core.cycles.CODEX_7D_KEY,
+        "7d",
+        core.types.SEVEN_DAYS_MS,
+        codex_7d_pct,
+        codex_7d_reset,
+        codex_plan_raw,
+        sky_7d,
+        svc.ledger.checkpoints.view_of(),
+        active_acct_hash,
+        svc.config,
+        now_ms,
+    )
+
+    // Record live cycle samples into ledger.
+    if codex_5h_view.active {
+        core.cycles.sample_codex(
+            mut svc.ledger.codex_5h_rows,
+            core.cycles.CyclePoint {
+                t_ms: now_ms,
+                reset_ms: codex_5h_view.resets_at_ms,
+                pct: codex_5h_view.used_pct,
+                cost_usd: codex_5h_view.cost_usd,
+            },
+            core.types.FIVE_HOURS_MS,
+        )
+    }
+    if codex_7d_view.active {
+        core.cycles.sample_codex(
+            mut svc.ledger.codex_7d_rows,
+            core.cycles.CyclePoint {
+                t_ms: now_ms,
+                reset_ms: codex_7d_view.resets_at_ms,
+                pct: codex_7d_view.used_pct,
+                cost_usd: codex_7d_view.cost_usd,
+            },
+            core.types.SEVEN_DAYS_MS,
+        )
+    }
+
+    // 7. Multi-week Codex account C-point learning & trend points.
+    let histories: Vec<core.cycles.CodexHistory> = Vec.with_capacity(svc.ledger.checkpoints.len())
+    for cp in svc.ledger.checkpoints {
+        histories.push(cp.history.clone())
+    }
+    let active_reset_opt: Option<i64> = if codex_7d_reset > now_ms { .Some(codex_7d_reset) } else { .None }
+    let account_summaries: Vec<core.account_estimate.AccountPlanSummary> = core.account_estimate.group_accounts(
+        histories.view_of(),
+        active_acct_hash,
+        now_ms,
+        active_reset_opt,
+        sky_by_acct,
+    )
+
+    let all_estimates: Vec<app.state.AccountEstimateView> = []
+    let est_take: u64 = if account_summaries.len() < 8u64 { account_summaries.len() } else { 8u64 }
+    for ai in 0u64..est_take {
+        let best: core.account_estimate.AccountPlanSummary = account_summaries[ai].clone()
+        let est: core.account_estimate.PlanEstimate = best.estimate
+        let pts_chrono: Vec<app.state.CycleTrendPoint> = []
+        let nw: u64 = est.weeks.len()
+        // Reverse from newest-first to oldest-first for charting, capping at 12 points.
+        let take_n: u64 = if nw < 12 { nw } else { 12 }
+        for i in 0..take_n {
+            let w: core.account_estimate.EstimatedWeek = est.weeks[take_n - 1 - i].clone()
+            pts_chrono.push(app.state.CycleTrendPoint {
+                start_ms: w.start_ms,
+                end_ms: w.end_ms,
+                date_label: format_short_date(w.start_ms),
+                pct: w.pct,
+                net_pct: w.net_pct,
+                used_c: w.used_c ?? 0.0,
+                estimate_c: w.estimate_c,
+                prior_mean_c: w.prior_mean_c,
+                allowance_index: w.index,
+                dominant_share_pct: w.share * 100.0,
+                is_active: w.active,
+                early_reset: (w.end_ms - w.start_ms) < (core.types.SEVEN_DAYS_MS - 60_000),
+                unknown_speed: w.unknown_speed,
+                exclude_reason: w.reason,
+            })
+        }
+        let current_idx: Option<f64> = if !est.weeks.is_empty() { est.weeks[0].index } else { .None }
+        let base_diff: Option<f64> = if best.plan == "pro100" && svc.config.pro100_baseline_c > 0.0 {
+            match est.average {
+                .Some(avg) => .Some(((avg / svc.config.pro100_baseline_c) - 1.0) * 100.0),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let sky_adj: bool = for w in est.weeks {
+            if w.sky_share.is_some() { break true }
+        } else {
+            false
+        }
+        all_estimates.push(app.state.AccountEstimateView {
+            account_label: best.label,
+            plan_key: best.plan.clone(),
+            plan_display: app.state.format_plan_display(best.plan),
+            primary_model: est.model.clone(),
+            primary_model_display: app.state.format_model_display(est.model),
+            valid_cycle_count: est.count,
+            mean_c: est.average,
+            median_c: est.median,
+            optimistic_p75_c: est.optimistic,
+            current_index: current_idx,
+            baseline_diff_pct: base_diff,
+            volatile: est.volatile,
+            unknown_speed: est.unknown_speed,
+            skydive_adjusted: sky_adj,
+            points: pts_chrono,
+        })
+    }
+    let estimate_view: app.state.AccountEstimateView = if !all_estimates.is_empty() {
+        all_estimates[0].clone()
+    } else {
+        app.state.AccountEstimateView {}
+    }
+
+    let codex_status_code: hemoquota.net.CodexApiStatusCode = match svc.last_codex_res {
+        .Some(r) => r.status,
+        .None => .NoCredentials,
+    }
+    let has_codex_local: bool = codex_5h_view.active || codex_7d_view.active
+    let codex_st: (app.state.QuotaSourceKind, str) = codex_status_source_and_text(
+        codex_status_code,
+        has_codex_local,
+        svc.config.lang,
+    )
+
+    let reset_credits_view: app.state.ResetCreditsView = match svc.last_reset_res {
+        .Some(rr) => match rr.data {
+            .Some(d) => {
+                let exp: str = if !d.credits.is_empty() {
+                    match d.credits[0].expires_at_utc {
+                        .Some(s) => s.clone(),
+                        .None => "",
+                    }
+                } else {
+                    ""
+                }
+                app.state.ResetCreditsView {
+                    available_count: d.available_count,
+                    total_earned_count: d.total_earned_count,
+                    next_expires_label: exp,
+                    has_data: true,
+                }
+            },
+            .None => app.state.ResetCreditsView {},
+        },
+        .None => app.state.ResetCreditsView {},
+    }
+
+    // 8. Assemble Claude views (prefer live profile plan from ~/.claude.json over stale .credentials.json).
+    let claude_profile_plan: str = hemoquota.net.read_claude_account_plan() ?? ""
+    let claude_plan: str = if !claude_profile_plan.is_empty() {
+        claude_profile_plan
+    } else {
+        match claude_creds {
+            .Some(c) => c.plan_name.clone(),
+            .None => "",
+        }
+    }
+    let claude_5h_view: app.state.ClaudeWindowView = app.state.ClaudeWindowView { window_key: "claude.account.5h", label: "5h", ..app.state.ClaudeWindowView {} }
+    let claude_7d_view: app.state.ClaudeWindowView = app.state.ClaudeWindowView { window_key: "claude.account.7d", label: "7d", ..app.state.ClaudeWindowView {} }
+    let claude_scoped: Vec<app.state.ClaudeWindowView> = []
+    let claude_extra: app.state.ExtraUsageView = app.state.ExtraUsageView {}
+    let claude_status_code: hemoquota.net.ClaudeApiStatusCode = match svc.last_claude_res {
+        .Some(r) => r.status,
+        .None => .NoCredentials,
+    }
+
+    if svc.last_claude_res is .Some(cr) && cr.usage is .Some(cu) {
+        if !cu.plan_name.is_empty() { claude_plan = cu.plan_name.clone() }
+        if cu.five_hour is .Some(w) && (w.resets_at_ms.is_none() || short.reset_ms > now_ms) {
+            let rst: i64 = w.resets_at_ms ?? 0
+            let rem: i64 = if rst > now_ms { rst - now_ms } else { 0 }
+            claude_5h_view = app.state.ClaudeWindowView {
+                window_key: "claude.account.5h",
+                label: "5h",
+                is_model_scoped: false,
+                active: true,
+                used_pct: w.used_pct,
+                elapsed_pct: core.types.elapsed_pct(rst - core.types.FIVE_HOURS_MS, rst, now_ms),
+                resets_at_ms: rst,
+                remaining_ms: rem,
+                alert: app.state.alert_for_pct(w.used_pct, svc.config.alert_warn_pct, svc.config.alert_crit_pct),
+            }
+        }
+        if cu.seven_day is .Some(w) && (w.resets_at_ms.is_none() || week.reset_ms > now_ms) {
+            let rst: i64 = w.resets_at_ms ?? 0
+            let rem: i64 = if rst > now_ms { rst - now_ms } else { 0 }
+            claude_7d_view = app.state.ClaudeWindowView {
+                window_key: "claude.account.7d",
+                label: "7d",
+                is_model_scoped: false,
+                active: true,
+                used_pct: w.used_pct,
+                elapsed_pct: core.types.elapsed_pct(rst - core.types.SEVEN_DAYS_MS, rst, now_ms),
+                resets_at_ms: rst,
+                remaining_ms: rem,
+                alert: app.state.alert_for_pct(w.used_pct, svc.config.alert_warn_pct, svc.config.alert_crit_pct),
+            }
+        }
+        for sw in cu.model_scoped {
+            let rst: i64 = sw.resets_at_ms ?? (now_ms + core.types.SEVEN_DAYS_MS)
+            let rem: i64 = if rst > now_ms { rst - now_ms } else { 0 }
+            claude_scoped.push(app.state.ClaudeWindowView {
+                window_key: "claude.model.${sw.label}",
+                label: sw.label.clone(),
+                is_model_scoped: true,
+                active: true,
+                used_pct: sw.used_pct,
+                elapsed_pct: core.types.elapsed_pct(rst - core.types.SEVEN_DAYS_MS, rst, now_ms),
+                resets_at_ms: rst,
+                remaining_ms: rem,
+                alert: app.state.alert_for_pct(sw.used_pct, svc.config.alert_warn_pct, svc.config.alert_crit_pct),
+            })
+        }
+        if cu.extra_usage is .Some(ex) {
+            claude_extra = app.state.ExtraUsageView {
+                enabled: ex.is_enabled,
+                used_credits: ex.used_credits,
+                monthly_limit: ex.monthly_limit,
+                utilization_pct: ex.utilization,
+            }
+        }
+    }
+
+    svc.info.short = core.forecast.project(short, now_ms, claude_5h_view.used_pct, claude_local_summary.cycle_5h_usd)
+    svc.info.week = core.forecast.project(week, now_ms, claude_7d_view.used_pct, claude_local_summary.cycle_7d_usd)
+    if short.contains(short.captured_ms) && short.reset_ms > now_ms {
+        core.cycles.sample_claude(mut svc.ledger.claude_5h_rows, core.cycles.CyclePoint {
+            t_ms: short.captured_ms, reset_ms: short.reset_ms, pct: claude_5h_view.used_pct,
+            cost_usd: claude_local_summary.cycle_5h_usd,
+        })
+    }
+    if week.contains(week.captured_ms) && week.reset_ms > now_ms {
+        core.cycles.sample_claude(mut svc.ledger.claude_7d_rows, core.cycles.CyclePoint {
+            t_ms: week.captured_ms, reset_ms: week.reset_ms, pct: claude_7d_view.used_pct,
+            cost_usd: claude_local_summary.cycle_7d_usd,
+        })
+    }
+
+    let claude_local_view: app.state.ClaudeLocalSummaryView = convert_claude_local(claude_local_summary)
+    let has_claude_local: bool = claude_local_view.has_data
+    let claude_official_ok: bool = claude_5h_view.active || claude_7d_view.active
+    let claude_st: (app.state.QuotaSourceKind, str) = if !claude_official_ok && has_claude_local {
+        let zh = svc.config.lang == .Zh
+        let reason = match claude_status_code {
+            .CredentialsExpired => if zh { "Claude 授权已过期，请在 Claude Code 重新登录" } else { "Sign in again to Claude Code. Authorization expired." }
+            .Unauthorized | .Forbidden => if zh { "Claude 授权被拒绝，请检查登录状态" } else { "Claude access denied. Check sign-in." }
+            .NoCredentials => if zh { "未找到 Claude Code 登录凭据" } else { "Claude Code credentials missing." }
+            .RateLimited => if zh { "Claude 接口限流，稍后自动重试" } else { "Claude rate limited. Retrying later." }
+            .ProxyRequired => if zh { "本机代理不可用，暂无法获取官方额度" } else { "Local proxy unavailable." }
+            .OkBridge | .OkOauth => if zh { "当前周期暂无官方额度数据" } else { "No current quota data." }
+            _ => if zh { "暂时无法获取 Claude 官方额度" } else { "Claude quota unavailable." }
+        }
+        (.LocalLog, reason)
+    } else {
+        claude_status_source_and_text(claude_status_code, svc.config.lang)
+    }
+    let account_options: Vec<app.state.AccountOptionView> = []
+    for a in account_summaries {
+        account_options.push(app.state.AccountOptionView {
+            account_label: a.label.clone(),
+            plan_key: a.plan.clone(),
+            plan_display: app.state.format_plan_display(a.plan),
+            primary_model: a.estimate.model.clone(),
+            is_current: a.current,
+            valid_cycle_count: a.estimate.count,
+        })
+    }
+    let norm_plan: str = core.account_estimate.normalize_plan(codex_plan_raw)
+    let burn_curve: Vec<f64> = build_burn_curve(svc.ledger.checkpoints.view_of(), active_acct_hash, now_ms)
+    let scan_elapsed: u64 = timer.elapsed_ms()
+
+    let snap: app.state.AppSnapshot = app.state.AppSnapshot {
+        now_ms,
+        last_updated_ms: now_ms,
+        is_demo: false,
+        refreshing: false,
+        config: svc.config,
+        codex_plan_key: norm_plan.clone(),
+        codex_plan_display: app.state.format_plan_display(norm_plan),
+        codex_speed_tier: .Standard,
+        codex_source: codex_st.0,
+        codex_status_text: codex_st.1,
+        codex_5h: codex_5h_view,
+        codex_7d: codex_7d_view,
+        codex_reset_credits: reset_credits_view,
+        codex_estimate: estimate_view,
+        codex_estimates: all_estimates,
+        codex_accounts: account_options,
+        burn_curve,
+        claude_plan_display: claude_plan,
+        claude_source: claude_st.0,
+        claude_status_text: claude_st.1,
+        claude_5h: claude_5h_view,
+        claude_7d: claude_7d_view,
+        claude_scoped,
+        claude_extra,
+        claude_local: claude_local_view,
+        antigravity: ag_view,
+        scan_files_total: scan_total,
+        scan_files_cached: scan_cached,
+        last_scan_ms: scan_elapsed,
+    }
+
+    svc.ledger.saved_at_ms = now_ms
+    svc.ledger.last_snapshot = .Some(snap.clone())
+    let saved: store.snapshot.SaveStatus = try {
+        store.snapshot.save_ledger(svc.ledger_path, svc.ledger)?
+    } catch {
+        std.sys.IoError { .. } => .Failed
+    }
+    svc.info.ledger_error = saved == .Failed || saved == .TooLarge
+    svc.info.compact = saved == .Compact
+    snap
+}
+
+/// Metrics returned by the strictly read-only `--bench-scan <dir>` helper.
+@derive(Eq, Show, Default)
+pub struct BenchScanStats {
+    pub dir: str = ""
+    pub files_total: u64 = 0
+    pub cold_ms: u64 = 0
+    pub cold_bytes_read: u64 = 0
+    pub cold_events: u64 = 0
+    pub warm_ms: u64 = 0
+    pub warm_files_cached: u64 = 0
+    pub warm_bytes_read: u64 = 0
+}
+
+/// Strictly read-only Codex corpus scanner benchmark for `--bench-scan <dir>`.
+/// NEVER reads or writes `%APPDATA%` or any file on disk. Runs cold pass + warm incremental pass in memory.
+pub fn bench_scan_dir(dir: str, now_ms: i64) -> BenchScanStats needs { std.sys.Fs, std.sys.Clock } {
+    let roots: Vec<str> = [dir.clone()]
+    let discovered: Vec<(str, str)> = ingest.codex_scanner.discover_codex_files(roots.view_of())
+    let journal_idx: ingest.speed_journal.SpeedJournalIndex = ingest.speed_journal.SpeedJournalIndex.empty()
+
+    // Pass 1: cold scan from offset 0 into in-memory checkpoints.
+    let cold_timer: std.time.Timer = std.time.Timer.start()
+    let cold_ids: Map<str, str> = Map.new()
+    let checkpoints: Vec<ingest.checkpoint.FileCheckpoint> = Vec.with_capacity(discovered.len())
+    let cold_bytes: u64 = 0
+    let cold_events: u64 = 0
+    for pair in discovered {
+        let out_opt: Option<ingest.codex_scanner.CodexScanOutcome> = try {
+            .Some(ingest.codex_scanner.scan_codex_file(
+                pair.1,
+                pair.0,
+                .None,
+                mut cold_ids,
+                journal_idx,
+                now_ms,
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.compress.zstd.Error.BadMagic
+                | std.compress.zstd.Error.Corrupt
+                | std.compress.zstd.Error.OutputTooLarge
+                | std.compress.zstd.Error.UnsupportedDict
+                | std.compress.zstd.Error.DictMismatch
+                | std.compress.zstd.Error.WindowTooLarge
+                | std.compress.zstd.Error.ChecksumMismatch
+                | std.compress.zstd.Error.Truncated => .None
+        }
+        if out_opt is .Some(o) {
+            cold_bytes += o.bytes_read
+            cold_events += o.events_added
+            checkpoints.push(o.checkpoint)
+        }
+    }
+    let cold_ms: u64 = cold_timer.elapsed_ms()
+
+    // Pass 2: warm incremental scan reusing in-memory checkpoints (O(1) stat/anchor check).
+    let warm_timer: std.time.Timer = std.time.Timer.start()
+    let warm_cached: u64 = 0
+    let warm_bytes: u64 = 0
+    for i in 0..checkpoints.len() {
+        let fp: str = checkpoints[i].file_path.clone()
+        let sid: str = checkpoints[i].source_id.clone()
+        let cp_opt: Option<ingest.checkpoint.FileCheckpoint> = .Some(checkpoints[i].clone())
+        let out_opt: Option<ingest.codex_scanner.CodexScanOutcome> = try {
+            .Some(ingest.codex_scanner.scan_codex_file(
+                fp,
+                sid,
+                cp_opt,
+                mut cold_ids,
+                journal_idx,
+                now_ms,
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.compress.zstd.Error.BadMagic
+                | std.compress.zstd.Error.Corrupt
+                | std.compress.zstd.Error.OutputTooLarge
+                | std.compress.zstd.Error.UnsupportedDict
+                | std.compress.zstd.Error.DictMismatch
+                | std.compress.zstd.Error.WindowTooLarge
+                | std.compress.zstd.Error.ChecksumMismatch
+                | std.compress.zstd.Error.Truncated => .None
+        }
+        if out_opt is .Some(o) {
+            if o.skipped_unchanged { warm_cached += 1 }
+            warm_bytes += o.bytes_read
+        }
+    }
+    let warm_ms: u64 = warm_timer.elapsed_ms()
+
+    BenchScanStats {
+        dir: dir.clone(),
+        files_total: discovered.len(),
+        cold_ms,
+        cold_bytes_read: cold_bytes,
+        cold_events,
+        warm_ms,
+        warm_files_cached: warm_cached,
+        warm_bytes_read: warm_bytes,
+    }
+}
+
+/// Format `BenchScanStats` as a single parseable telemetry line for CLI `--bench-scan` output.
+pub fn format_bench_scan(s: BenchScanStats) -> str {
+    "bench-scan dir=${s.dir} files=${s.files_total} cold_ms=${s.cold_ms} cold_bytes=${s.cold_bytes_read} cold_events=${s.cold_events} warm_ms=${s.warm_ms} warm_cached=${s.warm_files_cached} warm_bytes=${s.warm_bytes_read}"
+}
+
+priv fn convert_claude_win(w: ingest.claude_scanner.ClaudeLocalWindowStats) -> app.state.ClaudeLocalWindowView {
+    let models: Vec<app.state.ClaudeLocalModelRow> = []
+    let take: u64 = if w.models.len() < 4u64 { w.models.len() } else { 4u64 }
+    for i in 0u64..take {
+        let m = w.models[i]
+        models.push(app.state.ClaudeLocalModelRow {
+            model: m.model.clone(),
+            display_name: app.state.format_model_display(m.model),
+            total_tokens: m.total_tokens,
+            cost_usd: m.cost_usd,
+            request_count: m.request_count,
+        })
+    }
+    app.state.ClaudeLocalWindowView {
+        total_tokens: w.total_tokens,
+        cache_hit_pct: w.cache_hit_pct,
+        cost_usd: w.cost_usd,
+        request_count: w.request_count,
+        models,
+    }
+}
+
+priv fn convert_claude_local(s: ingest.claude_scanner.ClaudeLocalSummary) -> app.state.ClaudeLocalSummaryView {
+    let has_data: bool = s.active_7d.request_count > 0u64 || s.active_5h.request_count > 0u64
+    app.state.ClaudeLocalSummaryView {
+        has_data,
+        window_5h: convert_claude_win(s.active_5h),
+        window_7d: convert_claude_win(s.active_7d),
+        files_total: s.files_total,
+        files_cached: s.files_cached,
+        last_activity_ms: s.last_activity_ms,
+    }
+}
+
+/// Format a strictly non-secret live telemetry summary for `--dump-live-summary`.
+pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
+    let mean_s: str = match s.codex_estimate.mean_c { .Some(v) => "${v.to_i64()}", .None => "none" }
+    let med_s: str = match s.codex_estimate.median_c { .Some(v) => "${v.to_i64()}", .None => "none" }
+    let p75_s: str = match s.codex_estimate.optimistic_p75_c { .Some(v) => "${v.to_i64()}", .None => "none" }
+    let cl_5h_c: u64 = (s.claude_local.window_5h.cost_usd * 100.0).to_u64()
+    let cl_7d_c: u64 = (s.claude_local.window_7d.cost_usd * 100.0).to_u64()
+    let est_list: str = ""
+    for i in 0..s.codex_estimates.len() {
+        if i > 0 { est_list.push(",") }
+        est_list.push("${s.codex_estimates[i].primary_model}:${s.codex_estimates[i].valid_cycle_count}/${s.codex_estimates[i].points.len()}")
+    }
+    let ag_g5_usd: str = "none"
+    let ag_g7_usd: str = "none"
+    for r in s.antigravity.rows {
+        if !r.is_third_party && r.pool_key == "gemini" {
+            if r.window_label == "5h" {
+                if r.est_full_usd is .Some(f) {
+                    let rem = r.remaining_usd ?? 0.0
+                    ag_g5_usd = "${rem.to_i64()}/${f.to_i64()}"
+                }
+            } else if r.window_label == "7d" {
+                if r.est_full_usd is .Some(f) {
+                    let rem = r.remaining_usd ?? 0.0
+                    ag_g7_usd = "${rem.to_i64()}/${f.to_i64()}"
+                }
+            }
+        }
+    }
+    "codex files=${s.scan_files_total} cached=${s.scan_files_cached} scan_ms=${s.last_scan_ms} plan=${s.codex_plan_key} 7d_pct=${s.codex_7d.used_pct.to_i64()} 7d_used_c=${s.codex_7d.used_c.to_i64()} 7d_models=${s.codex_7d.models.len()} valid_cycles=${s.codex_estimate.valid_cycle_count} mean_c=${mean_s} med_c=${med_s} p75_c=${p75_s} trend_pts=${s.codex_estimate.points.len()} estimates_n=${s.codex_estimates.len()} est=[${est_list}] | claude plan=${s.claude_plan_display} src=${s.claude_source} local_files=${s.claude_local.files_total} 5h_tok=${s.claude_local.window_5h.total_tokens} 5h_usd_cents=${cl_5h_c} 7d_tok=${s.claude_local.window_7d.total_tokens} 7d_usd_cents=${cl_7d_c} | ag connected=${s.antigravity.connected} src=${s.antigravity.source_kind} status=${s.antigravity.status_code} plan=${s.antigravity.plan_name} acct=${s.antigravity.account_label} groups=${s.antigravity.rows.len()} g5_usd=${ag_g5_usd} g7_usd=${ag_g7_usd}"
+}
+
+/// Pick the newest local-log Codex 5h/7d rate-limit observation and plan across checkpoints.
+/// Never short-circuits on the first checkpoint so older sessions cannot mask newer windows.
+pub fn pick_latest_codex_fallback(
+    checkpoints: [ingest.checkpoint.FileCheckpoint],
+    active_account: Option<str>,
+) -> ((Option<f64>, i64, i64), (Option<f64>, i64, i64), (str, i64)) {
+    let best_5h_pct: Option<f64> = .None
+    let best_5h_reset: i64 = 0
+    let best_5h_ts: i64 = 0
+    let best_7d_pct: Option<f64> = .None
+    let best_7d_reset: i64 = 0
+    let best_7d_ts: i64 = 0
+    let best_plan: str = ""
+    let best_plan_ts: i64 = 0
+
+    for cp in checkpoints {
+        if !checkpoint_matches_account(cp, active_account) { continue }
+        if cp.live_5h_pct.is_some() && cp.live_5h_ts_ms >= best_5h_ts {
+            best_5h_ts = cp.live_5h_ts_ms
+            best_5h_pct = cp.live_5h_pct
+            best_5h_reset = cp.live_5h_reset_ms
+            if !cp.live_plan.is_empty() && cp.live_5h_ts_ms >= best_plan_ts {
+                best_plan_ts = cp.live_5h_ts_ms
+                best_plan = cp.live_plan.clone()
+            }
+        }
+        if cp.live_7d_pct.is_some() && cp.live_7d_ts_ms >= best_7d_ts {
+            best_7d_ts = cp.live_7d_ts_ms
+            best_7d_pct = cp.live_7d_pct
+            best_7d_reset = cp.live_7d_reset_ms
+            if !cp.live_plan.is_empty() && cp.live_7d_ts_ms >= best_plan_ts {
+                best_plan_ts = cp.live_7d_ts_ms
+                best_plan = cp.live_plan.clone()
+            }
+        }
+    }
+    ((best_5h_pct, best_5h_reset, best_5h_ts), (best_7d_pct, best_7d_reset, best_7d_ts), (best_plan, best_plan_ts))
+}

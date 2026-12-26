@@ -1,0 +1,441 @@
+/// HemoQuota visual theme: Blood OKLCH dark surface ladder, arterial crimson palette,
+/// DirectWrite system typography helpers, reusable `ui.Style` recipes, and pure number formatters.
+namespace hemoquota.ui
+
+// Official Blood OKLCH dark surface ladder (neutral hue 255 deg, delta-L 0.03)
+pub const RGB_BG_SUNKEN: u32 = 0x080b0fu32
+pub const RGB_BG_BASE: u32 = 0x0f1216u32
+pub const RGB_BG_RAISED: u32 = 0x15191eu32
+pub const RGB_BG_OVERLAY: u32 = 0x1d2126u32
+pub const RGB_BG_SELECTED: u32 = 0x232930u32
+
+// Blood signature crimson & semantic status inks (OKLCH L=0.78 harmony)
+pub const RGB_CRIMSON: u32 = 0xdc1f3au32
+pub const RGB_PULSE: u32 = 0xff4258u32
+pub const RGB_ACCENT_SOFT: u32 = 0xe8605bu32
+pub const RGB_OK: u32 = 0x7ccd8eu32
+pub const RGB_WARN: u32 = 0xe0ae57u32
+pub const RGB_DANGER: u32 = 0xfb9890u32
+pub const RGB_LINK: u32 = 0x93baedu32
+
+// Text ink hierarchy
+pub const RGB_TEXT: u32 = 0xdee2e7u32
+pub const RGB_QUIET: u32 = 0x9a9fa6u32
+pub const RGB_FAINT: u32 = 0x73787fu32
+pub const RGB_HAIRLINE: u32 = 0x28303au32
+
+@budget(max_heap_allocs: 0)
+pub fn c_sunken() -> ui.Color { ui.Color.from_rgb(RGB_BG_SUNKEN, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_base() -> ui.Color { ui.Color.from_rgb(RGB_BG_BASE, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_raised() -> ui.Color { ui.Color.from_rgb(RGB_BG_RAISED, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_overlay() -> ui.Color { ui.Color.from_rgb(RGB_BG_OVERLAY, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_selected() -> ui.Color { ui.Color.from_rgb(RGB_BG_SELECTED, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_crimson() -> ui.Color { ui.Color.from_rgb(RGB_CRIMSON, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_pulse() -> ui.Color { ui.Color.from_rgb(RGB_PULSE, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_accent_soft() -> ui.Color { ui.Color.from_rgb(RGB_ACCENT_SOFT, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_ok() -> ui.Color { ui.Color.from_rgb(RGB_OK, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_warn() -> ui.Color { ui.Color.from_rgb(RGB_WARN, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_danger() -> ui.Color { ui.Color.from_rgb(RGB_DANGER, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_link() -> ui.Color { ui.Color.from_rgb(RGB_LINK, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_text() -> ui.Color { ui.Color.from_rgb(RGB_TEXT, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_quiet() -> ui.Color { ui.Color.from_rgb(RGB_QUIET, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_faint() -> ui.Color { ui.Color.from_rgb(RGB_FAINT, 1.0) }
+
+@budget(max_heap_allocs: 0)
+pub fn c_hairline() -> ui.Color { ui.Color.from_rgb(RGB_HAIRLINE, 1.0) }
+
+/// Dynamic lifeblood vitality color keyed by remaining quota percent (0..100).
+/// Healthy (>= 50%): Blood Crimson; Elevated burn (20..50%): Amber; Critical (< 20%): Arterial Pulse.
+@budget(max_heap_allocs: 0)
+pub fn vitality_color(remaining_pct: f64) -> ui.Color {
+    if remaining_pct < 20.0 {
+        c_pulse()
+    } else if remaining_pct < 50.0 {
+        c_warn()
+    } else {
+        c_crimson()
+    }
+}
+
+/// Secondary vitality color for Claude cycles: healthy emerald -> amber -> critical arterial pulse.
+@budget(max_heap_allocs: 0)
+pub fn claude_vitality_color(remaining_pct: f64) -> ui.Color {
+    if remaining_pct < 15.0 {
+        c_pulse()
+    } else if remaining_pct < 35.0 {
+        c_warn()
+    } else {
+        c_ok()
+    }
+}
+
+/// Pace status color comparing used % against elapsed window %.
+@budget(max_heap_allocs: 0)
+pub fn pace_color(used_pct: f64, elapsed_pct: f64) -> ui.Color {
+    let delta = used_pct - elapsed_pct
+    if delta >= 18.0 {
+        c_pulse()
+    } else if delta >= 6.0 {
+        c_warn()
+    } else {
+        c_ok()
+    }
+}
+
+// Crisp DirectWrite typography presets (all >= 11.5 pt to avoid sub-10px mud)
+@budget(max_heap_allocs: 0)
+pub fn font_title() -> ui.Font { ui.Font.sized(17.0, ui.FACE_SEMIBOLD) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_section() -> ui.Font { ui.Font.sized(12.5, ui.FACE_SEMIBOLD) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_label() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_caption() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_mono_hero() -> ui.Font { ui.Font.aligned(22.0, ui.FACE_TABULAR_MONO, .Center) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_mono_lg() -> ui.Font { ui.Font.sized(15.5, ui.FACE_TABULAR_MONO) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_mono_md() -> ui.Font { ui.Font.sized(13.0, ui.FACE_TABULAR_MONO) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_mono_sm() -> ui.Font { ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) }
+
+@budget(max_heap_allocs: 0)
+pub fn font_mono_xs_center() -> ui.Font { ui.Font.aligned(10.5, ui.FACE_TABULAR_MONO, .Center) }
+
+// Reusable `ui.Style` value builders (pass through `v.style(...)` inside `draw`; never cache `StyleId`)
+@budget(max_heap_allocs: 0)
+pub fn style_root() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_base())
+        pad: ui.Insets.xy(16.0, 10.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_card() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_raised())
+        radius: 12.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(c_hairline())
+        pad: ui.Insets.xy(12.0, 9.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_hero_card(accent: ui.Color) -> ui.Style {
+    let top_tint = ui.Color.over_srgb(c_raised(), accent, 0.09)
+    let rim_col = ui.Color.over_srgb(c_hairline(), accent, 0.36)
+    ui.Style {
+        bg: .Some(c_raised())
+        gradient: .Some(ui.Gradient { from: top_tint, to: c_raised(), vertical: true, rim_alpha: 0.0 })
+        radius: 14.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(rim_col)
+        pad: ui.Insets.xy(12.0, 9.0)
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.28
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_sunken_well() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_sunken())
+        radius: 10.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(c_hairline())
+        pad: ui.Insets.xy(10.0, 6.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_telemetry_well() -> ui.Style {
+    let top_tint = ui.Color.over_srgb(c_sunken(), c_crimson(), 0.06)
+    let rim_col = ui.Color.over_srgb(c_hairline(), c_crimson(), 0.24)
+    ui.Style {
+        bg: .Some(c_sunken())
+        gradient: .Some(ui.Gradient { from: top_tint, to: c_sunken(), vertical: true, rim_alpha: 0.0 })
+        radius: 10.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(rim_col)
+        pad: ui.Insets.xy(10.0, 8.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_cycle_row(is_active: bool) -> ui.Style {
+    if is_active {
+        ui.Style {
+            bg: .Some(ui.Color.over_srgb(c_sunken(), c_crimson(), 0.14))
+            border_w: 1.0
+            border: .Some(c_crimson().with_alpha(0.32))
+            radius: 6.0
+            corners: .Rounded
+            pad: ui.Insets.xy(6.0, 2.5)
+        }
+    } else {
+        ui.Style {
+            pad: ui.Insets.xy(6.0, 2.0)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_pill_box(bg: ui.Color, border: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 2.5)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_crimson_stamp_box() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_crimson())
+        corners: .Rounded
+        radius: 5.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_ghost_btn(active: bool) -> ui.Style {
+    let base_bg = if active { ui.Color.over_srgb(c_selected(), c_crimson(), 0.22) } else { c_overlay() }
+    let hov_bg = ui.Color.over_srgb(base_bg, c_text(), 0.07)
+    let prs_bg = ui.Color.over_srgb(base_bg, c_text(), 0.14)
+    let bdr = if active { c_crimson().with_alpha(0.70) } else { c_hairline() }
+    ui.Style {
+        bg: .Some(base_bg)
+        hover_bg: .Some(hov_bg)
+        pressed_bg: .Some(prs_bg)
+        border_w: 1.0
+        border: .Some(bdr)
+        hover_border: .Some(c_accent_soft().with_alpha(0.60))
+        color: .Some(if active { c_text() } else { c_quiet() })
+        hover_color: .Some(c_text())
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_primary_btn() -> ui.Style {
+    let base_bg = c_crimson()
+    let hov_bg = ui.Color.over_srgb(base_bg, c_text(), 0.10)
+    let prs_bg = ui.Color.over_srgb(base_bg, c_sunken(), 0.18)
+    ui.Style {
+        bg: .Some(base_bg)
+        hover_bg: .Some(hov_bg)
+        pressed_bg: .Some(prs_bg)
+        color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_hud_shell(accent: ui.Color) -> ui.Style {
+    let rim = ui.Color.over_srgb(c_hairline(), accent, 0.45)
+    ui.Style {
+        bg: .Some(ui.Color.from_rgb(RGB_BG_BASE, 0.96))
+        glass: .Surface
+        glass_rim: .Some(ui.GlassRim {
+            width: 1.0
+            glow_spread: 10.0
+            glow: 0.08
+            sheen: 0.25
+            corner: 0.35
+            wash: 0.02
+        })
+        border_w: 1.0
+        border: .Some(rim)
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 6.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn style_divider() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_hairline())
+        corners: .Sharp
+    }
+}
+
+// Pure number & duration formatters (never call `str.clear()` to keep tests Pure)
+
+pub fn fmt_u64_commas(n: u64) -> str {
+    let raw: str = ""
+    raw.push_u64(n)
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let out: str = ""
+    let b: [u8] = raw
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        let ch: str = std.text.from_utf8_slice(b[i..(i + 1u64)]) ?? ""
+        out.push(ch)
+    }
+    out
+}
+
+pub fn fmt_f64_1dp(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "--" }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let tenths = std.f64.round(av * 10.0).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    let out: str = if neg { "-" } else { "" }
+    out.push_u64(whole)
+    out.push(".")
+    out.push_u64(frac)
+    out
+}
+
+pub fn fmt_cpoints_compact(val: f64) -> str {
+    if !std.f64.is_finite(val) || val < 0.0 { return "--" }
+    if val >= 1_000_000.0 {
+        let s = fmt_f64_1dp(val / 1_000_000.0)
+        "${s}M"
+    } else if val >= 10_000.0 {
+        let s = fmt_f64_1dp(val / 1_000.0)
+        "${s}k"
+    } else if val >= 1_000.0 {
+        let s = fmt_f64_1dp(val / 1_000.0)
+        "${s}k"
+    } else {
+        let n = std.f64.round(val).to_u64()
+        let out: str = ""
+        out.push_u64(n)
+        out
+    }
+}
+
+pub fn fmt_cpoints_full(val: f64) -> str {
+    if !std.f64.is_finite(val) || val < 0.0 { return "--" }
+    let n = std.f64.round(val).to_u64()
+    "${fmt_u64_commas(n)} C"
+}
+
+pub fn fmt_pct_int(pct: f64) -> str {
+    if !std.f64.is_finite(pct) { return "--%" }
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    let n = std.f64.round(clamped).to_u64()
+    "${n}%"
+}
+
+pub fn fmt_pct_1dp(pct: f64) -> str {
+    if !std.f64.is_finite(pct) { return "--%" }
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    "${fmt_f64_1dp(clamped)}%"
+}
+
+pub fn fmt_usd(usd: f64) -> str {
+    if !std.f64.is_finite(usd) || usd < 0.0 { return "$0.00" }
+    let cents = std.f64.round(usd * 100.0).to_u64()
+    let dollars = cents / 100u64
+    let rem = cents % 100u64
+    let pad = if rem < 10u64 { "0" } else { "" }
+    "$$${dollars}.${pad}${rem}"
+}
+
+pub fn fmt_usd_compact(usd: f64) -> str {
+    if !std.f64.is_finite(usd) || usd < 0.0 { return "--" }
+    if usd >= 10_000.0 {
+        "$$${fmt_f64_1dp(usd / 1000.0)}k"
+    } else if usd >= 100.0 {
+        "$$${fmt_u64_commas(std.f64.round(usd).to_u64())}"
+    } else {
+        "$$${fmt_f64_1dp(usd)}"
+    }
+}
+
+pub fn fmt_tokens_compact(tok: u64) -> str {
+    if tok >= 1_000_000_000u64 {
+        "${fmt_f64_1dp(tok.to_f64() / 1_000_000_000.0)}B"
+    } else if tok >= 1_000_000u64 {
+        "${fmt_f64_1dp(tok.to_f64() / 1_000_000.0)}M"
+    } else if tok >= 1_000u64 {
+        "${fmt_f64_1dp(tok.to_f64() / 1_000.0)}k"
+    } else {
+        let out: str = ""
+        out.push_u64(tok)
+        out
+    }
+}
+
+pub fn fmt_duration_ms(ms: i64, zh: bool) -> str {
+    if ms <= 0i64 {
+        return if zh { "已重置" } else { "reset" }
+    }
+    let total_min = (ms / 60_000i64).to_u64()
+    if total_min == 0u64 {
+        return if zh { "<1分" } else { "<1m" }
+    }
+    let days = total_min / 1440u64
+    let hours = (total_min % 1440u64) / 60u64
+    let mins = total_min % 60u64
+    if days > 0u64 {
+        if zh { "${days}天${hours}时" } else { "${days}d ${hours}h" }
+    } else if hours > 0u64 {
+        if zh { "${hours}时${mins}分" } else { "${hours}h ${mins}m" }
+    } else {
+        if zh { "${mins}分" } else { "${mins}m" }
+    }
+}

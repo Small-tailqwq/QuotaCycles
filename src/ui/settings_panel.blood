@@ -1,0 +1,157 @@
+/// HemoQuota Settings panel: Proxy Mode (Strict Local Proxy vs Auto/Direct), Language (ZH/EN),
+/// Floating Mini HUD toggle, Skydive toggle, Alert thresholds, and Cache/Refresh controls.
+namespace hemoquota.ui
+
+priv fn draw_choice_btn(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    label: str,
+    selected: bool,
+    msg: UiMsg,
+) {
+    v.button_styled(key, label, v.style(style_ghost_btn(selected)), msg)
+}
+
+pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let cfg = s.snap.config
+    let card_st = v.style(style_card())
+    let well_st = v.style(style_sunken_well())
+    let sec_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let body_st = v.style(ui.Style { font: font_body(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let ok_st = v.style(ui.Style { font: font_caption(), color: .Some(c_ok()) })
+    let div_st = v.style(style_divider())
+    let pri_st = v.style(style_primary_btn())
+    let ghost_st = v.style(style_ghost_btn(false))
+
+    v.col("settings_wrap", ui.Box { gap: 12.0 }) { mut v =>
+        // 1. Network & Proxy Security card
+        v.col("sec_proxy", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+            v.text("title", t(lang, "网络与系统代理策略", "Network & Proxy Policy"), sec_st)
+            v.text(
+                "desc",
+                t(
+                    lang,
+                    "默认严格仅允许本机回环系统代理 (127.0.0.1 / localhost)，无代理时不直连外网。",
+                    "Defaults to fail-closed local loopback system proxy (127.0.0.1 / localhost).",
+                ),
+                quiet_st,
+            )
+            v.row("proxy_choices", ui.Box { gap: 8.0 }) { mut v =>
+                draw_choice_btn(
+                    mut v,
+                    "proxy_strict",
+                    t(lang, "严格本地代理 (默认)", "Strict Local Proxy (Default)"),
+                    cfg.proxy_mode is .StrictLocalProxy,
+                    .SetProxyMode(.StrictLocalProxy),
+                )
+                draw_choice_btn(
+                    mut v,
+                    "proxy_auto",
+                    t(lang, "自动代理 / 直连", "Auto / Direct"),
+                    cfg.proxy_mode is .AutoDirect,
+                    .SetProxyMode(.AutoDirect),
+                )
+            }
+        }
+
+        // 2. Display & HUD preferences card
+        v.col("sec_display", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+            v.text("title", t(lang, "界面与悬浮条", "Display & Mini HUD"), sec_st)
+
+            v.row("lang_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("lbl", t(lang, "显示语言", "Language"), body_st)
+                v.space()
+                draw_choice_btn(mut v, "lang_zh", "中文", cfg.lang is .Zh, .SetLang(.Zh))
+                draw_choice_btn(mut v, "lang_en", "English", cfg.lang is .En, .SetLang(.En))
+            }
+
+            v.rect("div_1", ui.Box { h: .Fixed(1.0), style: div_st })
+            // Note ui.kit.switch signature: (mut v, key, label, checked, msg, theme)
+            ui.kit.switch(
+                mut v,
+                "sw_hud",
+                t(lang, "置顶迷你悬浮条 (Mini HUD)", "Always-on-top Mini HUD"),
+                s.hud_open,
+                .ToggleHud,
+                .Dark,
+            )
+
+            v.rect("div_2", ui.Box { h: .Fixed(1.0), style: div_st })
+            ui.kit.switch(
+                mut v,
+                "sw_sky",
+                t(lang, "启用 Skydive 共享配额扣除 (只读)", "Skydive shared-quota deduction (read-only)"),
+                cfg.skydive_enabled,
+                .ToggleSkydive,
+                .Dark,
+            )
+
+            v.rect("div_3", ui.Box { h: .Fixed(1.0), style: div_st })
+            ui.kit.switch(
+                mut v,
+                "sw_ag_3p",
+                t(lang, "显示 Antigravity 第三方模型 (Claude / GPT)", "Show Antigravity 3rd-party models (Claude / GPT)"),
+                cfg.antigravity_show_third_party,
+                .ToggleAgThirdParty,
+                .Dark,
+            )
+        }
+
+        // 3. Vitality Alert Thresholds & Pro 100 baseline card
+        v.col("sec_alerts", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+            v.text("title", t(lang, "预警阈值与基线", "Thresholds & Pro 100 Baseline"), sec_st)
+            v.row("alert_row", ui.Box { gap: 8.0 }) { mut v =>
+                draw_choice_btn(
+                    mut v,
+                    "th_70_85",
+                    "70% / 85%",
+                    cfg.alert_warn_pct == 70u64 && cfg.alert_crit_pct == 85u64,
+                    .SetAlertPreset(70u64, 85u64),
+                )
+                draw_choice_btn(
+                    mut v,
+                    "th_80_90",
+                    t(lang, "80% / 90% (推荐)", "80% / 90% (Default)"),
+                    cfg.alert_warn_pct == 80u64 && cfg.alert_crit_pct == 90u64,
+                    .SetAlertPreset(80u64, 90u64),
+                )
+                draw_choice_btn(
+                    mut v,
+                    "th_85_95",
+                    "85% / 95%",
+                    cfg.alert_warn_pct == 85u64 && cfg.alert_crit_pct == 95u64,
+                    .SetAlertPreset(85u64, 95u64),
+                )
+            }
+            v.rect("div_base", ui.Box { h: .Fixed(1.0), style: div_st })
+            v.row("base_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("b_lbl", t(lang, "Pro 100 参考", "Pro 100 Ref"), quiet_st)
+                v.space()
+                draw_choice_btn(mut v, "b_25k", "25k C", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
+                draw_choice_btn(mut v, "b_27k", "27k C", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
+                draw_choice_btn(mut v, "b_28k", "28k C", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
+                draw_choice_btn(mut v, "b_30k", "30k C", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
+            }
+        }
+
+        // 4. Maintenance & Storage card
+        v.col("sec_maint", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+            v.text("title", t(lang, "数据与缓存", "Data & Local Cache"), sec_st)
+            v.col("paths_well", ui.Box { gap: 3.0, style: well_st }) { mut v =>
+                v.text("p1", t(lang, "配置: %APPDATA%\\HemoQuota\\config.json", "Config: %APPDATA%\\HemoQuota\\config.json"), quiet_st)
+                v.text("p2", t(lang, "账本: %APPDATA%\\HemoQuota\\ledger.bin", "Ledger: %APPDATA%\\HemoQuota\\ledger.bin"), quiet_st)
+            }
+            if s.cache_reset_notice {
+                v.text("reset_ok", t(lang, "已请求重置本地索引缓存，下次刷新将重建。", "Cache reset queued; next sync will rebuild."), ok_st)
+            }
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("act_refresh", t(lang, "立即刷新", "Refresh Now"), pri_st, .Refresh)
+                v.button_styled("act_reset", t(lang, "重置本地缓存", "Reset Cache"), ghost_st, .ResetCache)
+                v.space()
+                v.button_styled("act_back", t(lang, "完成", "Done"), ghost_st, .CloseSettings)
+            }
+        }
+    }
+}

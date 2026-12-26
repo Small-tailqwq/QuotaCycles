@@ -1,0 +1,1209 @@
+/// Main HemoQuota Dashboard view (`WindowKind.Standard`, resizable, min 440x680, default 540x960).
+/// Features responsive canvas widths on window resize, Pro 100/200/500 full-width 7d Hero layout
+/// (dual 5h+7d rings for Plus / active 5h), Cycle Breakdown table, Claude Code local/live telemetry,
+/// and live Antigravity RPC quota groups.
+namespace hemoquota.ui
+
+priv fn has_codex_5h_window(s: UiState) -> bool {
+    if !s.snap.codex_5h.active { return false }
+    let pk = s.snap.codex_plan_key
+    let is_pro_tier = pk == "pro100" || pk == "pro200" || pk == "pro500" || pk == "prolite"
+    if !is_pro_tier { return true }
+    s.snap.codex_5h.used_pct > 0.0 || s.snap.codex_5h.remaining_ms > 0i64
+}
+
+priv fn draw_pill<Msg>(mut v: ui.View<Msg>, key: str, text: str, tone_col: ui.Color) {
+    let bg = tone_col.with_alpha(0.15)
+    let bdr = tone_col.with_alpha(0.42)
+    let box_st = v.style(style_pill_box(bg, bdr))
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(tone_col) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("lbl", text, txt_st)
+    }
+}
+
+priv fn draw_crimson_stamp<Msg>(mut v: ui.View<Msg>, key: str, text: str) {
+    let box_st = v.style(style_crimson_stamp_box())
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_BOLD), color: .Some(ui.Color.from_rgb(0x090909u32, 1.0)) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("lbl", text, txt_st)
+    }
+}
+
+priv fn draw_ratio_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    frac_in: f32,
+    height_pt: f32,
+    fill_col: ui.Color,
+) {
+    let frac = ui.clamp01(frac_in)
+    let rest = 1.0 - frac
+    let track_st = v.style(ui.Style {
+        bg: .Some(c_selected())
+        border_w: 1.0
+        border: .Some(c_hairline().with_alpha(0.55))
+        corners: .Capsule
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style { bg: .Some(fill_col), corners: .Capsule })
+    let cols: [ui.GridTrack; 2] = if frac <= 0.005 {
+        [.Fixed(0.0), .Fr { n: 1.0 }]
+    } else if rest <= 0.005 {
+        [.Fr { n: 1.0 }, .Fixed(0.0)]
+    } else {
+        [.Fr { n: frac }, .Fr { n: rest }]
+    }
+    v.grid(key, ui.Box { h: .Fixed(height_pt), style: track_st }, cols) { mut v =>
+        v.rect("fill", ui.Box { h: .Fixed(height_pt), style: fill_st })
+        v.spacer("rest", .Fill, .Fixed(height_pt))
+    }
+}
+
+priv fn draw_header(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let title_st = v.style(ui.Style { font: font_title(), color: .Some(c_text()) })
+    let sub_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let btn_refresh = v.style(style_ghost_btn(s.snap.refreshing))
+    let btn_hud = v.style(style_ghost_btn(s.hud_open))
+    let btn_lang = v.style(style_ghost_btn(false))
+    let btn_cfg = v.style(style_ghost_btn(s.page is .Settings))
+
+    v.col("header", ui.Box { gap: 7.0 }) { mut v =>
+        v.row("brand_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            blood_drop_emblem(mut v, "logo_drop", 22.0)
+            v.col("brand_txt", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                v.text("app_name", "HemoQuota", title_st)
+                let subtitle = if s.snap.is_demo {
+                    t(lang, "Codex · Claude · Antigravity 周期监控 · 演示", "Quota & C-Point Telemetry · Demo")
+                } else {
+                    t(lang, "Codex · Claude · Antigravity 额度周期监控", "Quota & C-Point Telemetry")
+                }
+                v.text("subtitle", subtitle, sub_st)
+            }
+        }
+
+        v.row("toolbar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let ref_lbl = if s.snap.refreshing {
+                t(lang, "同步中…", "Syncing…")
+            } else {
+                t(lang, "刷新", "Refresh")
+            }
+            v.button_styled("btn_refresh", ref_lbl, btn_refresh, .Refresh)
+            let hud_lbl = if s.hud_open {
+                t(lang, "隐藏悬浮条", "Hide HUD")
+            } else {
+                t(lang, "悬浮条", "Mini HUD")
+            }
+            v.button_styled("btn_hud", hud_lbl, btn_hud, .ToggleHud)
+            v.button_styled("btn_lang", t(lang, "EN", "中文"), btn_lang, .ToggleLang)
+            v.space()
+            let cfg_lbl = if s.page is .Settings {
+                t(lang, "返回仪表盘", "Dashboard")
+            } else {
+                t(lang, "设置", "Settings")
+            }
+            let cfg_msg: UiMsg = if s.page is .Settings { .CloseSettings } else { .OpenSettings }
+            v.button_styled("btn_settings", cfg_lbl, btn_cfg, cfg_msg)
+        }
+    }
+}
+
+priv fn draw_ring_center_pct<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    rem_pct: f64,
+    pace_pct: f64,
+    col: ui.Color,
+    pulse_anim: bool,
+    lang: app.state.Lang,
+) {
+    let pct_num_st = v.style(ui.Style { font: ui.Font.aligned(if size >= 106.0 { 25.0 } else { 21.0 }, ui.FACE_TABULAR_MONO, .Center), color: .Some(c_text()) })
+    let pct_sym_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO), color: .Some(c_quiet()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let pct_int = std.f64.round(if rem_pct < 0.0 { 0.0 } else if rem_pct > 100.0 { 100.0 } else { rem_pct }).to_u64()
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        vitality_ring(mut v, "ring", size, rem_pct, pace_pct, col, pulse_anim)
+        v.col("center_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("center_readout", ui.Box { w: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                v.row("pct_row", ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+                    v.text("num", "${pct_int}", pct_num_st)
+                    v.text("sym", "%", pct_sym_st)
+                }
+                v.text("rem_lbl", t(lang, "剩余", "Left"), quiet_st)
+            }
+        }
+    }
+}
+
+/// Full-width Hero 7d card for Pro 100 / 200 / 500 plans (no empty 5h slot).
+priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: bool) {
+    let lang = s.snap.config.lang
+    let win = s.snap.codex_7d
+    let rem_pct = remaining_pct_f64(win.used_pct)
+    let col = vitality_color(rem_pct)
+    let card_st = v.style(style_hero_card(col))
+    let head_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_lg_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_TABULAR_MONO), color: .Some(c_text()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
+    let accent_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(col) })
+    let pcol = pace_color(win.net_pct, win.elapsed_pct)
+    let pace_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(pcol) })
+
+    let approx_mark = if win.approximate { "~" } else { "" }
+    let rem_c_str = match win.remaining_c {
+        .Some(rc) => "${approx_mark}${fmt_cpoints_compact(rc)} C"
+        .None => t(lang, "校准中", "Learning")
+    }
+    let full_c_str = match win.est_full_c {
+        .Some(fc) => "${fmt_cpoints_compact(fc)} C"
+        .None => "--"
+    }
+    let cache_line = match win.cache_share_pct {
+        .Some(cs) => "${fmt_cpoints_compact(win.cache_c)} C · ${fmt_pct_1dp(cs)}"
+        .None => "${fmt_cpoints_compact(win.cache_c)} C"
+    }
+    let elapsed_days = (win.elapsed_pct * 7.0) / 100.0
+    let daily_pace_str = if elapsed_days >= 0.08 && win.used_c > 0.0 {
+        let per_day = win.used_c / elapsed_days
+        match win.remaining_c {
+            .Some(rc) => {
+                let eta_days = if per_day > 0.0 { rc / per_day } else { 0.0 }
+                t(lang, "${fmt_cpoints_compact(per_day)} C/天 · 约${fmt_f64_1dp(eta_days)}天", "${fmt_cpoints_compact(per_day)}/d · ~${fmt_f64_1dp(eta_days)}d")
+            }
+            .None => t(lang, "${fmt_cpoints_compact(per_day)} C/天", "${fmt_cpoints_compact(per_day)} C/day")
+        }
+    } else {
+        "--"
+    }
+    let net_label = if win.sky_share_pct is .Some(sp) {
+        "${fmt_pct_int(win.elapsed_pct)} · ${fmt_pct_1dp(win.net_pct)} (-${fmt_pct_1dp(sp)})"
+    } else {
+        "${fmt_pct_int(win.elapsed_pct)} · ${fmt_pct_1dp(win.used_pct)}"
+    }
+    let reset_usd_str = "${fmt_duration_ms(win.remaining_ms, is_zh(lang))} · ${fmt_usd(win.cost_usd)}"
+
+    v.col("card_7d_hero", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("lbl", t(lang, "Codex 7d 周期额度", "Codex 7d Cycle"), head_st)
+            if !s.snap.codex_plan_display.is_empty() {
+                draw_crimson_stamp(mut v, "plan_stamp", s.snap.codex_plan_display)
+            }
+            v.space()
+            if s.snap.codex_source != .LiveApi {
+                draw_pill(mut v, "codex_src", label_source(lang, s.snap.codex_source), color_source(s.snap.codex_source))
+            }
+            draw_pill(mut v, "lvl", label_alert(lang, win.alert), color_alert(win.alert))
+        }
+
+        v.row("hero_body", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+            draw_ring_center_pct(mut v, "ring_7d", 112.0, rem_pct, win.elapsed_pct, col, pulse_on, lang)
+
+            v.col("telemetry", ui.Box { w: .Fill, gap: 3.5 }) { mut v =>
+                v.row("r_rem", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "剩余 C 点", "Remaining"), quiet_st)
+                    v.space()
+                    v.text("v", rem_c_str, mono_lg_st)
+                }
+                v.row("r_used", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "已用 / 估算满额", "Used / Est. Full"), quiet_st)
+                    v.space()
+                    v.text("v", "${fmt_cpoints_compact(win.used_c)} / ${full_c_str}", mono_sm_st)
+                }
+                v.row("r_cache", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "缓存 C 节省", "Cache Saved"), quiet_st)
+                    v.space()
+                    v.text("v", cache_line, mono_sm_st)
+                }
+                v.row("r_pace", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "进度 / 净消耗", "Elapsed / Net"), quiet_st)
+                    v.space()
+                    v.text("v", net_label, pace_st)
+                }
+                v.row("r_rate", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "燃速 / 预计续航", "Burn / ETA"), quiet_st)
+                    v.space()
+                    v.text("v", daily_pace_str, mono_sm_st)
+                }
+                v.row("r_rst", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "重置 / API 参考", "Reset / Ref USD"), quiet_st)
+                    v.space()
+                    v.text("v", reset_usd_str, accent_sm_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_codex_ring_card(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    title: str,
+    win: app.state.CodexWindowView,
+    lang: app.state.Lang,
+    pulse_anim: bool,
+) {
+    let rem_pct = remaining_pct_f64(win.used_pct)
+    let col = vitality_color(rem_pct)
+    let card_st = v.style(style_hero_card(col))
+    let head_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_md_st = v.style(ui.Style { font: font_mono_md(), color: .Some(c_text()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
+    let accent_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(col) })
+
+    v.col(key, ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("lbl", title, head_st)
+            v.space()
+            draw_pill(mut v, "lvl", label_alert(lang, win.alert), color_alert(win.alert))
+        }
+        v.row("ring_wrap", ui.Box { justify: .Center, align: .Center }) { mut v =>
+            draw_ring_center_pct(mut v, "ring_st", 96.0, rem_pct, win.elapsed_pct, col, pulse_anim, lang)
+        }
+        let rem_c_str = match win.remaining_c {
+            .Some(rc) => "${fmt_cpoints_compact(rc)} C"
+            .None => t(lang, "校准中", "Learning")
+        }
+        let full_c_str = match win.est_full_c {
+            .Some(fc) => fmt_cpoints_compact(fc)
+            .None => "--"
+        }
+        let approx_mark = if win.approximate { "~" } else { "" }
+
+        v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
+            v.row("c_rem_row", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "剩余 C 点", "Left"), quiet_st)
+                v.space()
+                v.text("v", "${approx_mark}${rem_c_str}", mono_md_st)
+            }
+            v.row("c_used_row", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "已用 / 估算", "Used / Est"), quiet_st)
+                v.space()
+                v.text("v", "${fmt_cpoints_compact(win.used_c)} / ${full_c_str}", mono_sm_st)
+            }
+            v.row("pace_row", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "进度 / 消耗", "Time / Burn"), quiet_st)
+                v.space()
+                let pcol = pace_color(win.used_pct, win.elapsed_pct)
+                let pace_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(pcol) })
+                v.text("v", "${fmt_pct_int(win.elapsed_pct)} · ${fmt_pct_int(win.used_pct)}", pace_st)
+            }
+            v.row("reset_row", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "重置倒计时", "Resets in"), quiet_st)
+                v.space()
+                v.text("v", fmt_duration_ms(win.remaining_ms, is_zh(lang)), accent_sm_st)
+            }
+        }
+    }
+}
+
+priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
+    let lang = s.snap.config.lang
+    let well_st = v.style(style_sunken_well())
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
+    let pulse_on = s.active_pulse()
+    let show_5h = has_codex_5h_window(s)
+    // Root pad (16*2) + sunken well pad (10*2 + 2 border) + breathing room (6)
+    let burn_curve_w = std.num.max<f32>(200.0, vw - 60.0)
+
+    v.col("codex_hero", ui.Box { gap: 8.0 }) { mut v =>
+        if show_5h {
+            v.row("codex_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("title", "Codex", v.style(ui.Style { font: font_section(), color: .Some(c_text()) }))
+                if !s.snap.codex_plan_display.is_empty() {
+                    draw_crimson_stamp(mut v, "plan_stamp", s.snap.codex_plan_display)
+                }
+                v.space()
+                if s.snap.codex_source != .LiveApi {
+                    draw_pill(mut v, "codex_src", label_source(lang, s.snap.codex_source), color_source(s.snap.codex_source))
+                }
+            }
+            let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+            v.grid("ring_grid", ui.Box { gap: 9.0 }, cols) { mut v =>
+                draw_codex_ring_card(mut v, "card_5h", t(lang, "Codex 5h 短期窗口", "Codex 5h Window"), s.snap.codex_5h, lang, pulse_on)
+                draw_codex_ring_card(mut v, "card_7d", t(lang, "Codex 7d 周期额度", "Codex 7d Cycle"), s.snap.codex_7d, lang, pulse_on)
+            }
+        } else {
+            draw_codex_single_hero_7d(s, mut v, pulse_on)
+        }
+
+        // Responsive 24h burn-rate curve strip
+        v.col("pulse_strip", ui.Box { gap: 5.0, style: well_st }) { mut v =>
+            v.row("pulse_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("lbl", t(lang, "24h 消耗脉动", "24h Burn Pulse"), quiet_st)
+                draw_pill(mut v, "spd", label_speed(lang, s.snap.codex_speed_tier), c_accent_soft())
+                if s.snap.codex_7d.cache_share_pct is .Some(cs) {
+                    draw_pill(mut v, "cache", t(lang, "缓存 ${fmt_pct_1dp(cs)}", "Cache ${fmt_pct_1dp(cs)}"), c_link())
+                }
+                v.space()
+                if s.snap.codex_reset_credits.has_data {
+                    draw_pill(
+                        mut v,
+                        "rc",
+                        t(lang, "重置券 ${s.snap.codex_reset_credits.available_count}", "Resets ${s.snap.codex_reset_credits.available_count}"),
+                        c_ok(),
+                    )
+                }
+            }
+
+            let samples: Vec<f32> = Vec.with_capacity<f32>(s.snap.burn_curve.len())
+            for x in s.snap.burn_curve {
+                samples.push(x.to_f32())
+            }
+            let burn_col = vitality_color(remaining_pct_f64(if show_5h { s.snap.codex_5h.used_pct } else { s.snap.codex_7d.used_pct }))
+            arterial_burn_curve(mut v, "burn_curve", burn_curve_w, 26.0, samples.view_of(), burn_col, pulse_on)
+
+            if s.snap.codex_7d.sky_share_pct is .Some(sky_p) {
+                v.row("sky_note", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("sky_k", t(lang, "Skydive 共享扣除", "Skydive shared deduction"), quiet_st)
+                    v.space()
+                    v.text("sky_v", "-${fmt_pct_1dp(sky_p)} → ${fmt_pct_1dp(s.snap.codex_7d.net_pct)}", mono_sm_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
+    let lang = s.snap.config.lang
+    let est_count = s.snap.codex_estimates.len()
+    let sel_idx = if s.selected_estimate_idx < est_count { s.selected_estimate_idx } else { 0u64 }
+    let est = if est_count > 0u64 {
+        s.snap.codex_estimates[sel_idx]
+    } else {
+        s.snap.codex_estimate
+    }
+    let card_st = v.style(style_card())
+    let sec_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let faint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_faint()) })
+    let mono_lg_st = v.style(ui.Style { font: font_mono_lg(), color: .Some(c_text()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
+    let mono_q_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
+    let well_st = v.style(style_sunken_well())
+    let div_st = v.style(style_divider())
+    // Mix viewport width + selected group index into memoization key so resize and group switches rebuild!
+    let layout_rev: u64 = s.snap_rev ^ (vw.to_u64() * 2_654_435_761u64) ^ (sel_idx * 40503u64)
+    // Root pad (32) + Card pad (24+2=26) + Well pad (20+2=22) + breathing room (6)
+    let trend_w = std.num.max<f32>(200.0, vw - 86.0)
+
+    v.col_rev("learning_card", layout_rev, ui.Box { gap: 7.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", t(lang, "账号周期 C 点学习", "Account C-Point Learning"), sec_st)
+            v.text("model_sub", est.primary_model_display, quiet_st)
+            v.space()
+            if est.current_index is .Some(idx) {
+                let idx_col = if idx >= 98.0 { c_ok() } else if idx >= 88.0 { c_warn() } else { c_pulse() }
+                draw_pill(mut v, "idx_pill", t(lang, "指数 ${fmt_f64_1dp(idx)}", "Index ${fmt_f64_1dp(idx)}"), idx_col)
+            }
+            if est.volatile {
+                draw_pill(mut v, "vol_pill", t(lang, "波动较大", "Volatile"), c_warn())
+            }
+        }
+
+        // Clickable model/plan history switcher pills when multiple learning groups exist
+        if est_count > 1u64 {
+            let show_tabs: u64 = if est_count > 4u64 { 4u64 } else { est_count }
+            v.row("est_tabs", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                for ti in 0u64..show_tabs {
+                    let item = s.snap.codex_estimates[ti]
+                    let tab_lbl = t(lang, "${item.primary_model_display} · ${item.valid_cycle_count}期", "${item.primary_model_display} · ${item.valid_cycle_count}")
+                    let tab_st = v.style(style_ghost_btn(ti == sel_idx))
+                    v.button_styled("et_${ti}", tab_lbl, tab_st, .SelectEstimate(ti))
+                }
+            }
+        }
+
+        // 3-column learned statistics
+        let mean_str = match est.mean_c { .Some(x) => fmt_cpoints_full(x), .None => "--" }
+        let med_str = match est.median_c { .Some(x) => fmt_cpoints_full(x), .None => "--" }
+        let p75_str = match est.optimistic_p75_c { .Some(x) => fmt_cpoints_full(x), .None => "--" }
+
+        let kpi_cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("kpi_grid", ui.Box { gap: 8.0 }, kpi_cols) { mut v =>
+            v.col("kpi_mean", ui.Box { gap: 2.0, style: well_st }) { mut v =>
+                v.text("k", t(lang, "6 周期均值", "6-Cycle Mean"), quiet_st)
+                v.text("v", mean_str, mono_lg_st)
+            }
+            v.col("kpi_med", ui.Box { gap: 2.0, style: well_st }) { mut v =>
+                v.text("k", t(lang, "中位数", "Median"), quiet_st)
+                v.text("v", med_str, mono_lg_st)
+            }
+            v.col("kpi_p75", ui.Box { gap: 2.0, style: well_st }) { mut v =>
+                v.text("k", t(lang, "乐观 P75", "P75 Optimistic"), quiet_st)
+                v.text("v", p75_str, mono_lg_st)
+            }
+        }
+
+        // Responsive Blood arterial Allowance Trend waveform + aligned x-axis ticks
+        let raw_closed_vals: Vec<f32> = []
+        let raw_closed_dates: Vec<str> = []
+        let raw_closed_lbls: Vec<str> = []
+        let active_val: f32 = 0.0
+        let active_date: str = ""
+        let active_lbl: str = ""
+        for pt in est.points {
+            let v_idx: f32 = match pt.allowance_index {
+                .Some(ix) => ix.to_f32()
+                .None => match (pt.estimate_c, est.mean_c) {
+                    (.Some(ec), .Some(mc)) => if mc > 0.0 { ((ec * 100.0) / mc).to_f32() } else { 100.0 }
+                    _ => 0.0
+                }
+            }
+            let est_lbl = match pt.estimate_c {
+                .Some(ec) => fmt_cpoints_compact(ec)
+                .None => fmt_f64_1dp(v_idx.to_f64())
+            }
+            if pt.is_active {
+                if v_idx > 0.0 {
+                    active_val = v_idx
+                    active_date = pt.date_label.clone()
+                    active_lbl = move est_lbl
+                }
+            } else if v_idx > 0.0 {
+                raw_closed_vals.push(v_idx)
+                raw_closed_dates.push(pt.date_label.clone())
+                raw_closed_lbls.push(move est_lbl)
+            }
+        }
+
+        // Keep at most the latest 7 closed points (+ 1 active = max 8 aligned slots)
+        let closed_vals: Vec<f32> = []
+        let axis_vals: Vec<f32> = []
+        let axis_dates: Vec<str> = []
+        let axis_est_lbls: Vec<str> = []
+        let axis_is_active: Vec<bool> = []
+        let rc_len = raw_closed_vals.len()
+        let rc_start: u64 = if rc_len > 7u64 { rc_len - 7u64 } else { 0u64 }
+        for ci in rc_start..rc_len {
+            closed_vals.push(raw_closed_vals[ci])
+            axis_vals.push(raw_closed_vals[ci])
+            axis_dates.push(raw_closed_dates[ci].clone())
+            axis_est_lbls.push(raw_closed_lbls[ci].clone())
+            axis_is_active.push(false)
+        }
+        if active_val > 0.0 {
+            axis_vals.push(active_val)
+            axis_dates.push(move active_date)
+            axis_est_lbls.push(move active_lbl)
+            axis_is_active.push(true)
+        }
+
+        v.col("trend_well", ui.Box { gap: 4.0, style: v.style(style_telemetry_well()) }) { mut v =>
+            v.row("trend_hdr", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let hdr_txt = t(
+                    lang,
+                    "7d 趋势 · ${est.valid_cycle_count} 有效 · 虚线 100 均值",
+                    "7d Trend · ${est.valid_cycle_count} valid · dashed 100 mean",
+                )
+                v.text("t", hdr_txt, quiet_st)
+                v.space()
+                if est.baseline_diff_pct is .Some(diff) {
+                    let sign = if diff >= 0.0 { "+" } else { "" }
+                    let base_k = fmt_cpoints_compact(s.snap.config.pro100_baseline_c)
+                    let diff_col = if diff >= 0.0 { c_accent_soft() } else { c_pulse() }
+                    let diff_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(diff_col) })
+                    v.text("d", t(lang, "对比 ${base_k}: ${sign}${fmt_f64_1dp(diff)}%", "vs ${base_k}: ${sign}${fmt_f64_1dp(diff)}%"), diff_st)
+                }
+            }
+            allowance_trend_chart(mut v, "trend_chart", trend_w, 58.0, closed_vals.view_of(), active_val)
+            if axis_dates.len() > 0u64 {
+                let axis_cols: Vec<ui.GridTrack> = []
+                for _ in 0u64..axis_dates.len() {
+                    axis_cols.push(.Fr { n: 1.0 })
+                }
+                let xs_val_act_st = v.style(ui.Style { font: font_mono_xs_center(), color: .Some(c_pulse()) })
+                let xs_val_hi_st = v.style(ui.Style { font: font_mono_xs_center(), color: .Some(c_text()) })
+                let xs_val_lo_st = v.style(ui.Style { font: font_mono_xs_center(), color: .Some(c_quiet()) })
+                let xs_dt_act_st = v.style(ui.Style { font: font_mono_xs_center(), color: .Some(c_accent_soft()) })
+                let xs_dt_st = v.style(ui.Style { font: font_mono_xs_center(), color: .Some(c_faint()) })
+                v.grid("trend_axis", ui.Box { w: .Fixed(trend_w), gap: 0.0 }, axis_cols.view_of()) { mut v =>
+                    for ai in 0u64..axis_dates.len() {
+                        let is_act = axis_is_active[ai]
+                        let val_st = if is_act {
+                            xs_val_act_st
+                        } else if axis_vals[ai] >= 100.0 {
+                            xs_val_hi_st
+                        } else {
+                            xs_val_lo_st
+                        }
+                        let dt_st = if is_act { xs_dt_act_st } else { xs_dt_st }
+                        v.col("ax_${ai}", ui.Box { gap: 1.0, align: .Center }) { mut v =>
+                            v.text("v", axis_est_lbls[ai], val_st)
+                            v.text("d", axis_dates[ai], dt_st)
+                        }
+                    }
+                }
+            } else {
+                let empty_note_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(c_faint()) })
+                v.text("empty_note", t(lang, "暂无有效周期样本 · 净消耗达 30% 后自动学习", "No valid cycle samples · auto-learns at ≥30% net usage"), empty_note_st)
+            }
+        }
+
+        // High-granularity Cycle Breakdown Table (up to 6 most recent cycles, newest first)
+        if est.points.len() > 0u64 {
+            let tbl_cols: [ui.GridTrack; 5] = [
+                .Fr { n: 0.9 },
+                .Fr { n: 0.85 },
+                .Fr { n: 1.05 },
+                .Fr { n: 1.1 },
+                .Fr { n: 1.0 },
+            ]
+            let tbl_hdr_st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 1.0) })
+            v.col("cycle_tbl", ui.Box { gap: 2.0, style: well_st }) { mut v =>
+                v.grid("tbl_hdr", ui.Box { gap: 4.0, style: tbl_hdr_st }, tbl_cols) { mut v =>
+                    v.text("h0", t(lang, "起始日", "Start"), faint_st)
+                    v.text("h1", t(lang, "净已用", "Net %"), faint_st)
+                    v.text("h2", t(lang, "已用 C", "Used C"), faint_st)
+                    v.text("h3", t(lang, "推算满额", "Est Full"), faint_st)
+                    v.text("h4", t(lang, "状态", "Status"), faint_st)
+                }
+                v.rect("tbl_div", ui.Box { h: .Fixed(1.0), style: div_st })
+                let total_pts = est.points.len()
+                let show_n: u64 = if total_pts > 6u64 { 6u64 } else { total_pts }
+                for ri in 0u64..show_n {
+                    let pt = est.points[total_pts - 1u64 - ri]
+                    let est_str = match pt.estimate_c {
+                        .Some(ec) => fmt_cpoints_compact(ec)
+                        .None => "—"
+                    }
+                    let status_txt = if pt.is_active {
+                        t(lang, "● 进行中", "● Active")
+                    } else if pt.exclude_reason.is_empty() {
+                        t(lang, "计入", "Counted")
+                    } else {
+                        pt.exclude_reason
+                    }
+                    let st_col = if pt.is_active {
+                        c_pulse()
+                    } else if pt.exclude_reason.is_empty() {
+                        c_ok()
+                    } else {
+                        c_quiet()
+                    }
+                    let st_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(st_col) })
+                    let row_st = v.style(style_cycle_row(pt.is_active))
+                    v.grid("tr_${ri}", ui.Box { gap: 4.0, style: row_st }, tbl_cols) { mut v =>
+                        v.text("c0", pt.date_label, mono_q_st)
+                        v.text("c1", fmt_pct_1dp(pt.net_pct), mono_q_st)
+                        v.text("c2", fmt_cpoints_compact(pt.used_c), mono_sm_st)
+                        v.text("c3", est_str, mono_sm_st)
+                        v.text("c4", status_txt, st_style)
+                    }
+                }
+            }
+        }
+
+        // Merged per-model C-point breakdown (7d window)
+        if s.snap.codex_7d.models.len() > 0u64 {
+            v.rect("div_models", ui.Box { h: .Fixed(1.0), style: div_st })
+            v.text("models_hdr", t(lang, "本周期模型 C 点分布 (7d)", "Model C-Point Breakdown (7d)"), quiet_st)
+            let total_c = if s.snap.codex_7d.used_c > 0.0 { s.snap.codex_7d.used_c } else { 1.0 }
+            let cap_n: u64 = if s.snap.codex_7d.models.len() > 4u64 { 4u64 } else { s.snap.codex_7d.models.len() }
+
+            v.col("model_rows", ui.Box { gap: 5.0 }) { mut v =>
+                for i in 0u64..cap_n {
+                    let m = s.snap.codex_7d.models[i]
+                    let frac = ui.clamp01((m.used_c / total_c).to_f32())
+                    let bar_col = if i == 0u64 { c_crimson() } else if i == 1u64 { c_accent_soft() } else { c_link() }
+                    let cache_pct = if m.used_c > 0.0 { (m.cache_c * 100.0) / m.used_c } else { 0.0 }
+
+                    v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
+                        v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            let name_st = v.style(ui.Style { font: font_label(), color: .Some(c_text()) })
+                            let name = if m.display_name.is_empty() { m.model } else { m.display_name }
+                            v.text("name", name, name_st)
+                            if m.multiplier > 1u64 {
+                                draw_pill(mut v, "mult", "${m.multiplier}×", c_warn())
+                            }
+                            v.space()
+                            v.text("tok", fmt_tokens_compact(m.total_tokens), faint_st)
+                            v.text("cache", t(lang, "缓存 ${fmt_pct_int(cache_pct)}", "cache ${fmt_pct_int(cache_pct)}"), quiet_st)
+                            v.text("cval", "${fmt_cpoints_compact(m.used_c)} C", mono_sm_st)
+                        }
+                        draw_ratio_bar(mut v, "bar", frac, 5.0, bar_col)
+                    }
+                }
+            }
+        }
+
+        if s.snap.codex_7d.unknown_speed || est.unknown_speed {
+            v.text(
+                "speed_note",
+                t(
+                    lang,
+                    "注：部分历史轮次未记录速度档位（标准/极速），已按标准 1× 估算",
+                    "Note: some turns lack speed tier metadata; estimated at 1×",
+                ),
+                faint_st,
+            )
+        }
+    }
+}
+
+priv fn draw_ring_center_usd<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    fill_pct: f64,
+    usd_str: str,
+    sub_lbl: str,
+    col: ui.Color,
+    pulse_anim: bool,
+) {
+    let val_pt: f32 = if usd_str.len() <= 5u64 { 19.5 } else { 16.0 }
+    let val_st = v.style(ui.Style { font: ui.Font.aligned(val_pt, ui.FACE_TABULAR_MONO, .Center), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        vitality_ring(mut v, "ring", size, fill_pct, -1.0, col, pulse_anim)
+        v.col("center_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("center_readout", ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+                v.text("usd", usd_str, val_st)
+                v.text("sub", sub_lbl, quiet_st)
+            }
+        }
+    }
+}
+
+priv fn draw_claude_live_ring_card(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    title: str,
+    win: app.state.ClaudeWindowView,
+    forecast: core.forecast.Forecast,
+    loc: app.state.ClaudeLocalWindowView,
+    has_local: bool,
+    lang: app.state.Lang,
+) {
+    let rem_pct = remaining_pct_f64(win.used_pct)
+    let col = vitality_color(rem_pct)
+    let head_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_md_st = v.style(ui.Style { font: font_mono_md(), color: .Some(c_text()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
+    let accent_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(col) })
+    let pcol = pace_color(win.used_pct, win.elapsed_pct)
+    let pace_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(pcol) })
+
+    if !win.active {
+        v.col(key, ui.Box { w: .Fill, gap: 7.0, style: v.style(style_hero_card(col)) }) { mut v =>
+            v.text("lbl", title, head_st)
+            v.text("none", t(lang, "暂无官方数据", "No quota data"), quiet_st)
+        }
+        return
+    }
+    let full = match forecast.full_usd { .Some(x) => fmt_usd_compact(x), .None => "--" }
+    let left = match forecast.left_usd { .Some(x) => fmt_usd_compact(x), .None => "--" }
+    let eta = if forecast.exhausted { t(lang, "已耗尽", "Depleted") }
+        else if forecast.resets_first { t(lang, "先重置", "Resets first") }
+        else if forecast.depletion_ms is .Some(ms) { fmt_duration_ms(ms, is_zh(lang)) }
+        else { t(lang, "样本不足", "No estimate") }
+    let usd_txt = if has_local { fmt_usd(loc.cost_usd) } else { "--" }
+    let tok_cache = if has_local {
+        "${fmt_tokens_compact(loc.total_tokens)} · ${fmt_pct_int(loc.cache_hit_pct)}"
+    } else {
+        "--"
+    }
+
+    v.col(key, ui.Box { w: .Fill, gap: 7.0, style: v.style(style_hero_card(col)) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("lbl", title, head_st)
+            v.space()
+            draw_pill(mut v, "lvl", label_alert(lang, win.alert), color_alert(win.alert))
+        }
+        v.row("ring_wrap", ui.Box { justify: .Center, align: .Center }) { mut v =>
+            draw_ring_center_pct(mut v, "ring_st", 92.0, rem_pct, win.elapsed_pct, col, false, lang)
+        }
+        v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
+            v.row("r_usd", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "滚动估值", "Rolling USD"), quiet_st)
+                v.space()
+                v.text("v", usd_txt, mono_md_st)
+            }
+            v.row("r_tok", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "Token / 缓存", "Tok / Cache"), quiet_st)
+                v.space()
+                v.text("v", tok_cache, mono_sm_st)
+            }
+            v.row("r_pace", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "进度 / 消耗", "Time / Burn"), quiet_st)
+                v.space()
+                v.text("v", if win.resets_at_ms > 0 { "${fmt_pct_int(win.elapsed_pct)} · ${fmt_pct_int(win.used_pct)}" } else { "-- · ${fmt_pct_int(win.used_pct)}" }, pace_st)
+            }
+            v.row("capacity", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "估算满额", "Est. full"), quiet_st)
+                v.space()
+                v.text("v", full, mono_sm_st)
+            }
+            v.row("left", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "估算剩余", "Est. left"), quiet_st)
+                v.space()
+                v.text("v", left, mono_sm_st)
+            }
+            v.row("eta", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "预计耗尽", "Time left"), quiet_st)
+                v.space()
+                v.text("v", eta, accent_sm_st)
+            }
+            v.row("r_rst", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "重置倒计时", "Resets in"), quiet_st)
+                v.space()
+                v.text("v", if win.resets_at_ms > 0 { fmt_duration_ms(win.remaining_ms, is_zh(lang)) } else { "--" }, accent_sm_st)
+            }
+        }
+    }
+}
+
+priv fn draw_claude_local_ring_card(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    title: str,
+    sub_lbl: str,
+    loc: app.state.ClaudeLocalWindowView,
+    lang: app.state.Lang,
+) {
+    let col = c_crimson()
+    let head_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_md_st = v.style(ui.Style { font: font_mono_md(), color: .Some(c_text()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
+    let accent_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_accent_soft()) })
+
+    v.col(key, ui.Box { w: .Fill, gap: 7.0, style: v.style(style_hero_card(col)) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("lbl", title, head_st)
+            v.space()
+            draw_pill(mut v, "tag", t(lang, "本地统计", "Local"), c_link())
+        }
+        v.row("ring_wrap", ui.Box { justify: .Center, align: .Center }) { mut v =>
+            draw_ring_center_usd(
+                mut v,
+                "ring_usd",
+                92.0,
+                100.0,
+                fmt_usd_compact(loc.cost_usd),
+                sub_lbl,
+                col.with_alpha(0.75),
+                false,
+            )
+        }
+        v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
+            v.row("r_usd", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "精确估值", "API Est."), quiet_st)
+                v.space()
+                v.text("v", fmt_usd(loc.cost_usd), mono_md_st)
+            }
+            v.row("r_tok", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "Token 总量", "Tokens"), quiet_st)
+                v.space()
+                v.text("v", "${fmt_tokens_compact(loc.total_tokens)} tok", mono_sm_st)
+            }
+            v.row("r_cache", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "缓存命中", "Cache Hit"), quiet_st)
+                v.space()
+                v.text("v", fmt_pct_int(loc.cache_hit_pct), accent_sm_st)
+            }
+            v.row("r_req", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "请求次数", "Requests"), quiet_st)
+                v.space()
+                v.text("v", "${loc.request_count} req", mono_sm_st)
+            }
+        }
+    }
+}
+
+priv fn draw_claude_meter_row(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    title: str,
+    win: app.state.ClaudeWindowView,
+    lang: app.state.Lang,
+) {
+    let rem = remaining_pct_f64(win.used_pct)
+    let col = vitality_color(rem)
+    let lbl_st = v.style(ui.Style { font: font_label(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(col) })
+    let frac = ui.clamp01((rem / 100.0).to_f32())
+
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.row("row_top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("lbl", title, lbl_st)
+            if win.is_model_scoped {
+                draw_pill(mut v, "scope", t(lang, "专属模型", "Model"), c_link())
+            }
+            v.space()
+            v.text("rem_txt", t(lang, "剩 ${fmt_pct_int(rem)}", "${fmt_pct_int(rem)} left"), mono_st)
+            v.text("sep", "·", quiet_st)
+            v.text("rst", fmt_duration_ms(win.remaining_ms, is_zh(lang)), quiet_st)
+        }
+        draw_ratio_bar(mut v, "meter", frac, 5.0, col)
+    }
+}
+
+priv fn draw_claude_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
+    let lang = s.snap.config.lang
+    let card_st = v.style(style_card())
+    let well_st = v.style(style_sunken_well())
+    let sec_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
+    let div_st = v.style(style_divider())
+    let official_ok = s.snap.claude_5h.active || s.snap.claude_7d.active
+    let layout_rev: u64 = s.snap_rev ^ (vw.to_u64() * 1_140_071_481u64)
+    let dual_cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+
+    v.col_rev("claude_card", layout_rev, ui.Box { gap: 7.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", "Claude Code", sec_st)
+            if !s.snap.claude_plan_display.is_empty() {
+                draw_pill(mut v, "plan", s.snap.claude_plan_display, c_accent_soft())
+            }
+            v.space()
+            draw_pill(mut v, "src", label_source(lang, s.snap.claude_source), color_source(s.snap.claude_source))
+        }
+
+        if official_ok {
+            v.grid("cl_primary", ui.Box { gap: 9.0 }, dual_cols) { mut v =>
+                draw_claude_live_ring_card(
+                    mut v,
+                    "cl_5h",
+                    t(lang, "Claude 5h 短期窗口", "Claude 5h Window"),
+                    s.snap.claude_5h,
+                    s.info.short,
+                    s.snap.claude_local.window_5h,
+                    s.snap.claude_local.has_data,
+                    lang,
+                )
+                draw_claude_live_ring_card(
+                    mut v,
+                    "cl_7d",
+                    t(lang, "Claude 7d 周期额度", "Claude 7d Cycle"),
+                    s.snap.claude_7d,
+                    s.info.week,
+                    s.snap.claude_local.window_7d,
+                    s.snap.claude_local.has_data,
+                    lang,
+                )
+            }
+            v.text("basis", t(lang, "按本机周期用量折算 API 费用，耗尽时间按官方周期平均速度估算。", "Local API cost estimate · ETA uses the cycle average."), quiet_st)
+        } else if s.snap.claude_local.has_data {
+            v.text("quota_missing", s.snap.claude_status_text, quiet_st)
+            v.grid("cl_local_grid", ui.Box { gap: 9.0 }, dual_cols) { mut v =>
+                draw_claude_local_ring_card(
+                    mut v,
+                    "cl_loc_5h",
+                    t(lang, "Claude 5h 本地消耗", "Claude 5h Local"),
+                    t(lang, "5h 估值", "5h USD"),
+                    s.snap.claude_local.window_5h,
+                    lang,
+                )
+                draw_claude_local_ring_card(
+                    mut v,
+                    "cl_loc_7d",
+                    t(lang, "Claude 7d 本地消耗", "Claude 7d Local"),
+                    t(lang, "7d 估值", "7d USD"),
+                    s.snap.claude_local.window_7d,
+                    lang,
+                )
+            }
+        } else {
+            v.text("cl_empty", s.snap.claude_status_text, quiet_st)
+        }
+
+        let w7 = s.snap.claude_local.window_7d
+        if s.snap.claude_local.has_data && w7.models.len() > 0u64 {
+            let top_n: u64 = if w7.models.len() > 2u64 { 2u64 } else { w7.models.len() }
+            let m_tot = if w7.cost_usd > 0.0 { w7.cost_usd } else { 1.0 }
+            v.col("cl_models_well", ui.Box { gap: 4.5, style: well_st }) { mut v =>
+                for i in 0u64..top_n {
+                    let m = w7.models[i]
+                    v.col_ix(i, ui.Box { gap: 2.5 }) { mut v =>
+                        v.row("rt", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("nm", m.display_name, quiet_st)
+                            v.space()
+                            v.text("tk", fmt_tokens_compact(m.total_tokens), quiet_st)
+                            v.text("cs", fmt_usd(m.cost_usd), mono_st)
+                        }
+                        draw_ratio_bar(mut v, "bar", (m.cost_usd / m_tot).to_f32(), 4.5, if i == 0u64 { c_crimson() } else { c_accent_soft() })
+                    }
+                }
+            }
+        }
+
+        if official_ok && s.snap.claude_scoped.len() > 0u64 {
+            for i in 0u64..s.snap.claude_scoped.len() {
+                let sw = s.snap.claude_scoped[i]
+                draw_claude_meter_row(mut v, "cl_sc_${i}", sw.label, sw, lang)
+            }
+        }
+
+        if s.snap.claude_extra.enabled {
+            v.rect("div_extra", ui.Box { h: .Fixed(1.0), style: div_st })
+            let ex = s.snap.claude_extra
+            v.col("extra_box", ui.Box { gap: 4.0 }) { mut v =>
+                v.row("ex_top", ui.Box { align: .Center }) { mut v =>
+                    v.text("lbl", t(lang, "Extra Usage 月度附加额度", "Extra Usage Monthly Cap"), quiet_st)
+                    v.space()
+                    v.text("val", "${fmt_usd(ex.used_credits)} / ${fmt_usd(ex.monthly_limit)}", mono_st)
+                }
+                draw_ratio_bar(mut v, "ex_bar", (ex.utilization_pct / 100.0).to_f32(), 5.0, c_warn())
+            }
+        }
+    }
+}
+
+priv fn draw_ag_ring_card(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    title: str,
+    row: app.state.AntigravityQuotaRow,
+    lang: app.state.Lang,
+    pulse_on: bool,
+) {
+    let col = vitality_color(row.remaining_pct)
+    let head_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let mono_md_st = v.style(ui.Style { font: font_mono_md(), color: .Some(c_text()) })
+    let mono_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
+    let accent_sm_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(col) })
+    let pcol = pace_color(row.used_pct, row.elapsed_pct)
+    let pace_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(pcol) })
+
+    let rem_usd_str = match row.remaining_usd {
+        .Some(rv) => "~${fmt_usd_compact(rv)}"
+        .None => t(lang, "校准中", "Learning")
+    }
+    let used_full_str = match (row.used_usd, row.est_full_usd) {
+        (.Some(u), .Some(f)) => "${fmt_usd_compact(u)} / ${fmt_usd_compact(f)}"
+        _ => "--"
+    }
+
+    v.col(key, ui.Box { w: .Fill, gap: 7.0, style: v.style(style_hero_card(col)) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("lbl", title, head_st)
+            v.space()
+            draw_pill(mut v, "lvl", label_alert(lang, row.alert), color_alert(row.alert))
+        }
+        v.row("ring_wrap", ui.Box { justify: .Center, align: .Center }) { mut v =>
+            draw_ring_center_pct(mut v, "ring_st", 92.0, row.remaining_pct, row.elapsed_pct, col, pulse_on, lang)
+        }
+        v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
+            v.row("r_rem", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "剩余估值", "Est. Left"), quiet_st)
+                v.space()
+                v.text("v", rem_usd_str, mono_md_st)
+            }
+            v.row("r_used", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "已用 / 满额", "Used / Full"), quiet_st)
+                v.space()
+                v.text("v", used_full_str, mono_sm_st)
+            }
+            v.row("r_pace", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "进度 / 消耗", "Time / Burn"), quiet_st)
+                v.space()
+                v.text("v", "${fmt_pct_int(row.elapsed_pct)} · ${fmt_pct_int(row.used_pct)}", pace_st)
+            }
+            v.row("r_rst", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "重置倒计时", "Resets in"), quiet_st)
+                v.space()
+                v.text("v", fmt_duration_ms(row.remaining_ms, is_zh(lang)), accent_sm_st)
+            }
+        }
+    }
+}
+
+priv fn draw_antigravity_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
+    let lang = s.snap.config.lang
+    let ag = s.snap.antigravity
+    let show_3p = s.snap.config.antigravity_show_third_party
+    let card_st = v.style(style_card())
+    let sec_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
+    let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let faint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_faint()) })
+    let div_st = v.style(style_divider())
+    let toggle_flag: u64 = if show_3p { 1u64 } else { 0u64 }
+    let layout_rev: u64 = s.snap_rev ^ (vw.to_u64() * 999_983u64) ^ (toggle_flag * 65537u64)
+    let pulse_on = s.active_pulse()
+    let dual_cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+
+    // Partition into primary Gemini buckets (5h left, 7d right) and optional 3P (Claude / GPT).
+    let gem_5h: Option<app.state.AntigravityQuotaRow> = .None
+    let gem_7d: Option<app.state.AntigravityQuotaRow> = .None
+    let tp_5h: Option<app.state.AntigravityQuotaRow> = .None
+    let tp_7d: Option<app.state.AntigravityQuotaRow> = .None
+    let has_any_3p = false
+    for row in ag.rows {
+        if row.is_third_party {
+            has_any_3p = true
+            if row.window_label == "5h" && tp_5h.is_none() { tp_5h = .Some(row.clone()) }
+            else if row.window_label == "7d" && tp_7d.is_none() { tp_7d = .Some(row.clone()) }
+        } else {
+            if row.window_label == "5h" && gem_5h.is_none() { gem_5h = .Some(row.clone()) }
+            else if row.window_label == "7d" && gem_7d.is_none() { gem_7d = .Some(row.clone()) }
+        }
+    }
+
+    v.col_rev("ag_card", layout_rev, ui.Box { gap: 7.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", "Antigravity", sec_st)
+            if !ag.plan_name.is_empty() {
+                if ag.plan_name.starts_with("Ultra") {
+                    draw_crimson_stamp(mut v, "plan", ag.plan_name)
+                } else {
+                    draw_pill(mut v, "plan", ag.plan_name, c_link())
+                }
+            }
+            if !ag.account_label.is_empty() {
+                v.text("acct", ag.account_label, faint_st)
+            }
+            v.space()
+            if has_any_3p {
+                let tog_lbl = if show_3p {
+                    t(lang, "含 3P", "3P On")
+                } else {
+                    t(lang, "仅 Gemini", "Gemini Only")
+                }
+                v.button_styled("btn_ag_3p", tog_lbl, v.style(style_ghost_btn(show_3p)), .ToggleAgThirdParty)
+            }
+            let (pill_txt, pill_col) = match ag.source_kind {
+                .LocalBridge => (t(lang, "账号 · RPC", "Account · RPC"), c_ok())
+                .Cached => (t(lang, "账号缓存", "Account Cache"), c_link())
+                _ => (t(lang, "离线", "Offline"), c_quiet())
+            }
+            draw_pill(mut v, "ag_st", pill_txt, pill_col)
+        }
+
+        if ag.connected && (gem_5h.is_some() || gem_7d.is_some()) {
+            match (gem_5h, gem_7d) {
+                (.Some(r5), .Some(r7)) => {
+                    v.grid("ag_gem_grid", ui.Box { gap: 9.0 }, dual_cols) { mut v =>
+                        draw_ag_ring_card(mut v, "ag_g5", t(lang, "Gemini 5h 短期窗口", "Gemini 5h Window"), r5, lang, pulse_on)
+                        draw_ag_ring_card(mut v, "ag_g7", t(lang, "Gemini 7d 周期额度", "Gemini 7d Cycle"), r7, lang, pulse_on)
+                    }
+                }
+                (.Some(r5), .None) => {
+                    draw_ag_ring_card(mut v, "ag_g5", t(lang, "Gemini 5h 短期窗口", "Gemini 5h Window"), r5, lang, pulse_on)
+                }
+                (.None, .Some(r7)) => {
+                    draw_ag_ring_card(mut v, "ag_g7", t(lang, "Gemini 7d 周期额度", "Gemini 7d Cycle"), r7, lang, pulse_on)
+                }
+                _ => {}
+            }
+
+            if show_3p && (tp_5h.is_some() || tp_7d.is_some()) {
+                v.rect("div_3p", ui.Box { h: .Fixed(1.0), style: div_st })
+                v.text("hdr_3p", t(lang, "第三方模型配额 (Claude / GPT)", "3rd-Party Quota (Claude / GPT)"), quiet_st)
+                match (tp_5h, tp_7d) {
+                    (.Some(p5), .Some(p7)) => {
+                        v.grid("ag_3p_grid", ui.Box { gap: 9.0 }, dual_cols) { mut v =>
+                            draw_ag_ring_card(mut v, "ag_p5", t(lang, "Claude/GPT 5h", "Claude/GPT 5h"), p5, lang, false)
+                            draw_ag_ring_card(mut v, "ag_p7", t(lang, "Claude/GPT 7d", "Claude/GPT 7d"), p7, lang, false)
+                        }
+                    }
+                    (.Some(p5), .None) => {
+                        draw_ag_ring_card(mut v, "ag_p5", t(lang, "Claude/GPT 5h", "Claude/GPT 5h"), p5, lang, false)
+                    }
+                    (.None, .Some(p7)) => {
+                        draw_ag_ring_card(mut v, "ag_p7", t(lang, "Claude/GPT 7d", "Claude/GPT 7d"), p7, lang, false)
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            v.text(
+                "ag_empty",
+                t(
+                    lang,
+                    "未检测到 Antigravity 账号快照或本机 RPC 服务",
+                    "No Antigravity account snapshot or local RPC detected",
+                ),
+                quiet_st,
+            )
+        }
+    }
+}
+
+priv fn draw_footer(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let faint_st = v.style(ui.Style { font: font_caption(), color: .Some(c_faint()) })
+    let scan_txt = t(
+        lang,
+        "日志扫描 ${s.snap.last_scan_ms}ms (${s.snap.scan_files_cached}/${s.snap.scan_files_total} 缓存)",
+        "Scan ${s.snap.last_scan_ms}ms (${s.snap.scan_files_cached}/${s.snap.scan_files_total} cached)",
+    )
+    let proxy_txt = label_proxy_mode(lang, s.snap.config.proxy_mode)
+
+    v.row_rev("footer", s.snap_rev, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("scan", scan_txt, faint_st)
+        v.space()
+        v.text("proxy", proxy_txt, faint_st)
+    }
+}
+
+/// Top-level draw entrypoint for the Main Dashboard window (handles both Dashboard and Settings pages).
+pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
+    let vw = v.width()
+    let root_st = v.style(style_root())
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSettings)
+
+    v.col("root", ui.Box { h: .Fill, gap: 7.0, style: root_st }) { mut v =>
+        if s.scroll_until > 0 {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: s.scroll_thumb, pin_x: .End, radius: 2.5, fill: c_quiet().with_alpha(0.85)
+            })
+        }
+        draw_header(s, mut v)
+        let lang = s.snap.config.lang
+        let warning = v.style(ui.Style { font: font_caption(), color: .Some(c_warn()) })
+        if s.info.config_error {
+            v.text("config_error", t(lang, "设置保存失败，本次更改仅在当前进程生效。", "Settings not saved. Changes apply to this session only."), warning)
+        }
+        if s.info.ledger_error {
+            v.text("ledger_error", t(lang, "账本未保存，请检查磁盘空间和写入权限。", "Ledger not saved. Check disk space and permissions."), warning)
+        } else if s.info.compact {
+            v.text("compact", t(lang, "账本已精简，下次启动会重新扫描日志。", "Compact ledger saved. Logs will be rescanned on restart."), warning)
+        }
+        v.scroll("body_scroll", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
+            match s.page {
+                .Dashboard => {
+                    draw_codex_hero(s, mut v, vw)
+                    draw_account_learning_card(s, mut v, vw)
+                    draw_claude_card(s, mut v, vw)
+                    draw_antigravity_card(s, mut v, vw)
+                    draw_footer(s, mut v)
+                }
+                .Settings => {
+                    draw_settings_panel(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Read the actual viewport after routing. Only a changed offset starts a one-shot hide timer.
+pub fn update_scroll_thumb(mut s: UiState, scene: ui.Scene<UiMsg>, now: u64) -> bool {
+    let id = ui.key("root").child("body_scroll")
+    let offset = scene.scroll_of(id)
+    if offset == s.scroll_offset && s.scroll_until == 0 { return false }
+    let .Some(body) = scene.rect_of(id) else { return false }
+    let .Some(range) = scene.scroll_range(body.x + body.w * 0.5, body.y + body.h * 0.5) else { return false }
+    if range.most <= 0.0 || range.height <= 0.0 {
+        s.scroll_offset = 0.0
+        let visible = s.scroll_until > 0
+        s.scroll_until = 0
+        return visible
+    }
+    let h = std.num.min<f32>(range.height, std.num.max<f32>(28.0, range.height * range.height / (range.height + range.most)))
+    let y = body.y + (range.height - h) * std.num.clamp<f32>(offset / range.most, 0.0, 1.0)
+    if offset == s.scroll_offset && s.scroll_thumb.y == y && s.scroll_thumb.h == h { return false }
+    s.scroll_offset = offset
+    s.scroll_thumb = ui.Rect { x: -5.0, y, w: 5.0, h }
+    s.scroll_until = now + 900_000_000
+    true
+}

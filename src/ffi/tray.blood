@@ -1,0 +1,62 @@
+/// Windows system tray (`Shell_NotifyIconW`) FFI wrapper with procedural crimson blood-drop icon.
+namespace hemoquota.ffi
+
+@derive(Copy, Eq)
+pub enum TrayAction {
+    None
+    ToggleDashboard
+    ToggleHud
+    Refresh
+    Quit
+}
+
+pub extern service TraySys {
+    priv fn init(tooltip: [u8], wake_hwnd: u64) -> i32 = "hq_tray_init"
+    priv fn set_tooltip(tooltip: [u8]) -> i32 = "hq_tray_set_tooltip"
+    priv fn set_vitality(pct_remaining: u32) -> i32 = "hq_tray_set_vitality"
+    priv fn set_menu(english: u32, dashboard: u32, hud: u32) = "hq_tray_set_menu"
+    priv fn poll_action() -> u32 = "hq_tray_poll_action"
+    priv fn shutdown() = "hq_tray_shutdown"
+}
+
+pub fn tray_init(tooltip: str, wake_hwnd: u64) -> bool needs { TraySys } {
+    TraySys.init(tooltip, wake_hwnd) == 0i32
+}
+
+pub fn tray_set_tooltip(tooltip: str) needs { TraySys } {
+    let _ = TraySys.set_tooltip(tooltip)
+}
+
+pub fn tray_set_vitality(pct_remaining: u32) needs { TraySys } {
+    let _ = TraySys.set_vitality(pct_remaining)
+}
+
+pub fn tray_poll_action() -> TrayAction needs { TraySys } {
+    let code: u32 = TraySys.poll_action()
+    if code == 1u32 {
+        .ToggleDashboard
+    } else if code == 2u32 {
+        .ToggleHud
+    } else if code == 3u32 {
+        .Refresh
+    } else if code == 4u32 {
+        .Quit
+    } else {
+        .None
+    }
+}
+
+pub fn tray_shutdown() needs { TraySys } {
+    TraySys.shutdown()
+}
+
+/// Posts to an immutable UI thread ID initialized before the worker is forked.
+pub shareable extern service UiWake {
+    priv fn wake() = "hq_wake_ui"
+}
+
+pub fn wake_ui() needs { UiWake } { UiWake.wake() }
+
+pub fn tray_set_menu(english: bool, dashboard: bool, hud: bool) needs { TraySys } {
+    TraySys.set_menu(if english { 1u32 } else { 0u32 }, if dashboard { 1u32 } else { 0u32 }, if hud { 1u32 } else { 0u32 })
+}

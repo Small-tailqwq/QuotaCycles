@@ -1,0 +1,61 @@
+namespace core.forecast
+
+/// Values are local API-price equivalents, never an official subscription price.
+@derive(Copy, Eq, Default)
+pub struct Forecast {
+    pub full_usd: Option<f64> = .None
+    pub left_usd: Option<f64> = .None
+    pub depletion_ms: Option<i64> = .None
+    pub resets_first: bool = false
+    pub exhausted: bool = false
+}
+
+@derive(Copy, Eq, Default)
+pub struct Period {
+    pub captured_ms: i64 = 0
+    pub reset_ms: i64 = 0
+    pub duration_ms: i64 = 0
+}
+
+pub fn Period.contains(p: Period, ts: i64) -> bool {
+    p.reset_ms > p.captured_ms && p.reset_ms > p.duration_ms && ts <= p.captured_ms && ts >= p.reset_ms - p.duration_ms
+}
+
+/// Project the official clock from the observation, never from a later cache read.
+pub fn project(p: Period, now_ms: i64, used: f64, cost: f64) -> Forecast {
+    let out = Forecast {}
+    if !p.contains(p.captured_ms) || now_ms >= p.reset_ms || p.captured_ms > now_ms ||
+        !std.f64.is_finite(used) || used <= 0.0 || used > 100.0 { return out }
+    let elapsed = p.captured_ms - (p.reset_ms - p.duration_ms)
+    if used >= 5.0 && cost > 0.0 && std.f64.is_finite(cost) {
+        let full = cost * 100.0 / used
+        if std.f64.is_finite(full) && full < 1.0e12 {
+            out.full_usd = .Some(full)
+            out.left_usd = .Some(full - cost)
+        }
+    }
+    if used == 100.0 {
+        out.exhausted = true
+    } else if used >= 5.0 && elapsed >= 300_000 {
+        let span = (elapsed.to_f64() * (100.0 - used) / used).to_i64()
+        if span >= p.reset_ms - p.captured_ms {
+            out.resets_first = true
+        } else if span > now_ms - p.captured_ms {
+            out.depletion_ms = .Some(span - (now_ms - p.captured_ms))
+        }
+    }
+    out
+}
+
+test "Claude: aligned cost and depletion use the captured clock and respect reset" {
+    let p = Period { captured_ms: 21_600_000, reset_ms: 36_000_000, duration_ms: 18_000_000 }
+    assert !p.contains(17_999_999) && p.contains(18_000_000) && !p.contains(21_600_001)
+    let f = project(p, 21_660_000, 40.0, 8.0)
+    assert f.full_usd == .Some(20.0) && f.left_usd == .Some(12.0)
+    assert f.depletion_ms == .Some(5_340_000)
+    assert project(p, 21_600_000, 10.0, 0.0).resets_first
+    assert project(p, 21_600_000, 100.0, 8.0).exhausted
+    assert project(p, 21_600_000, 4.0, 1.0) == Forecast {}
+    assert project(p, 36_000_000, 40.0, 8.0) == Forecast {}
+    assert project(p, 21_600_000, 40.0, 0.0).full_usd.is_none()
+}

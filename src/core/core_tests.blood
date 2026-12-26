@@ -1,0 +1,312 @@
+namespace core.tests
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+test "credits: all 12 models lookup and exact Standard math" {
+    let models: [str; 12] = [
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+        "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+        "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.3-codex",
+    ]
+    for m in models {
+        assert core.credits.lookup_credit_rate(m).is_some()
+    }
+    assert core.credits.lookup_credit_rate("unknown-model").is_none()
+
+    // 1M input + 2M cached + 0.5M output on gpt-6.3-astra: 200 + 20 + 500 = 720 C
+    let row: core.types.CycleModel = core.types.CycleModel {
+        model: "GPT-6.3-Astra ",
+        speed: .Standard,
+        business: false,
+        has_counts: true,
+        input: 1_000_000,
+        cached: 2_000_000,
+        output: 500_000,
+        tokens: 3_500_000,
+        cost_usd: 28.8,
+    }
+    let .Some(res) = core.credits.model_credits(row) else { assert false; return }
+    assert res.multiplier == 1
+    assert approx_eq(res.used, 720.0, 1e-9)
+    assert approx_eq(res.cache, 20.0, 1e-9)
+}
+
+test "credits: Fast 2x vs business 1x and Ultrafast 6x/8x/null rules" {
+    let base: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-6.2-astra",
+        speed: .Fast,
+        business: false,
+        has_counts: true,
+        input: 1_000_000,
+        cached: 0,
+        output: 0,
+        tokens: 1_000_000,
+        cost_usd: 8.0,
+    }
+    let .Some(fast_personal) = core.credits.model_credits(base) else { assert false; return }
+    assert fast_personal.multiplier == 2
+    assert approx_eq(fast_personal.used, 400.0, 1e-9)
+
+    let fast_biz: core.types.CycleModel = core.types.CycleModel { business: true, ..base.clone() }
+    let .Some(fast_b) = core.credits.model_credits(fast_biz) else { assert false; return }
+    assert fast_b.multiplier == 1
+    assert approx_eq(fast_b.used, 200.0, 1e-9)
+
+    // Ultrafast: gpt-6.2-astra -> 6x, gpt-6-astra -> 8x, gpt-6.3-astra -> None, business -> None
+    let uf6: core.types.CycleModel = core.types.CycleModel { speed: .Ultrafast, ..base.clone() }
+    let .Some(r6) = core.credits.model_credits(uf6) else { assert false; return }
+    assert r6.multiplier == 6
+    assert approx_eq(r6.used, 1200.0, 1e-9)
+
+    let uf8: core.types.CycleModel = core.types.CycleModel { model: "gpt-6-astra", speed: .Ultrafast, ..base.clone() }
+    let .Some(r8) = core.credits.model_credits(uf8) else { assert false; return }
+    assert r8.multiplier == 8
+    assert approx_eq(r8.used, 2000.0, 1e-9)
+
+    let uf_biz: core.types.CycleModel = core.types.CycleModel { speed: .Ultrafast, business: true, ..base.clone() }
+    assert core.credits.model_credits(uf_biz).is_none()
+
+    let uf_unsupported: core.types.CycleModel = core.types.CycleModel { model: "gpt-6.3-astra", speed: .Ultrafast, ..base }
+    assert core.credits.model_credits(uf_unsupported).is_none()
+}
+
+test "credits: autoreview exemption sets approximate=true while unknown model blocks full" {
+    assert core.credits.is_autoreview_model("codex-auto-review")
+    assert core.credits.is_autoreview_model("AutoReview")
+    assert core.credits.is_autoreview_model("gpt-6.3-autoreview")
+    assert !core.credits.is_autoreview_model("gpt--bad")
+    assert !core.credits.is_autoreview_model("gpt-6.3-astra")
+
+    let astra: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-6.3-astra",
+        speed: .Standard,
+        has_counts: true,
+        input: 1_000_000,
+        cached: 1_000_000,
+        output: 1_000_000,
+        tokens: 3_000_000,
+        cost_usd: 48.4,
+    }
+    let autorev: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-6.3-autoreview",
+        speed: .Standard,
+        has_counts: true,
+        input: 100_000,
+        cached: 0,
+        output: 50_000,
+        tokens: 150_000,
+        cost_usd: 1.0,
+    }
+    let rows_ar: Vec<core.types.CycleModel> = [astra.clone(), autorev]
+    let .Some(sum_ar) = core.credits.credit_summary(rows_ar.view_of(), 20.0, true) else { assert false; return }
+    assert !sum_ar.blocked
+    assert sum_ar.approximate
+    // used = 200 + 10 + 1000 = 1210; full = 1210 * 100 / 20 = 6050
+    let .Some(f_ar) = sum_ar.full else { assert false; return }
+    assert approx_eq(f_ar, 6050.0, 1e-6)
+
+    // Non-autoreview unpriced model blocks extrapolation.
+    let mystery: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-99-secret",
+        speed: .Standard,
+        has_counts: true,
+        input: 100_000,
+        cached: 0,
+        output: 50_000,
+        tokens: 150_000,
+        cost_usd: 1.0,
+    }
+    let rows_blk: Vec<core.types.CycleModel> = [astra, mystery]
+    let .Some(sum_blk) = core.credits.credit_summary(rows_blk.view_of(), 20.0, true) else { assert false; return }
+    assert sum_blk.blocked
+    assert sum_blk.full.is_none()
+    assert !sum_blk.approximate
+}
+
+test "skydive: weekly minutes, interval merge 60s gap, and net pct" {
+    assert core.skydive.weekly_minutes("Pro Lite") == .Some(300)
+    assert core.skydive.weekly_minutes("pro-100") == .Some(300)
+    assert core.skydive.weekly_minutes("Pro $200") == .Some(600)
+    assert core.skydive.weekly_minutes("pro500") == .Some(1500)
+    assert core.skydive.weekly_minutes("plus").is_none()
+
+    let pts: Vec<i64> = [1_000_000, 1_045_000, 1_090_000, 2_000_000]
+    let spans: Vec<core.types.TimeInterval> = core.skydive.merge_activity([], pts.view_of())
+    assert spans.len() == 2
+    assert spans[0].start_ms == 1_000_000 && spans[0].end_ms == 1_090_000
+    assert spans[1].start_ms == 2_000_000 && spans[1].end_ms == 2_000_000
+
+    // 90 seconds on Pro 100 (300 min = 18,000 s) -> 0.5%
+    let sky: core.types.SkyUsage = core.skydive.measure_sky(spans.view_of(), 900_000, 2_500_000, "pro100", .Ok)
+    assert sky.covered
+    assert approx_eq(sky.seconds, 90.0, 1e-9)
+    let .Some(sh) = sky.share else { assert false; return }
+    assert approx_eq(sh, 0.5, 1e-9)
+    assert approx_eq(core.skydive.adjusted_pct(43.0, .Some(sky)), 42.5, 1e-9)
+}
+
+test "accounting v4: delta, offset alignment, fork inheritance, and counter reset segment bump" {
+    let st: core.accounting.CodexAccountingState = core.accounting.new_accounting_state(0)
+    let ids: Map<str, str> = Map.new()
+
+    // Forked session ignores inherited prefix before created_ms.
+    let _ = core.accounting.codex_usage_decision(
+        mut st,
+        .SessionMeta { id: "s1", created_ms: 10_000, forked: true, model_provider: "openai" },
+        "codex:s1",
+        "",
+        ids,
+    )
+    let _ = core.accounting.codex_usage_decision(
+        mut st,
+        .TaskStarted { turn_id: "t0", started_ms: .Some(5_000) },
+        "codex:s1",
+        "",
+        ids,
+    )
+    let inh: Option<core.accounting.CodexUsageDecision> = core.accounting.codex_usage_decision(
+        mut st,
+        .TokenUsageRecord {
+            timestamp_raw: "2026-12-01T00:00:05Z",
+            timestamp_ms: 5_000,
+            thread_id: "parent",
+            turn_id: "t0",
+            response_id: "r0",
+            usage: .Some(core.types.TokenVector.clamped(100, 50, 20, 5)),
+            thread_total: .Some(core.types.TokenVector.clamped(1000, 500, 200, 50)),
+            turn_total: .Some(core.types.TokenVector.clamped(100, 50, 20, 5)),
+        },
+        "codex:s1",
+        "p0",
+        ids,
+    )
+    assert inh.is_none()
+    assert st.inherited
+
+    // New child execution after created_ms ends inheritance and bills exact delta.
+    let d1_opt: Option<core.accounting.CodexUsageDecision> = core.accounting.codex_usage_decision(
+        mut st,
+        .TokenUsageRecord {
+            timestamp_raw: "2026-12-01T00:00:15Z",
+            timestamp_ms: 15_000,
+            thread_id: "s1",
+            turn_id: "t1",
+            response_id: "r1",
+            usage: .Some(core.types.TokenVector.clamped(300, 200, 80, 30)),
+            thread_total: .Some(core.types.TokenVector.clamped(1300, 700, 280, 80)),
+            turn_total: .Some(core.types.TokenVector.clamped(300, 200, 80, 30)),
+        },
+        "codex:s1",
+        "p1",
+        ids,
+    )
+    let .Some(d1) = d1_opt else { assert false; return }
+    assert d1.kind == .Usage
+    assert d1.usage.input == 300 && d1.usage.cached == 200 && d1.usage.output == 80 && d1.usage.reasoning == 30
+    assert !st.inherited
+
+    // Counter reset (negative delta) bumps segment and adopts `last` when response_id is present.
+    let d2_opt: Option<core.accounting.CodexUsageDecision> = core.accounting.codex_usage_decision(
+        mut st,
+        .TokenUsageRecord {
+            timestamp_raw: "2026-12-01T00:00:25Z",
+            timestamp_ms: 25_000,
+            thread_id: "s1",
+            turn_id: "t2",
+            response_id: "r2",
+            usage: .Some(core.types.TokenVector.clamped(120, 60, 40, 10)),
+            thread_total: .Some(core.types.TokenVector.clamped(120, 60, 40, 10)),
+            turn_total: .Some(core.types.TokenVector.clamped(120, 60, 40, 10)),
+        },
+        "codex:s1",
+        "p2",
+        ids,
+    )
+    let .Some(d2) = d2_opt else { assert false; return }
+    assert st.segment == 1
+    assert d2.usage.input == 120 && d2.usage.output == 40
+}
+
+test "property: C-point summary monotonicity and cache share bounds via std.Tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let inp: u64 = t.uint_span(1u64, 50_000_000u64)
+    let cached: u64 = t.uint_span(0u64, 50_000_000u64)
+    let out: u64 = t.uint_span(1u64, 20_000_000u64)
+    let pct_int: u64 = t.uint_span(5u64, 100u64)
+    let pct: f64 = pct_int.to_f64()
+
+    let m: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-6.3-astra",
+        speed: .Standard,
+        business: false,
+        has_counts: true,
+        input: inp,
+        cached,
+        output: out,
+        tokens: inp + cached + out,
+        cost_usd: 1.0,
+    }
+    let rows: Vec<core.types.CycleModel> = [m]
+    let .Some(s) = core.credits.credit_summary(rows.view_of(), pct, true) else {
+        assert false
+        return
+    }
+    assert s.used > 0.0
+    assert s.cache <= s.used + 1e-9
+    let .Some(sh) = s.share else { assert false; return }
+    assert sh >= 0.0 && sh <= 100.0001
+    let .Some(full) = s.full else { assert false; return }
+    assert full >= s.used - 1e-9
+    let .Some(rem) = s.remaining else { assert false; return }
+    assert rem >= 0.0
+    assert approx_eq(s.used + rem, full, 1e-6)
+}
+
+test "property: skydive merge_activity produces sorted disjoint spans separated by >60s" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.uint_span(1u64, 16u64)
+    let pts: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let off: u64 = t.uint_span(0u64, 600_000u64)
+        pts.push(1_797_000_000_000i64 + off.to_i64())
+    }
+    let spans: Vec<core.types.TimeInterval> = core.skydive.merge_activity([], pts.view_of())
+    assert !spans.is_empty()
+    for i in 0..spans.len() {
+        assert spans[i].start_ms <= spans[i].end_ms
+        if i > 0 {
+            assert spans[i].start_ms - spans[i - 1].end_ms > 60_000
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_credit_check(row: core.types.CycleModel) -> bool {
+    let rate_ok: bool = core.credits.lookup_credit_rate(row.model).is_some()
+    let ar_ok: bool = core.credits.is_autoreview_model("gpt-6.3-autoreview")
+    let biz_ok: bool = !core.types.is_business_plan("pro100")
+    let mc_ok: bool = match core.credits.model_credits(row) {
+        .Some(res) => res.used > 0.0 && res.multiplier == 2,
+        .None => false,
+    }
+    let adj: f64 = core.skydive.adjusted_pct(48.0, .None)
+    rate_ok && ar_ok && biz_ok && mc_ok && adj == 48.0
+}
+
+test "perf: hot C-point lookup, autoreview, and model_credits allocate zero heap" {
+    let row: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-6.3-astra",
+        speed: .Fast,
+        business: false,
+        has_counts: true,
+        input: 500_000,
+        cached: 1_000_000,
+        output: 250_000,
+        tokens: 1_750_000,
+        cost_usd: 15.0,
+    }
+    assert zero_alloc_hot_credit_check(row)
+}

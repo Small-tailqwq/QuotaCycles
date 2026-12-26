@@ -1,0 +1,395 @@
+/// Unit tests for auth/URL allowlist, JWT extraction, loopback proxy parsing, header formatting,
+/// Codex/Claude JSON parsing, stubbed HTTP client flows, and backoff scheduling.
+namespace hemoquota.net
+
+test "codex chatgpt_base_url allowlist and endpoint resolution" {
+    assert is_allowed_codex_base_url("https://chatgpt.com")
+    assert is_allowed_codex_base_url("https://chatgpt.com/backend-api")
+    assert is_allowed_codex_base_url("https://CHAT.OPENAI.COM/backend-api/")
+    assert is_allowed_codex_base_url("https://chatgpt.com:443/api/codex")
+
+    // Reject insecure, non-allowlisted, suffix-spoofed, userinfo, and custom ports
+    assert !is_allowed_codex_base_url("http://chatgpt.com/backend-api")
+    assert !is_allowed_codex_base_url("https://chatgpt.com.evil.example/backend-api")
+    assert !is_allowed_codex_base_url("https://evil.example/chatgpt.com")
+    assert !is_allowed_codex_base_url("https://user:pass@chatgpt.com/backend-api")
+    assert !is_allowed_codex_base_url("https://chatgpt.com:8443/backend-api")
+    assert !is_allowed_codex_base_url("https://127.0.0.1:7890/backend-api")
+
+    assert resolve_codex_usage_url("https://chatgpt.com") == "https://chatgpt.com/backend-api/wham/usage"
+    assert resolve_codex_usage_url("https://chatgpt.com/backend-api/") == "https://chatgpt.com/backend-api/wham/usage"
+    assert resolve_codex_usage_url("https://chat.openai.com/api/codex") == "https://chat.openai.com/api/codex/usage"
+    assert resolve_codex_reset_credits_url("https://chatgpt.com/backend-api") == "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+    assert resolve_codex_reset_credits_url("https://chat.openai.com/api/codex/usage") == "https://chat.openai.com/api/codex/rate-limit-reset-credits"
+}
+
+test "parse chatgpt_base_url from config.toml" {
+    let toml = """
+model = "gpt-6.3-astra"
+# chatgpt_base_url = "https://ignored.example"
+chatgpt_base_url = "https://chat.openai.com/backend-api" # trailing comment
+"""
+    assert parse_chatgpt_base_url_from_toml(toml) == .Some("https://chat.openai.com/backend-api")
+    assert parse_chatgpt_base_url_from_toml("model = \"gpt-6.3-astra\"\n") is .None
+}
+
+test "jwt base64url payload extraction for chatgpt_account_id" {
+    // Payload: {"https://api.openai.com/auth":{"chatgpt_account_id":"acct_pro100_xyz"}}
+    // base64url: eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF9wcm8xMDBfeHl6In19
+    let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF9wcm8xMDBfeHl6In19.sig"
+    assert extract_jwt_account_id(jwt) == .Some("acct_pro100_xyz")
+    assert extract_jwt_account_id("not-a-jwt") is .None
+
+    let auth_json = r#"{"tokens":{"access_token":"tok_abc","id_token":"eyJhbGciOiJSUzI1NiJ9.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF9wcm8xMDBfeHl6In19.sig"}}"#
+    let .Some(creds) = parse_codex_auth_json(auth_json, .None) else { assert false; return }
+    assert creds.access_token == "tok_abc"
+    assert creds.account_id == .Some("acct_pro100_xyz")
+    assert creds.custom_base_url_valid
+    assert creds.auth_identity_hash.len() == 16u64
+
+    // Invalid custom URL is flagged without throwing away credentials
+    let .Some(bad_creds) = parse_codex_auth_json(auth_json, .Some("https://evil.proxy/api")) else { assert false; return }
+    assert !bad_creds.custom_base_url_valid
+}
+
+test "winhttp C23 shim loopback proxy parser accepts only loopback 1..65535" {
+    provide { hemoquota.ffi.WinHttpSys } {
+        assert hemoquota.ffi.parse_loopback_proxy("127.0.0.1:7890") == .Some("127.0.0.1:7890")
+        assert hemoquota.ffi.parse_loopback_proxy("LOCALHOST:10808") == .Some("localhost:10808")
+        assert hemoquota.ffi.parse_loopback_proxy("[::1]:8080") == .Some("[::1]:8080")
+        assert hemoquota.ffi.parse_loopback_proxy("http=127.0.0.1:7890;https=127.0.0.1:7897") == .Some("127.0.0.1:7897")
+        assert hemoquota.ffi.parse_loopback_proxy("PROXY 127.0.0.1:7890; DIRECT") == .Some("127.0.0.1:7890")
+        assert hemoquota.ffi.parse_loopback_proxy("http://127.0.0.1:10809") == .Some("127.0.0.1:10809")
+
+        // Reject DIRECT, non-loopback LAN/WAN hosts, invalid ports
+        assert hemoquota.ffi.parse_loopback_proxy("DIRECT") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("10.0.0.1:7890") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("192.168.1.5:7890") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("proxy.corp.local:3128") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("127.0.0.1:0") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("127.0.0.1:70000") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("127.0.0.1") is .None
+        assert hemoquota.ffi.parse_loopback_proxy("::1:8080") is .None
+    }
+}
+
+test "codex and claude request header formatting" {
+    let h1 = format_codex_headers("tok123", .Some("acct_42"))
+    assert h1.contains("Authorization: Bearer tok123\r\n")
+    assert h1.contains("User-Agent: codex-cli\r\n")
+    assert h1.contains("ChatGPT-Account-Id: acct_42\r\n")
+
+    let h2 = format_codex_headers("tok123", .None)
+    assert !h2.contains("ChatGPT-Account-Id:")
+
+    let ch = format_claude_headers("sk-ant-oat01-xyz")
+    assert ch.contains("Authorization: Bearer sk-ant-oat01-xyz\r\n")
+    assert ch.contains("anthropic-beta: oauth-2025-04-20\r\n")
+    assert ch.contains("anthropic-version: 2023-06-01\r\n")
+}
+
+test "codex usage and reset credits json parsing" {
+    let body = r#"{
+        "plan_type": "prolite",
+        "rate_limit": {
+            "primary_window": { "used_percent": 22.5, "limit_window_seconds": 18000, "reset_at": 1766500000 },
+            "secondary_window": { "remaining_percent": 65.0, "window_minutes": 10080, "reset_at": 1767000000 }
+        },
+        "credits": { "has_credits": true, "unlimited": false, "balance": "15.0" }
+    }"#
+    let .Some(p) = parse_codex_usage_json(body, 1766490000000i64) else { assert false; return }
+    assert p.plan == "prolite"
+    assert p.windows.len() == 2u64
+    assert p.windows[0].duration_ms == CODEX_WINDOW_5H_MS
+    assert p.windows[0].used_pct == 22.5
+    assert p.windows[0].resets_at_ms == .Some(1766500000000i64)
+    assert p.windows[1].duration_ms == CODEX_WINDOW_7D_MS
+    assert p.windows[1].used_pct == 35.0
+    assert p.credits is .Some
+
+    let rc_body = r#"{"available_count": 2, "total_earned_count": 5, "credits": [{"status": "available", "expires_at_utc": "2026-12-31T00:00:00Z"}]}"#
+    let .Some(rc) = parse_codex_reset_credits_json(rc_body) else { assert false; return }
+    assert rc.available_count == 2u64
+    assert rc.total_earned_count == 5u64
+    assert rc.credits.len() == 1u64
+}
+
+test "iso8601 parser and claude oauth + live-session bridge parsing" {
+    assert parse_iso8601_utc_ms("1970-01-01T00:00:00Z") == .Some(0i64)
+    assert parse_iso8601_utc_ms("2026-12-24T08:00:00.500Z") == .Some(1798099200500i64)
+    assert parse_iso8601_utc_ms("2026-12-24T16:00:00+08:00") == .Some(1798099200000i64)
+    assert parse_iso8601_utc_ms("bad-date") is .None
+
+    let oauth_body = r#"{
+        "five_hour": { "utilization": 41.0, "resets_at": "2026-12-24T12:00:00Z" },
+        "seven_day": { "utilization": 63.5, "resets_at": "2026-12-30T00:00:00Z" },
+        "limits": [{ "kind": "weekly_scoped", "group": "weekly", "percent": 18.0, "resets_at": "2026-12-30T00:00:00Z", "scope": { "model": { "display_name": "Sonnet" } } }],
+        "extra_usage": { "is_enabled": true, "monthly_limit": 50.0, "used_credits": 12.5, "utilization": 25.0 }
+    }"#
+    let .Some(u) = parse_claude_oauth_usage_json(oauth_body, "Max 5x", 1798099200000i64) else { assert false; return }
+    assert u.plan_name == "Max 5x"
+    assert u.five_hour is .Some
+    assert u.seven_day is .Some
+    assert u.model_scoped.len() == 1u64
+    assert u.model_scoped[0].label == "Sonnet"
+    assert u.extra_usage is .Some
+
+    // Bridge fresh (< 5 min) vs stale (>= 5 min)
+    let now_ms: i64 = 1798099200000i64
+    let fresh_bridge = r#"{"capturedAt": 1798099100000, "planName": "Max 5x", "rateLimits": {"fiveHour": {"usedPct": 33.0, "resetsAtMs": 1798110000000}}}"#
+    assert parse_claude_live_session_json(fresh_bridge, now_ms) is .Some
+    let stale_bridge = r#"{"capturedAt": 1798098000000, "planName": "Max 5x", "rateLimits": {"fiveHour": {"usedPct": 33.0}}}"#
+    assert parse_claude_live_session_json(stale_bridge, now_ms) is .None
+}
+
+priv layer ProxyBlockedHttp: hemoquota.ffi.HttpClient {
+    fn get(
+        url: str,
+        headers_blob: str,
+        proxy_mode: u32,
+        timeout_ms: u32,
+        max_bytes: u64,
+    ) -> hemoquota.ffi.HttpResponse fails { hemoquota.ffi.HttpError } {
+        let _ = url
+        let _ = headers_blob
+        let _ = proxy_mode
+        let _ = timeout_ms
+        let _ = max_bytes
+        fail hemoquota.ffi.HttpError.ProxyRequired
+    }
+
+    fn probe_local_proxy(url: str) -> Option<str> {
+        let _ = url
+        .None
+    }
+
+    fn pid_is_alive(pid: u32) -> bool {
+        let _ = pid
+        false
+    }
+
+    fn post_local(
+        port: u32,
+        use_https: bool,
+        path: str,
+        csrf_token: str,
+        body: str,
+        timeout_ms: u32,
+        max_bytes: u64,
+    ) -> hemoquota.ffi.HttpResponse fails { hemoquota.ffi.HttpError } {
+        let _ = port
+        let _ = use_https
+        let _ = path
+        let _ = csrf_token
+        let _ = body
+        let _ = timeout_ms
+        let _ = max_bytes
+        fail hemoquota.ffi.HttpError.ConnectFailed { code: 0u32 }
+    }
+}
+
+test "fail-closed proxy required and claude bridge priority without network" {
+    provide { ProxyBlockedHttp } {
+        let creds = CodexCredentials {
+            access_token: "tok",
+            account_id: .None,
+            auth_identity_hash: "0123456789abcdef",
+            base_url: CODEX_DEFAULT_BASE_URL.clone(),
+            custom_base_url_valid: true,
+        }
+        let r = fetch_codex_usage(creds, hemoquota.ffi.HQ_PROXY_STRICT_LOCAL, 1000i64)
+        assert r.status == .ProxyRequired
+
+        // Fresh bridge succeeds even when HTTP is proxy-blocked
+        let now_ms: i64 = 1798099200000i64
+        let fresh_bridge = r#"{"capturedAt": 1798099100000, "planName": "Max", "rateLimits": {"fiveHour": {"usedPct": 25.0}}}"#
+        let cr = fetch_claude_usage(.None, .Some(fresh_bridge), .None, hemoquota.ffi.HQ_PROXY_STRICT_LOCAL, now_ms)
+        assert cr.status == .OkBridge
+        assert cr.usage is .Some
+
+        // Expired Claude credentials fail fast without dialing
+        let exp_creds = ClaudeCredentials {
+            access_token: "sk",
+            marker: "m1",
+            plan_name: "Pro",
+            expires_at_ms: .Some(now_ms - 1000i64),
+        }
+        let er = fetch_claude_usage(.Some(exp_creds), .None, .None, hemoquota.ffi.HQ_PROXY_STRICT_LOCAL, now_ms)
+        assert er.status == .CredentialsExpired
+    }
+}
+
+test "codex and claude poll scheduler backoff and credential pause rules" {
+    let cs = CodexPollSchedule {}
+    assert cs.can_auto_poll(100_000i64, .Some("m1"))
+    assert cs.can_manual_poll(100_000i64, .Some("m1"))
+
+    // Success -> 5m auto interval, 60s manual cooldown
+    cs.record_result(100_000i64, .Ok, 0i64, .Some("m1"))
+    assert !cs.can_auto_poll(100_000i64 + 299_000i64, .Some("m1"))
+    assert cs.can_auto_poll(100_000i64 + 300_000i64, .Some("m1"))
+    assert !cs.can_manual_poll(100_000i64 + 59_000i64, .Some("m1"))
+    assert cs.can_manual_poll(100_000i64 + 60_000i64, .Some("m1"))
+
+    // Failure backoff caps at 10m
+    cs.record_result(500_000i64, .Network, 0i64, .Some("m1"))
+    assert cs.next_allowed_ms == 500_000i64 + CODEX_MIN_INTERVAL_MS
+    cs.record_result(900_000i64, .Network, 0i64, .Some("m1"))
+    assert cs.next_allowed_ms == 900_000i64 + CODEX_MAX_BACKOFF_MS
+
+    // Claude auth 401 pauses until credential marker changes
+    let cl = ClaudePollSchedule {}
+    cl.record_result(1_000_000i64, .Unauthorized, 0i64, .Some("hash_a"))
+    assert !cl.can_poll(1_000_000i64 + CLAUDE_MAX_BACKOFF_MS * 10i64, .Some("hash_a"))
+    assert cl.can_poll(1_000_000i64 + 1_000i64, .Some("hash_b"))
+
+    // Claude 429 respects retry_after capped at 60m
+    cl.record_result(2_000_000i64, .RateLimited, 2_400_000i64, .Some("hash_b"))
+    assert cl.next_allowed_ms == 2_000_000i64 + 2_400_000i64
+}
+
+test "winsqlite_ro dynamic shim and stub handle missing db gracefully" {
+    provide { hemoquota.ffi.StubSqliteRo } {
+        let b = hemoquota.ffi.SqliteRo.poll_speed_tags("C:\\nonexistent\\logs_2.sqlite", 0i64, 32u32)
+        assert !b.available && b.rows.is_empty() && b.max_id == 0i64
+        let s = hemoquota.ffi.SqliteRo.read_skydive_timestamps("C:\\nonexistent\\primary.sqlite3", 0i64)
+        assert !s.available && s.timestamps_ms.is_empty()
+    }
+    provide { hemoquota.ffi.WinSqliteSys, hemoquota.ffi.WinSqliteRo } {
+        let b = hemoquota.ffi.SqliteRo.poll_speed_tags("C:\\nonexistent_hemoquota_path\\logs_2.sqlite", 42i64, 16u32)
+        assert b.rows.is_empty() && b.max_id == 42i64
+        let s = hemoquota.ffi.SqliteRo.read_skydive_timestamps("C:\\nonexistent_hemoquota_path\\primary.sqlite3", 0i64)
+        assert s.timestamps_ms.is_empty()
+    }
+}
+
+priv layer Wham404FallbackHttp: hemoquota.ffi.HttpClient {
+    fn get(
+        url: str,
+        headers_blob: str,
+        proxy_mode: u32,
+        timeout_ms: u32,
+        max_bytes: u64,
+    ) -> hemoquota.ffi.HttpResponse fails { hemoquota.ffi.HttpError } {
+        let _ = headers_blob
+        let _ = proxy_mode
+        let _ = timeout_ms
+        let _ = max_bytes
+        if url.ends_with("/backend-api/wham/usage") {
+            return hemoquota.ffi.HttpResponse { status: 404u32, body: "", retry_after_sec: 0u32 }
+        }
+        if url.ends_with("/api/codex/usage") {
+            return hemoquota.ffi.HttpResponse {
+                status: 200u32,
+                body: r#"{"plan_type":"pro100","rate_limit":{"primary_window":{"used_percent":18.0,"window_minutes":300,"reset_at":1766500000}}}"#,
+                retry_after_sec: 0u32,
+            }
+        }
+        hemoquota.ffi.HttpResponse { status: 500u32, body: "", retry_after_sec: 0u32 }
+    }
+
+    fn probe_local_proxy(url: str) -> Option<str> {
+        let _ = url
+        .None
+    }
+
+    fn pid_is_alive(pid: u32) -> bool {
+        let _ = pid
+        false
+    }
+
+    fn post_local(
+        port: u32,
+        use_https: bool,
+        path: str,
+        csrf_token: str,
+        body: str,
+        timeout_ms: u32,
+        max_bytes: u64,
+    ) -> hemoquota.ffi.HttpResponse fails { hemoquota.ffi.HttpError } {
+        let _ = port
+        let _ = use_https
+        let _ = path
+        let _ = csrf_token
+        let _ = body
+        let _ = timeout_ms
+        let _ = max_bytes
+        fail hemoquota.ffi.HttpError.ConnectFailed { code: 0u32 }
+    }
+}
+
+test "codex wham/usage 404 automatically falls back to /api/codex/usage" {
+    provide { Wham404FallbackHttp } {
+        let creds = CodexCredentials {
+            access_token: "tok",
+            account_id: .None,
+            auth_identity_hash: "0123456789abcdef",
+            base_url: CODEX_DEFAULT_BASE_URL.clone(),
+            custom_base_url_valid: true,
+        }
+        let r = fetch_codex_usage(creds, hemoquota.ffi.HQ_PROXY_STRICT_LOCAL, 1766490000000i64)
+        assert r.status == .Ok
+        let .Some(u) = r.usage else { assert false; return }
+        assert u.plan == "pro100" && u.windows.len() == 1u64 && u.windows[0].used_pct == 18.0
+    }
+}
+
+test "antigravity hub descriptor and quota summary / user status json parsing" {
+    let hub_raw = r#"{"pid":51804,"httpPort":56364,"httpsPort":0,"csrfToken":"tok_abc"}"#
+    let .Some(hub) = parse_antigravity_hub_json("hub_56364.json", hub_raw, 123i64) else { assert false; return }
+    assert hub.pid == 51804u32 && hub.http_port == 56364u32 && hub.https_port == 0u32
+    assert parse_antigravity_hub_json("hub_99999.json", hub_raw, 123i64) is .None
+
+    let sum_raw = r#"{"response":{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gem-5h","window":"5h","remainingFraction":0.75,"resetTime":"2026-12-24T12:00:00Z"}]}]}}"#
+    let buckets = parse_antigravity_quota_summary(sum_raw)
+    assert buckets.len() == 1u64
+    assert buckets[0].group_label == "Gemini"
+    assert buckets[0].window_label == "5h"
+    assert buckets[0].remaining_pct == 75.0
+    assert buckets[0].used_pct == 25.0
+
+    let us_raw = r#"{"userStatus":{"email":"alice@example.com","planStatus":{"planInfo":{"planName":"Pro"}},"cascadeModelConfigData":{"clientModelConfigs":[{"label":"Claude Opus","quotaInfo":{"remainingFraction":0.4,"resetTime":"2026-12-24T12:00:00Z"}}]}}}"#
+    let (plan, _, email, fb) = parse_antigravity_user_status_full(us_raw, 1798099200000i64)
+    assert plan == "Pro" && email == "al***@example.com" && fb.len() == 1u64 && fb[0].remaining_pct == 40.0
+}
+
+test "claude profile plan parses live Pro and Max tiers" {
+    let pro_raw = r#"{"oauthAccount":{"organizationType":"claude_pro","organizationRateLimitTier":"default_claude_ai"}}"#
+    assert parse_claude_account_plan_json(pro_raw) == .Some("Pro")
+    let max_raw = r#"{"oauthAccount":{"organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_5x"}}"#
+    assert parse_claude_account_plan_json(max_raw) == .Some("Max 5x")
+}
+
+test "antigravity userTier Ultra 5x/20x and agy-powertools USD billing calibration" {
+    assert resolve_antigravity_tier_label(AgTierFields { id: "g1-ultra-lite-tier", name: "Google AI Ultra", ..AgTierFields {} }) == "Ultra 5x"
+    assert resolve_antigravity_tier_label(AgTierFields { id: "g1-ultra-tier", name: "Google AI Ultra", upgrade_text: "You are subscribed to the best Google AI plan", ..AgTierFields {} }) == "Ultra 20x"
+
+    // userStatus.userTier takes priority over legacy planInfo.planName="Pro"
+    let us_ultra = r#"{"userStatus":{"email":"user@gmail.com","userTier":{"id":"g1-ultra-lite-tier","name":"Google AI Ultra"},"planStatus":{"planInfo":{"planName":"Pro"}}}}"#
+    let (plan, raw_em, masked, _) = parse_antigravity_user_status_full(us_ultra, 1798099200000i64)
+    assert plan == "Ultra 5x" && raw_em == "user@gmail.com" && masked == "us***@gmail.com"
+
+    // accounts.json + quota-snapshots.json
+    let accts_raw = r#"{"activeId":"a1","accounts":[{"id":"a1","email":"User@Gmail.com","tier":{"id":"g1-ultra-lite-tier","name":"Google AI Ultra"}}]}"#
+    let (ae, at) = parse_agy_accounts_json(accts_raw)
+    assert ae == "user@gmail.com" && at == "Ultra 5x"
+
+    let snaps_raw = r#"{"user@gmail.com":{"email":"user@gmail.com","observedAt":1798111628376,"tier":{"id":"g1-ultra-lite-tier","name":"Google AI Ultra"},"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.5,"resetTimeMs":1797931483000}]}]}}"#
+    let (se, st, sb) = parse_agy_snapshots_json(snaps_raw, "user@gmail.com")
+    assert se == "user@gmail.com" && st == "Ultra 5x" && sb.len() == 1u64
+    assert sb[0].pool_key == "gemini" && !sb[0].is_third_party && sb[0].window_label == "7d"
+
+    // USD cycle billing calibration from quota-samples.json + quota-cycle-history.json
+    let acct_key = ag_hash_account_key("user@gmail.com")
+    let samples_raw = "[{\"id\":\"user@gmail.com::gemini-weekly\",\"active\":true,\"cycleSummary\":{\"accountKey\":\"${acct_key}\",\"poolKey\":\"gemini\",\"window\":\"weekly\",\"resetTimeMs\":1797931483000,\"observedUsd\":280.0,\"estimate100Usd\":560.0,\"quality\":{\"usd\":\"ok\"}}}]"
+    let calibs = parse_agy_usd_calibrations(samples_raw, "", "user@gmail.com")
+    assert calibs.len() == 1u64
+    apply_agy_usd_estimates(mut sb, calibs.view_of())
+    let .Some(full_u) = sb[0].est_full_usd else { assert false; return }
+    let .Some(rem_u) = sb[0].remaining_usd else { assert false; return }
+    let .Some(used_u) = sb[0].used_usd else { assert false; return }
+    assert full_u > 559.9 && full_u < 560.1
+    assert rem_u > 279.9 && rem_u < 280.1
+    assert used_u > 279.9 && used_u < 280.1
+}

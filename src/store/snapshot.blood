@@ -1,0 +1,161 @@
+namespace store.snapshot
+
+/// Magic header for HemoQuota packed binary ledger (`HQL1`).
+pub const LEDGER_MAGIC: [u8; 4] = b"HQL1"
+
+/// Binary schema version byte (bumped to 4 for Antigravity USD + 3P toggle schema).
+pub const LEDGER_VERSION: u8 = 4u8
+
+/// Maximum accepted ledger file size (32 MiB — actual target stays compact).
+pub const MAX_LEDGER_BYTES: u64 = 33_554_432
+
+/// Persisted Skydive activity intervals per profile hash.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct SkydiveProfileCache {
+    pub profile_id: str = ""
+    pub owner_account: Option<str> = .None
+    pub intervals: Vec<core.types.TimeInterval> = []
+}
+
+/// Compact binary ledger replacing QuotaCycles' 241 MiB SQLite database + electron-store blobs.
+/// Persisted atomically to `%APPDATA%\HemoQuota\ledger.bin` via `@derive(bind.Pack)`.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct PersistedLedger {
+    pub saved_at_ms: i64 = 0
+    pub checkpoints: Vec<ingest.checkpoint.FileCheckpoint> = []
+    pub codex_5h_rows: Vec<core.cycles.LiveCycleRow> = []
+    pub codex_7d_rows: Vec<core.cycles.LiveCycleRow> = []
+    pub claude_5h_rows: Vec<core.cycles.LiveCycleRow> = []
+    pub claude_7d_rows: Vec<core.cycles.LiveCycleRow> = []
+    pub cycle_reports: Vec<core.types.CycleReport> = []
+    pub speed_journal: ingest.speed_journal.SpeedJournal = ingest.speed_journal.SpeedJournal {}
+    pub skydive_profiles: Vec<SkydiveProfileCache> = []
+    pub claude_checkpoints: Vec<ingest.claude_scanner.ClaudeFileCheckpoint> = []
+    pub cached_codex_auth_hash: str = ""
+    pub cached_codex_plan: str = ""
+    pub cached_codex_5h_pct: Option<f64> = .None
+    pub cached_codex_5h_reset_ms: i64 = 0
+    pub cached_codex_7d_pct: Option<f64> = .None
+    pub cached_codex_7d_reset_ms: i64 = 0
+    pub cached_codex_captured_ms: i64 = 0
+    pub last_snapshot: Option<app.state.AppSnapshot> = .None
+}
+
+/// Default binary ledger path (`%APPDATA%\HemoQuota\ledger.bin`).
+pub fn default_ledger_path() -> str needs { std.sys.Env } {
+    std.path.join(store.config.app_data_dir(), "ledger.bin")
+}
+
+/// Encode `PersistedLedger` into canonical bytes with `LEDGER_MAGIC` + `LEDGER_VERSION` header.
+pub fn encode_ledger(ledger: PersistedLedger) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    for i in 0..4 {
+        out.push(LEDGER_MAGIC[i])
+    }
+    out.push(LEDGER_VERSION)
+    bind.Pack.pack(ledger, mut out)
+    bind.derive.vec_from_buf(move out)
+}
+
+/// Decode `PersistedLedger` from canonical bytes, verifying magic, version, and trailing-byte exhaustion.
+pub fn decode_ledger(bytes: [u8]) -> Option<PersistedLedger> {
+    let reader: bind.Reader = try {
+        bind.reader_with_limit(bytes, MAX_LEDGER_BYTES)?
+    } catch {
+        bind.TooLarge { .. } => return .None
+    }
+    let ok_hdr: bool = try {
+        bind.expect_header(bytes, mut reader, LEDGER_MAGIC, LEDGER_VERSION)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !ok_hdr { return .None }
+    let ledger: PersistedLedger = try {
+        let v: PersistedLedger = bind.Pack.unpack(bytes, mut reader)?
+        bind.finished(bytes, reader)?
+        v
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(ledger)
+}
+
+/// Load `PersistedLedger` from disk, returning a fresh empty ledger if missing or corrupt.
+pub fn load_ledger(path: str) -> PersistedLedger needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        if std.sys.Fs.stat(path)?.len > MAX_LEDGER_BYTES { return PersistedLedger {} }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return PersistedLedger {}
+    }
+    decode_ledger(bytes.view_of()) ?? PersistedLedger {}
+}
+
+@derive(Copy, Eq)
+pub enum SaveStatus { Saved, Compact, TooLarge, Failed }
+
+/// Atomically persist `PersistedLedger` to disk (`Fs.write_atomic`).
+pub fn save_ledger(path: str, ledger: PersistedLedger) -> SaveStatus needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_bounded(path, ledger, MAX_LEDGER_BYTES)?
+}
+
+priv fn save_bounded(path: str, ledger: PersistedLedger, limit: u64) -> SaveStatus needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let bytes: Vec<u8> = encode_ledger(ledger)
+    if bytes.len() <= limit {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        return .Saved
+    }
+    // Drop only reconstructible indexes on disk. Preserve the live worker's warm cache.
+    let reduced = PersistedLedger {
+        checkpoints: [],
+        claude_checkpoints: [],
+        speed_journal: ingest.speed_journal.SpeedJournal {},
+        saved_at_ms: ledger.saved_at_ms,
+        codex_5h_rows: ledger.codex_5h_rows.clone(),
+        codex_7d_rows: ledger.codex_7d_rows.clone(),
+        claude_5h_rows: ledger.claude_5h_rows.clone(),
+        claude_7d_rows: ledger.claude_7d_rows.clone(),
+        cycle_reports: ledger.cycle_reports.clone(),
+        skydive_profiles: ledger.skydive_profiles.clone(),
+        cached_codex_auth_hash: ledger.cached_codex_auth_hash.clone(),
+        cached_codex_plan: ledger.cached_codex_plan.clone(),
+        cached_codex_5h_pct: ledger.cached_codex_5h_pct,
+        cached_codex_5h_reset_ms: ledger.cached_codex_5h_reset_ms,
+        cached_codex_7d_pct: ledger.cached_codex_7d_pct,
+        cached_codex_7d_reset_ms: ledger.cached_codex_7d_reset_ms,
+        cached_codex_captured_ms: ledger.cached_codex_captured_ms,
+        last_snapshot: ledger.last_snapshot.clone(),
+    }
+    let compact = encode_ledger(reduced)
+    if compact.len() > limit { return .TooLarge }
+    std.sys.Fs.write_atomic(path, compact.view_of())?
+    .Compact
+}
+
+/// Remove persisted ledger file (used by Settings -> Reset Cache). Returns `true` if removed.
+pub fn reset_ledger(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "bounded ledger keeps prior bytes when even the compact form is too large" {
+    provide { std.sys.MemFs } {
+        let path = "/cache/ledger.bin"
+        let base = PersistedLedger {}
+        assert save_ledger(path, base)? == .Saved
+        let big = PersistedLedger { saved_at_ms: 7, last_snapshot: .Some(app.state.demo_snapshot(.Zh)), ..PersistedLedger {} }
+        assert save_bounded(path, big, 1)? == .TooLarge
+        assert load_ledger(path) == base
+        let cached = PersistedLedger { claude_checkpoints: [ingest.claude_scanner.ClaudeFileCheckpoint {}], ..big.clone() }
+        assert save_bounded(path, cached, encode_ledger(big).len())? == .Compact
+        assert load_ledger(path) == big
+    }
+}

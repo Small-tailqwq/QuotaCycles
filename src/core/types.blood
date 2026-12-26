@@ -1,0 +1,202 @@
+namespace core.types
+
+/// Five-hour window duration in milliseconds (300 minutes).
+pub const FIVE_HOURS_MS: i64 = 18_000_000
+
+/// Seven-day window duration in milliseconds (10,080 minutes).
+pub const SEVEN_DAYS_MS: i64 = 604_800_000
+
+/// One day in milliseconds.
+pub const DAY_MS: i64 = 86_400_000
+
+/// Default primary model for multi-week Codex allowance learning.
+pub const ASTRA_MODEL: str = "gpt-6.3-astra"
+
+/// Raw provider token vector `[input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens]`.
+/// `input` includes cached reads; `output` includes reasoning tokens.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct TokenVector {
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    pub output: u64 = 0
+    pub reasoning: u64 = 0
+}
+
+pub fn TokenVector.is_nonzero(v: TokenVector) -> bool {
+    v.input > 0 || v.output > 0
+}
+
+/// Normalize a raw token vector by clamping `cached <= input` and `reasoning <= output`.
+pub fn TokenVector.clamped(input: u64, cached: u64, output: u64, reasoning: u64) -> TokenVector {
+    let c: u64 = if cached > input { input } else { cached }
+    let r: u64 = if reasoning > output { output } else { reasoning }
+    TokenVector { input, cached: c, output, reasoning: r }
+}
+
+/// Codex request speed tier matching `CodexSpeed` in QuotaCycles v1.2.0.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum CodexSpeed {
+    Unknown,
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+/// Parse a Codex `service_tier` string into `CodexSpeed`.
+pub fn parse_codex_speed(tier: str) -> CodexSpeed {
+    if tier == "default" || tier == "standard" { return .Standard }
+    if tier == "priority" || tier == "fast" { return .Fast }
+    if tier == "ultrafast" { return .Ultrafast }
+    .Unknown
+}
+
+/// Convert `CodexSpeed` to `app.state.CodexSpeedTier`.
+pub fn CodexSpeed.to_view(s: CodexSpeed) -> app.state.CodexSpeedTier {
+    match s {
+        .Unknown => .Unknown,
+        .Standard => .Standard,
+        .Fast => .Fast,
+        .Ultrafast => .Ultrafast,
+    }
+}
+
+/// Per-model token & cost contribution inside a cycle window.
+/// `input` is non-cached input (`raw_input - cached`), `cached` is cached input,
+/// `output` is total output (already includes reasoning).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct CycleModel {
+    pub model: str = ""
+    pub speed: CodexSpeed = .Unknown
+    pub business: bool = false
+    pub has_counts: bool = true
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    pub output: u64 = 0
+    pub tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+/// Skydive activity availability state.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SkyState {
+    Ok,
+    Unavailable,
+    Ambiguous,
+}
+
+/// Closed time interval `[start_ms, end_ms]` of Skydive activity.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct TimeInterval {
+    pub start_ms: i64 = 0
+    pub end_ms: i64 = 0
+}
+
+/// Measured Skydive shared-quota deduction for one weekly cycle.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct SkyUsage {
+    pub seconds: f64 = 0.0
+    pub sessions: u64 = 0
+    pub share: Option<f64> = .None
+    pub minutes_per_week: Option<u64> = .None
+    pub state: SkyState = .Unavailable
+    pub covered: bool = false
+}
+
+/// Provenance of a cycle report (`live` API/bridge vs historical `replay`).
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum CycleSource {
+    Live,
+    Replay,
+}
+
+/// One 5h or 7d cycle report (Codex or Claude).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct CycleReport {
+    pub key: str = ""
+    pub label: str = ""
+    pub start_ms: i64 = 0
+    pub reset_ms: i64 = 0
+    pub end_ms: i64 = 0
+    pub pct: f64 = 0.0
+    pub plan: str = ""
+    pub original_full_usd: Option<f64> = .None
+    pub sky: Option<SkyUsage> = .None
+    pub as_of_ms: i64 = 0
+    pub models: Vec<CycleModel> = []
+    pub source: CycleSource = .Live
+    pub full_usd: Option<f64> = .None
+    pub partial: bool = false
+}
+
+/// Zero-allocation ASCII case-insensitive equality against a lowercase literal `lower_lit`,
+/// ignoring leading and trailing ASCII whitespace on `raw`.
+pub fn eq_trimmed_ascii_ci(raw: str, lower_lit: str) -> bool {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end && is_ascii_ws(raw.byte(start)) { start += 1 }
+    while end > start && is_ascii_ws(raw.byte(end - 1)) { end -= 1 }
+    if end - start != lower_lit.len() { return false }
+    for i in 0..lower_lit.len() {
+        let c: u8 = raw.byte(start + i)
+        let lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lo != lower_lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive substring check against a lowercase needle.
+pub fn contains_ascii_ci(raw: str, lower_needle: str) -> bool {
+    let nlen: u64 = lower_needle.len()
+    if nlen == 0 { return true }
+    if raw.len() < nlen { return false }
+    let limit: u64 = raw.len() - nlen + 1
+    for i in 0..limit {
+        let hit: bool = for j in 0..nlen {
+            let c: u8 = raw.byte(i + j)
+            let lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if lo != lower_needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// Lowercase ASCII helper (pure, zero `str.clear()`).
+pub fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Check whether a plan string denotes a Team / Business subscription (zero heap allocation).
+pub fn is_business_plan(plan: str) -> bool {
+    contains_ascii_ci(plan, "team") || contains_ascii_ci(plan, "business")
+}
+
+/// Compute absolute difference between two `i64` timestamps safely.
+pub fn abs_diff_i64(a: i64, b: i64) -> i64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Compute elapsed percentage (`0.0..=100.0`) inside `[start_ms, reset_ms]`.
+pub fn elapsed_pct(start_ms: i64, reset_ms: i64, now_ms: i64) -> f64 {
+    let dur: i64 = reset_ms - start_ms
+    if dur <= 0 { return 0.0 }
+    let elapsed: i64 = now_ms - start_ms
+    if elapsed <= 0 { return 0.0 }
+    if elapsed >= dur { return 100.0 }
+    (elapsed.to_f64() * 100.0) / dur.to_f64()
+}

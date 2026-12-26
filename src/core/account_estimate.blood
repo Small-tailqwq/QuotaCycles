@@ -1,0 +1,493 @@
+namespace core.account_estimate
+
+/// Learning rolling window size: 6 most recent eligible closed cycles.
+pub const WINDOW: u64 = 6
+
+/// Learning lookback horizon: 90 days in milliseconds.
+pub const HORIZON_MS: i64 = 90 * core.types.DAY_MS
+
+/// Normalize a Codex plan string (strips spaces, `$`, `.`, `_`, `-`; maps `prolite` -> `pro100`).
+/// Exact port of `normalizePlan(plan)` in `src/shared/accountEstimate.ts`.
+pub fn normalize_plan(plan: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plan.len())
+    for i in 0..plan.len() {
+        let c: u8 = plan.byte(i)
+        if c == ' ' || c == '$' || c == '.' || c == '_' || c == '-' { continue }
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let key: str = b.to_str() ?? ""
+    if key == "prolite" { return "pro100" }
+    key
+}
+
+/// Linear-interpolated percentile over a sorted non-empty `f64` slice (`p in [0.0, 1.0]`).
+/// Exact port of `percentile(sorted, p)` in `src/shared/accountEstimate.ts`.
+pub fn percentile(sorted: [f64], p: f64) -> f64 {
+    if sorted.len == 0 { return 0.0 }
+    if sorted.len == 1 { return sorted[0] }
+    let x: f64 = p * (sorted.len - 1).to_f64()
+    let i: u64 = x.to_u64()
+    let ceil_i: u64 = if i.to_f64() < x && i + 1 < sorted.len { i + 1 } else { i }
+    let frac: f64 = x - i.to_f64()
+    sorted[i] + (sorted[ceil_i] - sorted[i]) * frac
+}
+
+/// Dominant model mix inside one cycle report.
+@derive(Eq, Show)
+pub struct ModelMix {
+    pub model: str
+    pub share: f64
+}
+
+/// Compute dominant model share by C-points (`>= 90%` required; else `"mixed"`; any unpriced -> `"unpriced"`).
+/// Exact port of `modelMix(r)` in `src/shared/accountEstimate.ts`.
+pub fn model_mix(report: core.types.CycleReport) -> ModelMix {
+    let keys: Vec<str> = []
+    let sums: Vec<f64> = []
+    let total: f64 = 0.0
+
+    for row in report.models {
+        let .Some(price) = core.credits.model_credits(row) else {
+            return ModelMix { model: "unpriced", share: 0.0 }
+        }
+        let id: str = core.types.ascii_lower(row.model.trim())
+        total += price.used
+        let found: bool = for i in 0..keys.len() {
+            if keys[i] == id {
+                sums[i] += price.used
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            keys.push(id)
+            sums.push(price.used)
+        }
+    }
+
+    if keys.is_empty() {
+        return ModelMix { model: "mixed", share: 0.0 }
+    }
+    let best_i: u64 = 0
+    for i in 1..keys.len() {
+        if sums[i] > sums[best_i] {
+            best_i = i
+        }
+    }
+    let share: f64 = if total > 0.0 { sums[best_i] / total } else { 0.0 }
+    if share >= 0.9 {
+        ModelMix { model: keys[best_i].clone(), share }
+    } else {
+        ModelMix { model: "mixed", share }
+    }
+}
+
+/// Mean of at least 2 observations (returns `.None` when `values.len < 2`).
+priv fn mean_at_least_two(values: [f64]) -> Option<f64> {
+    if values.len < 2 { return .None }
+    let sum: f64 = 0.0
+    for v in values { sum += v }
+    .Some(sum / values.len.to_f64())
+}
+
+@derive(Copy, Eq, Show)
+priv struct LearnedSample {
+    end_ms: i64
+    value: f64
+    unknown: bool
+}
+
+/// Return up to `WINDOW` (6) most recent samples with `end_ms in [at - HORIZON_MS, at]`.
+priv fn history_window(samples: [LearnedSample], at_ms: i64) -> Vec<LearnedSample> {
+    let filtered: Vec<LearnedSample> = []
+    let min_end: i64 = at_ms - HORIZON_MS
+    for s in samples {
+        if s.end_ms <= at_ms && s.end_ms >= min_end {
+            filtered.push(s)
+        }
+    }
+    if filtered.len() <= WINDOW { return filtered }
+    let start: u64 = filtered.len() - WINDOW
+    let out: Vec<LearnedSample> = Vec.with_capacity(WINDOW)
+    for i in start..filtered.len() {
+        out.push(filtered[i])
+    }
+    out
+}
+
+/// One week observation returned by `estimate_plan`.
+@derive(Eq, Show)
+pub struct EstimatedWeek {
+    pub start_ms: i64
+    pub end_ms: i64
+    pub pct: f64
+    pub net_pct: f64
+    pub sky_share: Option<f64>
+    pub sky_seconds: f64
+    pub used_c: Option<f64>
+    pub estimate_c: Option<f64>
+    pub prior_mean_c: Option<f64>
+    pub average_c: Option<f64>
+    pub index: Option<f64>
+    pub share: f64
+    pub reason: str
+    pub active: bool
+    pub unknown_speed: bool
+}
+
+/// Result of multi-week no-leakage Codex allowance estimation.
+/// Exact port of `estimatePlan` return value in `src/shared/accountEstimate.ts`.
+@derive(Eq, Show)
+pub struct PlanEstimate {
+    pub weeks: Vec<EstimatedWeek>
+    pub model: str
+    pub average: Option<f64>
+    pub count: u64
+    pub median: Option<f64>
+    pub optimistic: Option<f64>
+    pub volatile: bool
+    pub unknown_speed: bool
+}
+
+/// Replay closed & active 7d Codex cycles chronologically without target leakage.
+/// Exact port of `estimatePlan(reports, now, uncertain, model)` in `src/shared/accountEstimate.ts`.
+pub fn estimate_plan(
+    reports: [core.types.CycleReport],
+    now_ms: i64,
+    uncertain_resets: Set<i64>,
+    model: str,
+) -> PlanEstimate {
+    let recent: Vec<core.types.CycleReport> = []
+    let min_end: i64 = now_ms - 2 * HORIZON_MS
+    for r in reports {
+        if r.key == core.cycles.CODEX_7D_KEY && r.start_ms <= now_ms && r.end_ms >= min_end {
+            recent.push(r.clone())
+        }
+    }
+    recent.sort_by { a, b =>
+        if a.start_ms < b.start_ms { Ordering.Less }
+        else if a.start_ms > b.start_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let seen: Set<i64> = Set.new()
+    let samples: Vec<LearnedSample> = []
+    let weeks_chrono: Vec<EstimatedWeek> = []
+
+    for r in recent {
+        let mix: ModelMix = model_mix(r)
+        if mix.model != model || seen.contains(r.reset_ms) { continue }
+        let _ = seen.insert(r.reset_ms)
+
+        let active: bool = r.end_ms > now_ms
+        let sky_share: Option<f64> = match r.sky {
+            .Some(s) => s.share,
+            .None => .None,
+        }
+        let sky_seconds: f64 = match r.sky {
+            .Some(s) => s.seconds,
+            .None => 0.0,
+        }
+        let net_pct: f64 = core.skydive.adjusted_pct(r.pct, r.sky)
+        let credits: Option<core.credits.CreditSummary> = core.credits.credit_summary(
+            r.models.view_of(),
+            net_pct,
+            r.full_usd.is_some(),
+        )
+
+        let has_skipped: bool = match credits {
+            .Some(c) => !c.skipped.is_empty(),
+            .None => true,
+        }
+        let credits_full: Option<f64> = match credits {
+            .Some(c) => c.full,
+            .None => .None,
+        }
+        let credits_used: Option<f64> = match credits {
+            .Some(c) => .Some(c.used),
+            .None => .None,
+        }
+
+        // Exact exclusion priority matching `accountEstimate.ts`.
+        let reason: str = if uncertain_resets.contains(r.reset_ms) {
+            "归属不明"
+        } else if r.partial {
+            "记录不全"
+        } else if credits.is_none() || has_skipped {
+            "费率不全"
+        } else if model == "mixed" {
+            "混合模型"
+        } else if !(net_pct >= 30.0 && r.pct <= 100.0) {
+            "消耗不足"
+        } else if credits_full.is_none() {
+            "不可外推"
+        } else if active {
+            "进行中"
+        } else {
+            ""
+        }
+
+        let unknown_speed: bool = for m in r.models {
+            if m.speed == .Unknown && m.tokens > 0 { break true }
+        } else {
+            false
+        }
+
+        let at_ms: i64 = if now_ms < r.end_ms { now_ms } else { r.end_ms }
+        let prior_samples: Vec<LearnedSample> = history_window(samples.view_of(), at_ms)
+        let prior_vals: Vec<f64> = Vec.with_capacity(prior_samples.len())
+        for ps in prior_samples { prior_vals.push(ps.value) }
+        let prior: Option<f64> = mean_at_least_two(prior_vals.view_of())
+
+        let comparable: bool = reason.is_empty() || reason == "进行中"
+        let index: Option<f64> = if comparable && prior is .Some(p) && p > 0.0 && credits_full is .Some(est) {
+            .Some((100.0 * est) / p)
+        } else {
+            .None
+        }
+
+        if reason.is_empty() && credits_full is .Some(est) {
+            samples.push(LearnedSample { end_ms: r.end_ms, value: est, unknown: unknown_speed })
+        }
+
+        let post_samples: Vec<LearnedSample> = history_window(samples.view_of(), at_ms)
+        let post_vals: Vec<f64> = Vec.with_capacity(post_samples.len())
+        for ps in post_samples { post_vals.push(ps.value) }
+        let average: Option<f64> = mean_at_least_two(post_vals.view_of())
+
+        if r.end_ms < now_ms - HORIZON_MS { continue }
+
+        weeks_chrono.push(EstimatedWeek {
+            start_ms: r.start_ms,
+            end_ms: r.end_ms,
+            pct: r.pct,
+            net_pct,
+            sky_share,
+            sky_seconds,
+            used_c: credits_used,
+            estimate_c: if comparable { credits_full } else { .None },
+            prior_mean_c: prior,
+            average_c: average,
+            index,
+            share: mix.share,
+            reason,
+            active,
+            unknown_speed,
+        })
+    }
+
+    // Reverse to match QuotaCycles' newest-first ordering.
+    let weeks: Vec<EstimatedWeek> = Vec.with_capacity(weeks_chrono.len())
+    let n_w: u64 = weeks_chrono.len()
+    for i in 0..n_w {
+        weeks.push(weeks_chrono[n_w - 1 - i].clone())
+    }
+
+    let learned: Vec<LearnedSample> = history_window(samples.view_of(), now_ms)
+    let values: Vec<f64> = Vec.with_capacity(learned.len())
+    let any_unknown_speed: bool = false
+    for s in learned {
+        values.push(s.value)
+        if s.unknown { any_unknown_speed = true }
+    }
+    values.sort_by { a, b =>
+        if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let median: Option<f64> = if !values.is_empty() {
+        .Some(percentile(values.view_of(), 0.5))
+    } else {
+        .None
+    }
+    let optimistic: Option<f64> = if values.len() >= 3 {
+        .Some(percentile(values.view_of(), 0.75))
+    } else {
+        .None
+    }
+    let volatile: bool = match median {
+        .Some(med) => values.len() >= 2 && (values[values.len() - 1] - values[0]) > med * 0.25,
+        .None => false,
+    }
+
+    PlanEstimate {
+        weeks,
+        model: model.clone(),
+        average: mean_at_least_two(values.view_of()),
+        count: values.len(),
+        median,
+        optimistic,
+        volatile,
+        unknown_speed: any_unknown_speed,
+    }
+}
+
+/// Group per-session histories by `account_hash`, mark uncertain periods (multiple plans in a reset
+/// cluster or unscoped usage overlapping `[start, end)`), attach optional Skydive intervals, and
+/// compute `PlanEstimate` per `(account, plan, dominant_model)`.
+@derive(Eq, Show)
+pub struct AccountPlanSummary {
+    pub account_key: str
+    pub label: str
+    pub current: bool
+    pub plan: str
+    pub estimate: PlanEstimate
+}
+
+/// Exact port of `groupAccounts` in `src/main/providers/codex/accountEstimates.ts`.
+pub fn group_accounts(
+    histories: [core.cycles.CodexHistory],
+    active_account: Option<str>,
+    now_ms: i64,
+    active_reset: Option<i64>,
+    sky_by_account: Map<str, Vec<core.types.TimeInterval>>,
+) -> Vec<AccountPlanSummary> {
+    let grouped_keys: Vec<str> = []
+    let grouped_lists: Vec<Vec<core.cycles.CodexHistory>> = []
+    let uncertain_times: Vec<i64> = []
+
+    for h in histories {
+        if h.external { continue }
+        if !h.account_scoped {
+            for b in h.usage {
+                uncertain_times.push(b.timestamp_ms)
+            }
+        }
+        let .Some(acct) = h.account_hash else { continue }
+        let found: bool = for i in 0..grouped_keys.len() {
+            if grouped_keys[i] == acct {
+                grouped_lists[i].push(h.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            grouped_keys.push(acct.clone())
+            grouped_lists.push([h.clone()])
+        }
+    }
+
+    let out: Vec<AccountPlanSummary> = []
+    for gi in 0..grouped_keys.len() {
+        let acct_key: str = grouped_keys[gi].clone()
+        let is_current: bool = match active_account {
+            .Some(act) => act == acct_key,
+            .None => false,
+        }
+        let acct_reset: Option<i64> = if is_current { active_reset } else { .None }
+        let weeks: Vec<core.types.CycleReport> = core.cycles.replay_weeks(
+            [],
+            grouped_lists[gi].view_of(),
+            now_ms,
+            acct_reset,
+            true,
+        )
+
+        let all_samples: Vec<core.cycles.LimitSample> = []
+        for h in grouped_lists[gi] {
+            for s in h.limits { all_samples.push(s.clone()) }
+        }
+
+        let uncertain: Set<i64> = Set.new()
+        for wi in 0..weeks.len() {
+            if sky_by_account.get_view(acct_key) is .Some(ivs) {
+                let cap_end: i64 = if weeks[wi].as_of_ms < weeks[wi].end_ms { weeks[wi].as_of_ms } else { weeks[wi].end_ms }
+                weeks[wi].sky = .Some(core.skydive.measure_sky(
+                    ivs.view_of(),
+                    weeks[wi].start_ms,
+                    cap_end,
+                    weeks[wi].plan,
+                    .Ok,
+                ))
+            }
+
+            let plans_in_week: Set<str> = Set.new()
+            for s in all_samples {
+                if core.types.abs_diff_i64(s.reset_ms, weeks[wi].reset_ms) <= core.cycles.RESET_DRIFT_MS {
+                    let np: str = normalize_plan(s.plan)
+                    if !np.is_empty() { let _ = plans_in_week.insert(np) }
+                }
+            }
+            let has_unscoped: bool = for t in uncertain_times {
+                if t >= weeks[wi].start_ms && t < weeks[wi].end_ms { break true }
+            } else {
+                false
+            }
+            if plans_in_week.len() != 1 || has_unscoped {
+                let _ = uncertain.insert(weeks[wi].reset_ms)
+            }
+        }
+
+        // Distinct normalized plans for this account.
+        let distinct_plans: Vec<str> = []
+        for w in weeks {
+            let np: str = normalize_plan(w.plan)
+            if !distinct_plans.contains(np) { distinct_plans.push(np) }
+        }
+
+        let label_len: u64 = if acct_key.len() < 6 { acct_key.len() } else { 6 }
+        let label_slice: view str = acct_key[0..label_len]
+        let label_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(label_len)
+        for ci in 0..label_len {
+            let ch: u8 = label_slice.byte(ci)
+            if ch >= 'a' && ch <= 'z' {
+                label_bytes.push_byte(ch - 32u8)
+            } else {
+                label_bytes.push_byte(ch)
+            }
+        }
+        let label: str = label_bytes.to_str() ?? ""
+
+        for plan in distinct_plans {
+            let same_plan: Vec<core.types.CycleReport> = []
+            let distinct_models: Vec<str> = []
+            for w in weeks {
+                if normalize_plan(w.plan) == plan {
+                    let mix_m: str = model_mix(w).model
+                    if !distinct_models.contains(mix_m) { distinct_models.push(mix_m) }
+                    same_plan.push(w.clone())
+                }
+            }
+            for model in distinct_models {
+                let stats: PlanEstimate = estimate_plan(same_plan.view_of(), now_ms, uncertain, model)
+                if stats.weeks.is_empty() { continue }
+                out.push(AccountPlanSummary {
+                    account_key: acct_key.clone(),
+                    label: label.clone(),
+                    current: is_current,
+                    plan: plan.clone(),
+                    estimate: stats,
+                })
+            }
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.current != b.current {
+            if a.current { return Ordering.Less } else { return Ordering.Greater }
+        }
+        let a_active: bool = !a.estimate.weeks.is_empty() && a.estimate.weeks[0].active
+        let b_active: bool = !b.estimate.weeks.is_empty() && b.estimate.weeks[0].active
+        if a_active != b_active {
+            if a_active { return Ordering.Less } else { return Ordering.Greater }
+        }
+        let a_astra: bool = a.estimate.model == core.types.ASTRA_MODEL
+        let b_astra: bool = b.estimate.model == core.types.ASTRA_MODEL
+        if a_astra != b_astra {
+            if a_astra { return Ordering.Less } else { return Ordering.Greater }
+        }
+        let a_start: i64 = if !a.estimate.weeks.is_empty() { a.estimate.weeks[0].start_ms } else { 0 }
+        let b_start: i64 = if !b.estimate.weeks.is_empty() { b.estimate.weeks[0].start_ms } else { 0 }
+        if b_start < a_start { Ordering.Less }
+        else if b_start > a_start { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    out
+}

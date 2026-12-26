@@ -1,4 +1,4 @@
-title = "WhereMyTokens Gitleaks configuration"
+title = "HemoQuota Gitleaks configuration"
 
 [extend]
 useDefault = true

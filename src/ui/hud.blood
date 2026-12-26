@@ -1,0 +1,58 @@
+/// Compact Floating Mini HUD (`WindowKind.FloatingPanel`, always-on-top frameless ~296x48 pill).
+/// Clicking anywhere on the pill toggles/focuses the main Dashboard window.
+namespace hemoquota.ui
+
+pub const HUD_WIDTH_PT: f32 = 312.0
+pub const HUD_HEIGHT_PT: f32 = 42.0
+
+pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let vw = v.width()
+    let has_5h = s.snap.codex_5h.active && (
+        !(s.snap.codex_plan_key == "pro100" || s.snap.codex_plan_key == "pro200" || s.snap.codex_plan_key == "pro500" || s.snap.codex_plan_key == "prolite")
+        || s.snap.codex_5h.used_pct > 0.0
+        || s.snap.codex_5h.remaining_ms > 0i64
+    )
+    let rem_5h = remaining_pct_f64(s.snap.codex_5h.used_pct)
+    let rem_7d = remaining_pct_f64(s.snap.codex_7d.used_pct)
+    let primary_rem = if has_5h { rem_5h } else { rem_7d }
+    let accent = vitality_color(primary_rem)
+    let shell_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), ..style_hud_shell(accent) })
+    let label_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let val_pri_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(accent) })
+    let val_sec_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO), color: .Some(c_text()) })
+    let time_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
+
+    let rem_7d_c_str = match s.snap.codex_7d.remaining_c {
+        .Some(rc) => "${fmt_cpoints_compact(rc)} C"
+        .None => fmt_pct_int(rem_7d)
+    }
+    let reset_str = if has_5h {
+        fmt_duration_ms(s.snap.codex_5h.remaining_ms, is_zh(lang))
+    } else {
+        fmt_duration_ms(s.snap.codex_7d.remaining_ms, is_zh(lang))
+    }
+    let strip_w = std.num.max<f32>(120.0, vw - 22.0)
+
+    v.col("hud_root", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 4.0, style: shell_st }) { mut v =>
+        v.on_click(.FocusDashboard)
+        v.row("hud_top", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            blood_drop_emblem(mut v, "hud_drop", 15.0)
+            if has_5h {
+                v.text("k5", "5h", label_st)
+                v.text("v5", fmt_pct_int(rem_5h), val_pri_st)
+                v.text("sep1", "·", label_st)
+                v.text("k7", "7d", label_st)
+                v.text("v7", rem_7d_c_str, val_sec_st)
+            } else {
+                v.text("k7", "7d", label_st)
+                v.text("v7", fmt_pct_int(rem_7d), val_pri_st)
+                v.text("sep1", "·", label_st)
+                v.text("vc", rem_7d_c_str, val_sec_st)
+            }
+            v.space()
+            v.text("rst", reset_str, time_st)
+        }
+        hud_vitality_strip(mut v, "hud_bar", strip_w, primary_rem, accent, s.active_pulse())
+    }
+}

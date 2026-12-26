@@ -1,0 +1,824 @@
+namespace ingest.codex_scanner
+
+/// Streaming read chunk size for plain `.jsonl` files (256 KiB).
+pub const STREAM_CHUNK_BYTES: u64 = 262_144
+
+/// Result of scanning one Codex session source file.
+@derive(Eq, Show)
+pub struct CodexScanOutcome {
+    pub checkpoint: ingest.checkpoint.FileCheckpoint
+    pub skipped_unchanged: bool
+    pub bytes_read: u64
+    pub events_added: u64
+}
+
+/// Parse an RFC 3339 timestamp string into epoch milliseconds.
+pub fn parse_rfc3339_ms(raw: str) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    let ts: std.time.Timestamp = try {
+        std.time.parse_rfc3339(raw)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(ts.ns / 1_000_000)
+}
+
+/// Hash a `creator_account_id` into the 32-char hex prefix used by QuotaCycles (`sha256("account:" + id)[0..32]`).
+pub fn hash_creator_account(account_id: str) -> str {
+    let trimmed: str = account_id.trim()
+    if trimmed.is_empty() { return "" }
+    let full: str = core.accounting.hex_sha256(std.bytes.of_str("account:$trimmed").view_of())
+    let slice: view str = full[0..32]
+    slice.to_owned()
+}
+
+/// Read an optional non-negative integer field from a `Cursor` object, tolerating missing/null/type mismatch.
+priv fn opt_u64_lenient(c: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Read an optional `i64` field from a `Cursor` object, tolerating missing/null/type mismatch.
+priv fn opt_i64_lenient(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Read an optional `f64` field from a `Cursor` object, tolerating missing/null/type mismatch.
+priv fn opt_f64_lenient(c: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        c.opt_f64(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Read an optional `str` field from a `Cursor` object, tolerating missing/null/type mismatch.
+priv fn opt_str_lenient(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    v ?? ""
+}
+
+/// Read an optional `bool` field from a `Cursor` object, tolerating missing/null/type mismatch.
+priv fn opt_bool_lenient(c: std.json.Cursor, key: str) -> bool {
+    let v: Option<bool> = try {
+        c.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    v ?? false
+}
+
+/// Read an optional child object cursor, tolerating missing/null/non-object.
+priv fn opt_obj_lenient(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let child_opt: Option<std.json.Cursor> = try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(child) = child_opt else { return .None }
+    let kind: std.json.Kind = try {
+        child.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if kind == .Object { .Some(child) } else { .None }
+}
+
+/// Read an optional integer or floating-point timestamp/count from a `Cursor` object,
+/// flooring floats to `i64` (handles float `resets_at` such as `1797810000.0`).
+priv fn opt_i64_or_f64(c: std.json.Cursor, key: str) -> Option<i64> {
+    let f_opt: Option<std.json.Cursor> = try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(f) = f_opt else { return .None }
+    let kind: std.json.Kind = try { f.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Number { return .None }
+    let int_opt: Option<i64> = try { .Some(f.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if int_opt is .Some(v) { return .Some(v) }
+    let flt_opt: Option<f64> = try { .Some(f.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match flt_opt {
+        .Some(v) => .Some(v.to_i64()),
+        .None => .None,
+    }
+}
+
+/// Strictly parse one non-negative integer token field (matching JS `Number.isSafeInteger(n) && n >= 0`).
+/// Missing or JSON `null` defaults to `0`; negative, float, string, bool, or container returns `.None`.
+priv fn strict_token_field(obj: std.json.Cursor, key: str) -> Option<u64> {
+    let field_opt: Option<std.json.Cursor> = try {
+        obj.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(f) = field_opt else { return .Some(0) }
+    let kind: std.json.Kind = try {
+        f.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if kind == .Null { return .Some(0) }
+    if kind != .Number { return .None }
+    try {
+        let v: u64 = f.as_u64()?
+        // JS Number.MAX_SAFE_INTEGER = 9_007_199_254_740_991
+        if v > 9_007_199_254_740_991u64 { return .None }
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Extract a strictly validated, clamped `TokenVector` from a Codex usage object.
+/// Exact port of `usageVector` in `src/main/providers/codex/accounting.ts`:
+/// missing/null fields default to 0, invalid/negative/float fields reject the whole vector.
+pub fn extract_token_vector(obj: std.json.Cursor) -> Option<core.types.TokenVector> {
+    let .Some(inp) = strict_token_field(obj, "input_tokens") else { return .None }
+    let .Some(cached) = strict_token_field(obj, "cached_input_tokens") else { return .None }
+    let .Some(out) = strict_token_field(obj, "output_tokens") else { return .None }
+    let .Some(reason) = strict_token_field(obj, "reasoning_output_tokens") else { return .None }
+    .Some(core.types.TokenVector.clamped(inp, cached, out, reason))
+}
+
+/// Infer Codex model slug from a `Cursor` object using QuotaCycles' exact key priority.
+priv fn infer_model_from_obj(obj: std.json.Cursor) -> str {
+    let m1: str = opt_str_lenient(obj, "model").trim()
+    if !m1.is_empty() { return m1 }
+    let m2: str = opt_str_lenient(obj, "model_name").trim()
+    if !m2.is_empty() { return m2 }
+    let m3: str = opt_str_lenient(obj, "model_slug").trim()
+    if !m3.is_empty() { return m3 }
+    let m4: str = opt_str_lenient(obj, "model_id").trim()
+    if !m4.is_empty() { return m4 }
+    let m5: str = opt_str_lenient(obj, "requested_model").trim()
+    if !m5.is_empty() { return m5 }
+    opt_str_lenient(obj, "default_model").trim()
+}
+
+/// Observe Codex `rate_limits` (`primary` and `secondary`) from a payload object.
+priv fn observe_rate_limits(
+    mut cp: ingest.checkpoint.FileCheckpoint,
+    payload: std.json.Cursor,
+    observed_at_ms: i64,
+    record_history: bool,
+) {
+    let .Some(rl) = opt_obj_lenient(payload, "rate_limits") else { return }
+    let limit_id: str = opt_str_lenient(rl, "limit_id")
+    if !limit_id.is_empty() && limit_id != "codex" { return }
+    let plan: str = opt_str_lenient(rl, "plan_type")
+    if !plan.is_empty() { cp.live_plan = plan.clone() }
+
+    let keys: [str; 2] = ["primary", "secondary"]
+    for ki in 0..2 {
+        let .Some(w) = opt_obj_lenient(rl, keys[ki]) else { continue }
+        let mins_i64: i64 = opt_i64_or_f64(w, "window_minutes") ?? 0
+        let mins: u64 = if mins_i64 > 0 { mins_i64.to_u64() } else { 0 }
+        let reset_sec: i64 = opt_i64_or_f64(w, "resets_at") ?? 0
+        let .Some(pct) = opt_f64_lenient(w, "used_percent") else { continue }
+        if pct < 0.0 || pct > 100.0 { continue }
+
+        if mins == 10_080 && reset_sec > 0 {
+            if record_history {
+                core.cycles.observe_week(mut cp.history, limit_id, mins, reset_sec, pct, plan, observed_at_ms)
+            }
+            if observed_at_ms >= cp.live_7d_ts_ms {
+                cp.live_7d_pct = .Some(pct)
+                cp.live_7d_reset_ms = reset_sec * 1000
+                cp.live_7d_ts_ms = observed_at_ms
+            }
+        } else if mins == 300 && reset_sec > 0 {
+            if observed_at_ms >= cp.live_5h_ts_ms {
+                cp.live_5h_pct = .Some(pct)
+                cp.live_5h_reset_ms = reset_sec * 1000
+                cp.live_5h_ts_ms = observed_at_ms
+            }
+        }
+    }
+}
+
+/// Process a single Codex JSONL line via zero-copy `std.json.Cursor`.
+/// Returns `true` if a new counted usage event was recorded.
+pub fn scan_codex_line(
+    mut cp: ingest.checkpoint.FileCheckpoint,
+    line_bytes: [u8],
+    offset_after_line: u64,
+    mut identities: Map<str, str>,
+    journal_idx: ingest.speed_journal.SpeedJournalIndex,
+    fallback_ts_ms: i64,
+) -> bool {
+    let root: std.json.Cursor = std.json.Cursor.new(line_bytes)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if root_kind != .Object { return false }
+
+    let .Some(payload) = opt_obj_lenient(root, "payload") else { return false }
+    let obj_type: str = opt_str_lenient(root, "type")
+    let ts_raw: str = opt_str_lenient(root, "timestamp")
+    let parsed_ts: Option<i64> = parse_rfc3339_ms(ts_raw)
+    if parsed_ts is .Some(t) && t >= 0 {
+        cp.last_valid_ts_ms = t
+    }
+    let observed_at_ms: i64 = match parsed_ts {
+        .Some(t) => t,
+        .None => if cp.last_valid_ts_ms > 0 {
+            cp.last_valid_ts_ms
+        } else if cp.accounting.created_ms > 0 {
+            cp.accounting.created_ms
+        } else {
+            fallback_ts_ms
+        },
+    }
+
+    if obj_type == "session_meta" {
+        let id: str = opt_str_lenient(payload, "id")
+        let meta_ts: str = opt_str_lenient(payload, "timestamp")
+        let created_ms: i64 = parse_rfc3339_ms(meta_ts) ?? 0
+        let forked_from: str = opt_str_lenient(payload, "forked_from_id")
+        let model_provider: str = opt_str_lenient(payload, "model_provider")
+        let creator_id: str = opt_str_lenient(payload, "creator_account_id")
+        if !creator_id.is_empty() {
+            cp.history.account_hash = .Some(hash_creator_account(creator_id))
+            cp.history.account_scoped = opt_bool_lenient(payload, "account_scoped")
+        }
+        let _ = core.accounting.codex_usage_decision(
+            mut cp.accounting,
+            .SessionMeta {
+                id,
+                created_ms,
+                forked: !forked_from.is_empty(),
+                model_provider,
+            },
+            cp.source_id,
+            "",
+            identities,
+        )
+        cp.history.external = cp.accounting.external
+        if cp.history.external { return false }
+        let tier: str = opt_str_lenient(payload, "service_tier")
+        cp.turn_tier = tier
+        let inferred: str = infer_model_from_obj(payload)
+        if !inferred.is_empty() { cp.raw_model = inferred }
+        return false
+    }
+
+    if cp.history.external { return false }
+
+    if obj_type == "turn_context" {
+        let next_turn: str = opt_str_lenient(payload, "turn_id")
+        let eff_turn: str = if !next_turn.is_empty() { next_turn } else { cp.accounting.turn_id.clone() }
+        if eff_turn != cp.speed_turn { cp.turn_tier = "" }
+        cp.speed_turn = eff_turn
+        let tier: str = opt_str_lenient(payload, "service_tier")
+        if !tier.is_empty() { cp.turn_tier = tier }
+        let inferred: str = infer_model_from_obj(payload)
+        if !inferred.is_empty() { cp.raw_model = inferred }
+        return false
+    }
+
+    if obj_type == "response_item" {
+        let role: str = opt_str_lenient(payload, "role")
+        let p_type: str = opt_str_lenient(payload, "type")
+        if role == "assistant" || p_type == "function_call" || p_type == "custom_tool_call" {
+            let _ = core.accounting.codex_usage_decision(
+                mut cp.accounting,
+                .AssistantOutput,
+                cp.source_id,
+                "",
+                identities,
+            )
+        }
+        return false
+    }
+
+    let p_type: str = opt_str_lenient(payload, "type")
+    if obj_type == "event_msg" && p_type == "task_started" {
+        let turn_id: str = opt_str_lenient(payload, "turn_id")
+        let started_sec: Option<i64> = opt_i64_or_f64(payload, "started_at")
+        let started_ms: Option<i64> = match started_sec {
+            .Some(sec) => .Some(sec * 1000),
+            .None => parsed_ts,
+        }
+        let _ = core.accounting.codex_usage_decision(
+            mut cp.accounting,
+            .TaskStarted { turn_id: turn_id.clone(), started_ms },
+            cp.source_id,
+            "",
+            identities,
+        )
+        cp.speed_turn = if !turn_id.is_empty() { turn_id } else { cp.accounting.turn_id.clone() }
+        cp.turn_tier = opt_str_lenient(payload, "service_tier")
+        let inferred: str = infer_model_from_obj(payload)
+        if !inferred.is_empty() { cp.raw_model = inferred }
+        return false
+    }
+
+    let is_structured: bool = obj_type == "token_usage_record"
+    let is_notif: bool = obj_type == "event_msg" && p_type == "token_count"
+    if !is_structured && !is_notif { return false }
+
+    // Observe rate limits (history + live fallback).
+    observe_rate_limits(mut cp, payload, observed_at_ms, !cp.accounting.inherited)
+
+    let physical_id: str = "codex:position:${cp.source_id}:${cp.generation}:${offset_after_line}"
+    let event: core.accounting.CodexEvent = if is_structured {
+        let usage_vec: Option<core.types.TokenVector> = match opt_obj_lenient(payload, "usage") {
+            .Some(u) => extract_token_vector(u),
+            .None => .None,
+        }
+        let thread_vec: Option<core.types.TokenVector> = match opt_obj_lenient(payload, "thread_token_usage") {
+            .Some(u) => extract_token_vector(u),
+            .None => .None,
+        }
+        let turn_vec: Option<core.types.TokenVector> = match opt_obj_lenient(payload, "turn_token_usage") {
+            .Some(u) => extract_token_vector(u),
+            .None => .None,
+        }
+        .TokenUsageRecord {
+            timestamp_raw: ts_raw,
+            timestamp_ms: observed_at_ms,
+            thread_id: opt_str_lenient(payload, "thread_id"),
+            turn_id: opt_str_lenient(payload, "turn_id"),
+            response_id: opt_str_lenient(payload, "response_id"),
+            usage: usage_vec,
+            thread_total: thread_vec,
+            turn_total: turn_vec,
+        }
+    } else {
+        let info_opt: Option<std.json.Cursor> = opt_obj_lenient(payload, "info")
+        let last_vec: Option<core.types.TokenVector> = match info_opt {
+            .Some(info) => match opt_obj_lenient(info, "last_token_usage") {
+                .Some(u) => extract_token_vector(u),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let total_vec: Option<core.types.TokenVector> = match info_opt {
+            .Some(info) => match opt_obj_lenient(info, "total_token_usage") {
+                .Some(u) => extract_token_vector(u),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        .TokenCountNotification {
+            timestamp_raw: ts_raw,
+            timestamp_ms: observed_at_ms,
+            last_usage: last_vec,
+            total_usage: total_vec,
+        }
+    }
+
+    let .Some(decision) = core.accounting.codex_usage_decision(
+        mut cp.accounting,
+        event,
+        cp.source_id,
+        physical_id,
+        identities,
+    ) else {
+        return false
+    }
+
+    if decision.kind == .Alias {
+        if decision.observation_key is .Some(ok) {
+            identities.insert(ok, cp.source_id.clone())
+        }
+        if decision.response_key is .Some(rk) {
+            identities.insert(rk, cp.source_id.clone())
+        }
+        return false
+    }
+
+    // Register newly accepted identity keys.
+    identities.insert(decision.identity_key.clone(), cp.source_id.clone())
+    if decision.observation_key is .Some(ok) {
+        identities.insert(ok, cp.source_id.clone())
+    }
+    if decision.response_key is .Some(rk) {
+        identities.insert(rk, cp.source_id.clone())
+    }
+
+    // Resolve model slug.
+    let model: str = infer_model_from_obj(payload)
+    if model.is_empty() && is_notif {
+        if opt_obj_lenient(payload, "info") is .Some(info) {
+            model = infer_model_from_obj(info)
+        }
+    }
+    if model.is_empty() && is_structured {
+        if opt_obj_lenient(payload, "usage") is .Some(u) {
+            model = infer_model_from_obj(u)
+        }
+    }
+    if model.is_empty() {
+        model = if !cp.raw_model.is_empty() { cp.raw_model.clone() } else { "codex" }
+    } else {
+        cp.raw_model = model.clone()
+    }
+
+    // Resolve speed tier: payload.service_tier -> turn_tier (same turn) -> SpeedJournal lookup.
+    let p_turn: str = opt_str_lenient(payload, "turn_id")
+    let turn: str = if !p_turn.is_empty() { p_turn } else { cp.speed_turn.clone() }
+    let p_tier: str = opt_str_lenient(payload, "service_tier")
+    let speed: core.types.CodexSpeed = if !p_tier.is_empty() {
+        core.types.parse_codex_speed(p_tier)
+    } else if turn == cp.speed_turn && !cp.turn_tier.is_empty() {
+        core.types.parse_codex_speed(cp.turn_tier)
+    } else {
+        journal_idx.lookup(cp.accounting.session_id, turn)
+    }
+
+    // Split raw input into non-cached input and cached input; output already includes reasoning.
+    let raw_in: u64 = decision.usage.input
+    let cached_in: u64 = if decision.usage.cached > raw_in { raw_in } else { decision.usage.cached }
+    let non_cached_in: u64 = raw_in - cached_in
+    let out_tok: u64 = decision.usage.output
+    if non_cached_in + cached_in + out_tok == 0 { return false }
+
+    let cost_usd: f64 = core.credits.estimate_api_cost_usd(
+        model,
+        observed_at_ms,
+        non_cached_in,
+        cached_in,
+        out_tok,
+        0,
+    )
+    core.cycles.add_history_usage(
+        mut cp.history,
+        observed_at_ms,
+        model,
+        speed,
+        non_cached_in,
+        cached_in,
+        out_tok,
+        cost_usd,
+    )
+    true
+}
+
+/// Incrementally scan a Codex `.jsonl` or `.jsonl.zst` file using O(1) 8 KB anchor checkpointing.
+pub fn scan_codex_file(
+    file_path: str,
+    source_id: str,
+    prev_cp: Option<ingest.checkpoint.FileCheckpoint>,
+    mut identities: Map<str, str>,
+    journal_idx: ingest.speed_journal.SpeedJournalIndex,
+    now_ms: i64,
+) -> CodexScanOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let st: std.sys.Stat = std.sys.Fs.stat(file_path)?
+    let file_size: u64 = st.len
+    let mtime_ns: i64 = st.modified.ns
+    let fallback_ts_ms: i64 = if mtime_ns > 0 { mtime_ns / 1_000_000 } else { now_ms }
+    let is_archive: bool = ingest.zstd_stream.is_codex_archive(file_path)
+
+    if is_archive {
+        let plan: ingest.checkpoint.ScanStartPlan = ingest.checkpoint.plan_archive_scan(prev_cp, file_size, mtime_ns)
+        if plan is .Unchanged {
+            let .Some(existing) = prev_cp else {
+                return CodexScanOutcome {
+                    checkpoint: ingest.checkpoint.FileCheckpoint { source_id: source_id.clone(), file_path: file_path.clone(), is_archive: true, ..ingest.checkpoint.FileCheckpoint {} },
+                    skipped_unchanged: true,
+                    bytes_read: 0,
+                    events_added: 0,
+                }
+            }
+            return CodexScanOutcome {
+                checkpoint: existing.clone(),
+                skipped_unchanged: true,
+                bytes_read: 0,
+                events_added: 0,
+            }
+        }
+        let gen: u64 = match plan {
+            .Rebase { generation } => generation,
+            _ => 0,
+        }
+        let fd: std.os.Fd = std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
+        defer {
+            let _ = try std.sys.Fs.close(move fd)
+        }
+        let opts: std.compress.zstd.DecodeOptions = std.compress.zstd.DecodeOptions.strict_window(
+            std.u64.MAX,
+            std.compress.zstd.MAX_DECODE_WINDOW,
+        )
+        let decoder: std.compress.zstd.Decoder = std.compress.zstd.Decoder.with_options(opts)
+        let cp: ingest.checkpoint.FileCheckpoint = ingest.checkpoint.FileCheckpoint {
+            source_id: source_id.clone(),
+            file_path: file_path.clone(),
+            is_archive: true,
+            file_size,
+            mtime_ns,
+            parsed_offset: 0,
+            generation: gen,
+            accounting: core.accounting.new_accounting_state(gen),
+            ..ingest.checkpoint.FileCheckpoint {}
+        }
+        let added: u64 = 0
+        let comp_cursor: u64 = 0
+        let comp_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+        let out_vec: Vec<u8> = Vec.with_capacity(STREAM_CHUNK_BYTES)
+        let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pending_base_offset: u64 = 0
+
+        while comp_cursor < file_size {
+            comp_chunk.clear()
+            let to_read: u64 = if file_size - comp_cursor < STREAM_CHUNK_BYTES {
+                file_size - comp_cursor
+            } else {
+                STREAM_CHUNK_BYTES
+            }
+            let n: u64 = std.sys.Fs.read_at(fd, comp_cursor, to_read, mut comp_chunk)?
+            if n == 0 { break }
+            comp_cursor += n
+
+            let c_view: [u8] = comp_chunk.view_of()
+            let c_off: u64 = 0
+            while c_off < c_view.len {
+                out_vec.clear()
+                let (consumed_in, produced_out): (u64, u64) = decoder.push_bounded(
+                    c_view[c_off..c_view.len],
+                    STREAM_CHUNK_BYTES,
+                    mut out_vec,
+                )?
+                c_off += consumed_in
+                if produced_out > 0 {
+                    pending.push_bytes(out_vec.view_of())
+                    let buf_view: [u8] = pending.view_of()
+                    let split: ingest.zstd_stream.LineSplitResult = ingest.zstd_stream.split_jsonl_ranges(buf_view, false)
+                    for r in split.ranges {
+                        let line_end_off: u64 = pending_base_offset + r.1 + 1
+                        if scan_codex_line(mut cp, buf_view[r.0..r.1], line_end_off, mut identities, journal_idx, fallback_ts_ms) {
+                            added += 1
+                        }
+                    }
+                    if split.consumed_bytes > 0 {
+                        let rem_len: u64 = buf_view.len - split.consumed_bytes
+                        let next_pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem_len)
+                        if rem_len > 0 {
+                            next_pending.push_bytes(buf_view[split.consumed_bytes..buf_view.len])
+                        }
+                        pending = next_pending
+                        pending_base_offset += split.consumed_bytes
+                    }
+                    if pending.len() > ingest.zstd_stream.MAX_JSONL_LINE_BYTES {
+                        pending_base_offset += pending.len()
+                        pending.clear()
+                    }
+                }
+                if consumed_in == 0 && produced_out == 0 { break }
+            }
+        }
+        out_vec.clear()
+        let _tail_out: u64 = decoder.finish(mut out_vec)?
+        if !out_vec.is_empty() {
+            pending.push_bytes(out_vec.view_of())
+        }
+        if !pending.is_empty() {
+            let tail_view: [u8] = pending.view_of()
+            let split: ingest.zstd_stream.LineSplitResult = ingest.zstd_stream.split_jsonl_ranges(tail_view, true)
+            for r in split.ranges {
+                let line_end_off: u64 = pending_base_offset + r.1 + 1
+                if scan_codex_line(mut cp, tail_view[r.0..r.1], line_end_off, mut identities, journal_idx, fallback_ts_ms) {
+                    added += 1
+                }
+            }
+            pending_base_offset += split.consumed_bytes
+        }
+        cp.parsed_offset = pending_base_offset
+        return CodexScanOutcome {
+            checkpoint: cp,
+            skipped_unchanged: false,
+            bytes_read: file_size,
+            events_added: added,
+        }
+    }
+
+    // Plain JSONL file: O(1) 8 KB anchor validation + streaming `read_at` from `start_offset`.
+    let fd: std.os.Fd = std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+
+    let plan: ingest.checkpoint.ScanStartPlan = ingest.checkpoint.plan_jsonl_scan(prev_cp, fd, file_size, mtime_ns)?
+    if plan is .Unchanged {
+        let .Some(existing) = prev_cp else {
+            return CodexScanOutcome {
+                checkpoint: ingest.checkpoint.FileCheckpoint { source_id: source_id.clone(), file_path: file_path.clone(), ..ingest.checkpoint.FileCheckpoint {} },
+                skipped_unchanged: true,
+                bytes_read: 0,
+                events_added: 0,
+            }
+        }
+        return CodexScanOutcome {
+            checkpoint: existing.clone(),
+            skipped_unchanged: true,
+            bytes_read: 0,
+            events_added: 0,
+        }
+    }
+
+    let start_offset: u64 = 0
+    let cp: ingest.checkpoint.FileCheckpoint = match plan {
+        .Resume { start_offset: so } => {
+            start_offset = so
+            match prev_cp {
+                .Some(existing) => existing.clone(),
+                .None => ingest.checkpoint.FileCheckpoint {
+                    source_id: source_id.clone(),
+                    file_path: file_path.clone(),
+                    accounting: core.accounting.new_accounting_state(0),
+                    ..ingest.checkpoint.FileCheckpoint {}
+                },
+            }
+        },
+        .Rebase { generation } => {
+            start_offset = 0
+            ingest.checkpoint.FileCheckpoint {
+                source_id: source_id.clone(),
+                file_path: file_path.clone(),
+                generation,
+                accounting: core.accounting.new_accounting_state(generation),
+                ..ingest.checkpoint.FileCheckpoint {}
+            }
+        },
+        .Unchanged => ingest.checkpoint.FileCheckpoint {},
+    }
+
+    let cursor: u64 = start_offset
+    let bytes_read: u64 = 0
+    let events_added: u64 = 0
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_base_offset: u64 = start_offset
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+
+    while cursor < file_size {
+        chunk.clear()
+        let to_read: u64 = if file_size - cursor < STREAM_CHUNK_BYTES { file_size - cursor } else { STREAM_CHUNK_BYTES }
+        let n: u64 = std.sys.Fs.read_at(fd, cursor, to_read, mut chunk)?
+        if n == 0 { break }
+        cursor += n
+        bytes_read += n
+        pending.push_bytes(chunk.view_of())
+
+        let buf_view: [u8] = pending.view_of()
+        let split: ingest.zstd_stream.LineSplitResult = ingest.zstd_stream.split_jsonl_ranges(buf_view, false)
+        for r in split.ranges {
+            let line_end_off: u64 = pending_base_offset + r.1 + 1
+            if scan_codex_line(mut cp, buf_view[r.0..r.1], line_end_off, mut identities, journal_idx, fallback_ts_ms) {
+                events_added += 1
+            }
+        }
+        if split.consumed_bytes > 0 {
+            let rem_len: u64 = buf_view.len - split.consumed_bytes
+            let next_pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem_len)
+            if rem_len > 0 {
+                next_pending.push_bytes(buf_view[split.consumed_bytes..buf_view.len])
+            }
+            pending = next_pending
+            pending_base_offset += split.consumed_bytes
+        }
+        if pending.len() > ingest.zstd_stream.MAX_JSONL_LINE_BYTES {
+            // Skip oversized trailing partial line so memory stays bounded.
+            pending_base_offset += pending.len()
+            pending.clear()
+        }
+    }
+
+    // If a non-empty valid JSON trailing line sits at EOF without `\n`, try parsing it once without advancing past incomplete JSON.
+    let final_offset: u64 = pending_base_offset
+    if !pending.is_empty() {
+        let tail_view: [u8] = pending.view_of()
+        let probe: std.json.Cursor = std.json.Cursor.new(tail_view)
+        let valid_tail: bool = try {
+            let _ = probe.kind()?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if valid_tail {
+            let end_off: u64 = pending_base_offset + tail_view.len
+            if scan_codex_line(mut cp, tail_view, end_off, mut identities, journal_idx, fallback_ts_ms) {
+                events_added += 1
+            }
+            final_offset = end_off
+        }
+    }
+
+    let anchors: (str, str) = compute_anchors_safe(fd, final_offset)?
+    cp.file_path = file_path.clone()
+    cp.file_size = file_size
+    cp.mtime_ns = mtime_ns
+    cp.parsed_offset = final_offset
+    cp.head_hash_4k = anchors.0
+    cp.tail_hash_4k = anchors.1
+
+    CodexScanOutcome {
+        checkpoint: cp,
+        skipped_unchanged: false,
+        bytes_read,
+        events_added,
+    }
+}
+
+priv fn compute_anchors_safe(fd: std.os.Fd, offset: u64) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ingest.checkpoint.compute_anchor_hashes_fd(fd, offset)?
+}
+
+/// Extract a canonical Codex session dedupe key from a rollout filename (UUID suffix or stem).
+pub fn codex_source_id_for_path(file_path: str) -> str {
+    let norm: str = file_path.replace("\\", "/")
+    let parts: Vec<str> = norm.split("/")
+    let base: str = if !parts.is_empty() { parts[parts.len() - 1].clone() } else { norm }
+    let lower: str = core.types.ascii_lower(base)
+    let stem: str = if lower.ends_with(".jsonl.zst") {
+        let s: view str = lower[0..(lower.len() - 10)]
+        s.to_owned()
+    } else if lower.ends_with(".jsonl") {
+        let s: view str = lower[0..(lower.len() - 6)]
+        s.to_owned()
+    } else {
+        lower
+    }
+    // Check trailing 36-char UUID (`8-4-4-4-12`).
+    if stem.len() >= 36 {
+        let tail_start: u64 = stem.len() - 36
+        let cand: view str = stem[tail_start..stem.len()]
+        if cand.byte(8) == '-' && cand.byte(13) == '-' && cand.byte(18) == '-' && cand.byte(23) == '-' {
+            return "codex:${cand.to_owned()}"
+        }
+    }
+    "codex:$stem"
+}
+
+/// Recursively discover Codex `.jsonl` and `.jsonl.zst` files under `root_dir`, preferring plain `.jsonl`
+/// over compressed `.jsonl.zst` when both share the same session ID.
+pub fn discover_codex_files(root_dirs: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let seen_ids: Vec<str> = []
+    let seen_paths: Vec<str> = []
+    let seen_archive: Vec<bool> = []
+
+    for root in root_dirs {
+        let found: Vec<str> = []
+        walk_codex_dir(root, mut found, 0)
+        for path in found {
+            let sid: str = codex_source_id_for_path(path)
+            let arch: bool = ingest.zstd_stream.is_codex_archive(path)
+            let matched: bool = for i in 0..seen_ids.len() {
+                if seen_ids[i] == sid {
+                    // Plain `.jsonl` always wins over `.jsonl.zst`.
+                    if seen_archive[i] && !arch {
+                        seen_paths[i] = path.clone()
+                        seen_archive[i] = false
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                seen_ids.push(sid)
+                seen_paths.push(path.clone())
+                seen_archive.push(arch)
+            }
+        }
+    }
+
+    let out: Vec<(str, str)> = Vec.with_capacity(seen_ids.len())
+    for i in 0..seen_ids.len() {
+        out.push((seen_ids[i].clone(), seen_paths[i].clone()))
+    }
+    out
+}
+
+priv fn walk_codex_dir(dir: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for e in entries {
+        let full: str = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            walk_codex_dir(full, mut out, depth + 1)
+        } else if e.kind == .File {
+            let lower: str = core.types.ascii_lower(e.name)
+            if lower.ends_with(".jsonl") || lower.ends_with(".jsonl.zst") {
+                out.push(full)
+            }
+        }
+    }
+}

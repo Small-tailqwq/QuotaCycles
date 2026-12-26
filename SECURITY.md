@@ -1,6 +1,6 @@
 # Security Policy
 
-WhereMyTokens reads local AI coding tool data and may use local provider credentials to fetch usage snapshots for enabled providers. Please report security issues privately.
+HemoQuota reads local AI coding tool data and may use local provider credentials to fetch usage snapshots for enabled providers. Please report security issues privately.
 
 ## Reporting A Vulnerability
 

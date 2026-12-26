@@ -1,0 +1,262 @@
+namespace ingest.tests
+
+/// Mock multi-batch `SqliteRo` layer returning >2,048 rows across 2 batches to verify loop-drain.
+priv layer MultiBatchSqliteRo: hemoquota.ffi.SqliteRo {
+    fn poll_speed_tags(db_path: str, after_id: i64, max_rows: u32) -> hemoquota.ffi.SpeedTagBatch {
+        let _ = db_path
+        let limit: i64 = max_rows.to_i64()
+        if after_id == 0 {
+            let rows: Vec<hemoquota.ffi.SpeedTagRow> = Vec.with_capacity(max_rows.to_u64())
+            for i in 1..=limit {
+                rows.push(hemoquota.ffi.SpeedTagRow {
+                    id: i,
+                    thread_id: "th-big",
+                    turn_id: "turn-$i",
+                    service_tier: "priority",
+                })
+            }
+            return hemoquota.ffi.SpeedTagBatch { rows, max_id: limit, available: true }
+        }
+        if after_id == limit {
+            let last_id: i64 = limit + 1
+            let rows: Vec<hemoquota.ffi.SpeedTagRow> = [
+                hemoquota.ffi.SpeedTagRow {
+                    id: last_id,
+                    thread_id: "th-big",
+                    turn_id: "turn-tail",
+                    service_tier: "ultrafast",
+                },
+            ]
+            return hemoquota.ffi.SpeedTagBatch { rows, max_id: last_id, available: true }
+        }
+        hemoquota.ffi.SpeedTagBatch { rows: [], max_id: after_id, available: true }
+    }
+
+    fn read_skydive_timestamps(db_path: str, since_ms: i64) -> hemoquota.ffi.SkydiveTimestamps {
+        let _ = db_path
+        let _ = since_ms
+        hemoquota.ffi.SkydiveTimestamps { timestamps_ms: [], available: false }
+    }
+}
+
+test "ingest: O(1) 8KB anchor checkpoint resumes on append and rebases on rewrite" {
+    provide { std.sys.MemFs } {
+        let p: str = "/codex/sessions/2026/12/20/rollout-11111111-2222-3333-4444-555555555555.jsonl"
+        std.sys.Fs.make_dir_all("/codex/sessions/2026/12/20")?
+
+        let line1: str = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"payload\":{\"id\":\"11111111-2222-3333-4444-555555555555\",\"creator_account_id\":\"acct_abc\",\"account_scoped\":true,\"model\":\"gpt-6.3-astra\"}}\n"
+        let line2: str = "{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"payload\":{\"thread_id\":\"11111111-2222-3333-4444-555555555555\",\"turn_id\":\"turn-1\",\"response_id\":\"resp-1\",\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":1000000,\"cached_input_tokens\":400000,\"output_tokens\":200000,\"reasoning_output_tokens\":50000},\"thread_token_usage\":{\"input_tokens\":1000000,\"cached_input_tokens\":400000,\"output_tokens\":200000,\"reasoning_output_tokens\":50000},\"turn_token_usage\":{\"input_tokens\":1000000,\"cached_input_tokens\":400000,\"output_tokens\":200000,\"reasoning_output_tokens\":50000}}}\n"
+
+        let init_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        init_buf.push_str(line1)
+        init_buf.push_str(line2)
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move init_buf))?
+
+        let ids: Map<str, str> = Map.new()
+        let journal_idx: ingest.speed_journal.SpeedJournalIndex = ingest.speed_journal.SpeedJournalIndex.empty()
+        let o1: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:11111111-2222-3333-4444-555555555555",
+            .None,
+            mut ids,
+            journal_idx,
+            1_797_760_000_000,
+        )?
+        assert !o1.skipped_unchanged
+        assert o1.events_added == 1
+        assert o1.checkpoint.history.usage.len() == 1
+        // Non-cached input = 1,000,000 - 400,000 = 600,000; cached = 400,000; output = 200,000 (reasoning NOT double-added).
+        assert o1.checkpoint.history.usage[0].input == 600_000
+        assert o1.checkpoint.history.usage[0].cached == 400_000
+        assert o1.checkpoint.history.usage[0].output == 200_000
+        assert o1.checkpoint.history.usage[0].speed == .Fast
+        assert o1.checkpoint.history.account_scoped
+
+        // Unchanged scan skips in O(1) with 0 bytes read.
+        let o2: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:11111111-2222-3333-4444-555555555555",
+            .Some(o1.checkpoint.clone()),
+            mut ids,
+            journal_idx,
+            1_797_760_100_000,
+        )?
+        assert o2.skipped_unchanged
+        assert o2.bytes_read == 0
+
+        // Append a 3rd line -> resumes strictly from `parsed_offset` (reads only appended bytes!).
+        let line3: str = "{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-20T10:02:00Z\",\"payload\":{\"thread_id\":\"11111111-2222-3333-4444-555555555555\",\"turn_id\":\"turn-2\",\"response_id\":\"resp-2\",\"usage\":{\"input_tokens\":500000,\"cached_input_tokens\":100000,\"output_tokens\":100000,\"reasoning_output_tokens\":20000},\"thread_token_usage\":{\"input_tokens\":1500000,\"cached_input_tokens\":500000,\"output_tokens\":300000,\"reasoning_output_tokens\":70000},\"turn_token_usage\":{\"input_tokens\":500000,\"cached_input_tokens\":100000,\"output_tokens\":100000,\"reasoning_output_tokens\":20000}}}\n"
+        let app_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        app_buf.push_str(line1)
+        app_buf.push_str(line2)
+        app_buf.push_str(line3)
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move app_buf))?
+
+        let o3: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:11111111-2222-3333-4444-555555555555",
+            .Some(o1.checkpoint.clone()),
+            mut ids,
+            journal_idx,
+            1_797_760_200_000,
+        )?
+        assert !o3.skipped_unchanged
+        assert o3.bytes_read == line3.len()
+        assert o3.events_added == 1
+        assert o3.checkpoint.generation == 0
+        assert o3.checkpoint.history.usage.len() == 2
+
+        // Rewrite head of file -> anchor mismatch forces rebase (generation bumps to 1).
+        let rewritten: str = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-20T11:00:00Z\",\"payload\":{\"id\":\"11111111-2222-3333-4444-555555555555\",\"model\":\"gpt-6.2-sol\"}}\n"
+        let rw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        rw_buf.push_str(rewritten)
+        rw_buf.push_str(line2)
+        rw_buf.push_str(line3)
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move rw_buf))?
+
+        let o4: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:11111111-2222-3333-4444-555555555555",
+            .Some(o3.checkpoint),
+            mut ids,
+            journal_idx,
+            1_797_760_300_000,
+        )?
+        assert o4.checkpoint.generation == 1
+    }
+}
+
+test "ingest: strict extract_token_vector rejects negative/float/string and accepts cached-only; float resets_at parsed" {
+    let ok_cached_only: str = "{\"cached_input_tokens\":5}"
+    let v1: Option<core.types.TokenVector> = ingest.codex_scanner.extract_token_vector(
+        std.json.Cursor.new(std.bytes.of_str(ok_cached_only).view_of()),
+    )
+    assert v1 == .Some(core.types.TokenVector { input: 0, cached: 0, output: 0, reasoning: 0 })
+
+    let bad_neg: str = "{\"input_tokens\":100,\"cached_input_tokens\":-1}"
+    assert ingest.codex_scanner.extract_token_vector(
+        std.json.Cursor.new(std.bytes.of_str(bad_neg).view_of()),
+    ).is_none()
+
+    let bad_float: str = "{\"input_tokens\":100.5,\"output_tokens\":20}"
+    assert ingest.codex_scanner.extract_token_vector(
+        std.json.Cursor.new(std.bytes.of_str(bad_float).view_of()),
+    ).is_none()
+
+    let bad_str: str = "{\"input_tokens\":\"100\",\"output_tokens\":20}"
+    assert ingest.codex_scanner.extract_token_vector(
+        std.json.Cursor.new(std.bytes.of_str(bad_str).view_of()),
+    ).is_none()
+
+    // Float resets_at (1798000000.0) in token_count rate_limits must be observed accurately.
+    let cp: ingest.checkpoint.FileCheckpoint = ingest.checkpoint.FileCheckpoint {
+        source_id: "codex:flt",
+        accounting: core.accounting.new_accounting_state(0),
+        ..ingest.checkpoint.FileCheckpoint {}
+    }
+    let ids: Map<str, str> = Map.new()
+    let line: str = "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"plan_type\":\"pro100\",\"secondary\":{\"window_minutes\":10080.0,\"used_percent\":42.0,\"resets_at\":1798000000.0}}}}"
+    let _ = ingest.codex_scanner.scan_codex_line(
+        mut cp,
+        std.bytes.of_str(line).view_of(),
+        line.len(),
+        mut ids,
+        ingest.speed_journal.SpeedJournalIndex.empty(),
+        1_797_760_000_000,
+    )
+    assert cp.live_7d_pct == .Some(42.0)
+    assert cp.live_7d_reset_ms == 1_798_000_000_000
+}
+
+test "ingest: zstd archive roundtrip parses once and skips unchanged" {
+    provide { std.sys.MemFs } {
+        let p: str = "/codex/archived_sessions/rollout-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl.zst"
+        std.sys.Fs.make_dir_all("/codex/archived_sessions")?
+        let raw_jsonl: str = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-10T08:00:00Z\",\"payload\":{\"id\":\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\",\"model\":\"gpt-6.3-astra\"}}\n{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-10T08:05:00Z\",\"payload\":{\"thread_id\":\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\",\"turn_id\":\"t1\",\"response_id\":\"rz1\",\"usage\":{\"input_tokens\":200000,\"cached_input_tokens\":50000,\"output_tokens\":40000,\"reasoning_output_tokens\":10000},\"thread_token_usage\":{\"input_tokens\":200000,\"cached_input_tokens\":50000,\"output_tokens\":40000,\"reasoning_output_tokens\":10000},\"turn_token_usage\":{\"input_tokens\":200000,\"cached_input_tokens\":50000,\"output_tokens\":40000,\"reasoning_output_tokens\":10000}}}\n"
+        let compressed: Vec<u8> = std.compress.zstd.compress(std.bytes.of_str(raw_jsonl).view_of())
+        std.sys.Fs.write(p, compressed)?
+
+        let ids: Map<str, str> = Map.new()
+        let journal_idx: ingest.speed_journal.SpeedJournalIndex = ingest.speed_journal.SpeedJournalIndex.empty()
+        let o1: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            .None,
+            mut ids,
+            journal_idx,
+            1_797_760_000_000,
+        )?
+        assert o1.checkpoint.is_archive
+        assert o1.events_added == 1
+        assert o1.checkpoint.history.usage[0].input == 150_000
+
+        let o2: ingest.codex_scanner.CodexScanOutcome = ingest.codex_scanner.scan_codex_file(
+            p,
+            "codex:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            .Some(o1.checkpoint),
+            mut ids,
+            journal_idx,
+            1_797_760_100_000,
+        )?
+        assert o2.skipped_unchanged
+    }
+}
+
+test "ingest: speed journal O(1) index, stub handling, and >2048 multi-batch drain" {
+    let j: ingest.speed_journal.SpeedJournal = ingest.speed_journal.SpeedJournal {}
+    provide { hemoquota.ffi.StubSqliteRo } {
+        assert ingest.speed_journal.poll_speed_journal(mut j, "/nonexistent/logs_2.sqlite") == 0
+    }
+
+    // Drain >2,048 rows across multiple batches in a single poll call.
+    let big: ingest.speed_journal.SpeedJournal = ingest.speed_journal.SpeedJournal {}
+    provide { MultiBatchSqliteRo } {
+        let added: u64 = ingest.speed_journal.poll_speed_journal(mut big, "/fake/logs_2.sqlite")
+        assert added == 2049
+        assert big.cursor_id == 2049
+        let idx: ingest.speed_journal.SpeedJournalIndex = big.build_index()
+        assert idx.lookup("th-big", "turn-1") == .Fast
+        assert idx.lookup("th-big", "turn-tail") == .Ultrafast
+    }
+}
+
+test "ingest: read-only bench_scan_dir runs cold + warm passes without writing files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/bench/2026/12/20")?
+        let f1: str = "/bench/2026/12/20/rollout-11111111-2222-3333-4444-555555555555.jsonl"
+        let body: str = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"payload\":{\"id\":\"11111111-2222-3333-4444-555555555555\",\"model\":\"gpt-6.3-astra\"}}\n{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"payload\":{\"thread_id\":\"11111111-2222-3333-4444-555555555555\",\"turn_id\":\"t1\",\"response_id\":\"rb1\",\"usage\":{\"input_tokens\":1000,\"cached_input_tokens\":200,\"output_tokens\":100,\"reasoning_output_tokens\":10},\"thread_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":200,\"output_tokens\":100,\"reasoning_output_tokens\":10},\"turn_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":200,\"output_tokens\":100,\"reasoning_output_tokens\":10}}}\n"
+        std.sys.Fs.write(f1, std.bytes.of_str(body))?
+
+        let stats: app.service.BenchScanStats = app.service.bench_scan_dir("/bench", 1_797_760_000_000)
+        assert stats.files_total == 1
+        assert stats.cold_bytes_read == body.len()
+        assert stats.cold_events == 1
+        assert stats.warm_files_cached == 1
+        assert stats.warm_bytes_read == 0
+        let line: str = app.service.format_bench_scan(stats)
+        assert line.contains("files=1") && line.contains("warm_cached=1")
+    }
+}
+
+test "service: pick_latest_codex_fallback always selects newest timestamp regardless of order" {
+    let old_cp: ingest.checkpoint.FileCheckpoint = ingest.checkpoint.FileCheckpoint {
+        source_id: "old",
+        live_7d_pct: .Some(18.0),
+        live_7d_reset_ms: 1_795_000_000_000,
+        live_7d_ts_ms: 1_794_500_000_000,
+        live_plan: "pro100",
+        ..ingest.checkpoint.FileCheckpoint {}
+    }
+    let new_cp: ingest.checkpoint.FileCheckpoint = ingest.checkpoint.FileCheckpoint {
+        source_id: "new",
+        live_7d_pct: .Some(98.0),
+        live_7d_reset_ms: 1_798_321_939_000,
+        live_7d_ts_ms: 1_798_115_000_000,
+        live_plan: "prolite",
+        ..ingest.checkpoint.FileCheckpoint {}
+    }
+    let (_, r7, pl) = app.service.pick_latest_codex_fallback([old_cp, new_cp], .None)
+    assert r7.0 == .Some(98.0)
+    assert r7.1 == 1_798_321_939_000
+    assert pl.0 == "prolite"
+}

@@ -1,0 +1,487 @@
+/// Codex quota usage & reset-credits API client (read-only over WinHTTP FFI).
+namespace hemoquota.net
+
+pub const CODEX_USER_AGENT: str = "codex-cli"
+pub const CODEX_WINDOW_5H_MS: i64 = 18_000_000i64
+pub const CODEX_WINDOW_7D_MS: i64 = 604_800_000i64
+
+@derive(Copy, Eq)
+pub enum CodexApiStatusCode {
+    Ok
+    NoCredentials
+    UnsupportedEndpoint
+    ProxyRequired
+    Timeout
+    Network
+    Unauthorized
+    Forbidden
+    RateLimited
+    SchemaChanged
+    HttpError
+}
+
+@derive(Copy, Eq)
+pub struct CodexQuotaWindow {
+    pub duration_ms: i64
+    pub used_pct: f64
+    pub resets_at_ms: Option<i64>
+}
+
+@derive(Eq)
+pub struct CodexCreditsBalance {
+    pub has_credits: bool
+    pub unlimited: bool
+    pub balance: Option<str>
+}
+
+@derive(Eq)
+pub struct CodexUsagePayload {
+    pub windows: Vec<CodexQuotaWindow>
+    pub plan: str
+    pub credits: Option<CodexCreditsBalance>
+}
+
+@derive(Eq)
+pub struct CodexResetCredit {
+    pub status: str
+    pub expires_at_utc: Option<str>
+}
+
+@derive(Eq)
+pub struct CodexResetCreditsPayload {
+    pub available_count: u64
+    pub total_earned_count: u64
+    pub credits: Vec<CodexResetCredit>
+}
+
+@derive(Eq)
+pub struct CodexUsageResult {
+    pub usage: Option<CodexUsagePayload>
+    pub status: CodexApiStatusCode
+    pub http_status: u32
+    pub retry_after_ms: i64
+    pub detail: str
+}
+
+@derive(Eq)
+pub struct CodexResetCreditsResult {
+    pub data: Option<CodexResetCreditsPayload>
+    pub status: CodexApiStatusCode
+    pub http_status: u32
+    pub detail: str
+}
+
+pub fn format_codex_headers(access_token: str, account_id: Option<str>) -> str {
+    let out: str = "Authorization: Bearer "
+    out.push(access_token)
+    out.push("\r\nAccept: application/json\r\nUser-Agent: ")
+    out.push(CODEX_USER_AGENT)
+    out.push("\r\n")
+    if account_id is .Some(aid) {
+        if !aid.is_empty() {
+            out.push("ChatGPT-Account-Id: ")
+            out.push(aid)
+            out.push("\r\n")
+        }
+    }
+    out
+}
+
+priv fn clamp_pct(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
+}
+
+priv fn cur_opt_num(c: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        if c.opt_field(key)? is .Some(f) {
+            let k = f.kind()?
+            if k is .Number {
+                return .Some(f.as_f64()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_codex_window(c: std.json.Cursor, now_ms: i64) -> Option<CodexQuotaWindow> {
+    let used_pct: f64 = if cur_opt_num(c, "remaining_percent") is .Some(rem) {
+        clamp_pct(100.0 - rem)
+    } else if cur_opt_num(c, "remaining_percentage") is .Some(rem) {
+        clamp_pct(100.0 - rem)
+    } else if cur_opt_num(c, "used_percent") is .Some(u) {
+        clamp_pct(u)
+    } else if cur_opt_num(c, "used_percentage") is .Some(u) {
+        clamp_pct(u)
+    } else if cur_opt_num(c, "utilization") is .Some(u) {
+        clamp_pct(if u <= 1.0 { u * 100.0 } else { u })
+    } else {
+        return .None
+    }
+
+    let minutes: i64 = if cur_opt_num(c, "window_minutes") is .Some(m) {
+        if m > 0.0 { (m + 0.5).to_i64() } else { 0i64 }
+    } else if cur_opt_num(c, "limit_window_seconds") is .Some(s) {
+        if s > 0.0 { ((s + 59.999) / 60.0).to_i64() } else { 0i64 }
+    } else {
+        0i64
+    }
+
+    let duration_ms: i64 = if minutes == 300i64 {
+        CODEX_WINDOW_5H_MS
+    } else if minutes == 10_080i64 {
+        CODEX_WINDOW_7D_MS
+    } else {
+        return .None
+    }
+
+    let resets_at_ms: Option<i64> = if cur_opt_num(c, "reset_at") is .Some(r) {
+        .Some(if r > 10_000_000_000.0 { r.to_i64() } else { (r * 1000.0).to_i64() })
+    } else if cur_opt_num(c, "resets_at") is .Some(r) {
+        .Some(if r > 10_000_000_000.0 { r.to_i64() } else { (r * 1000.0).to_i64() })
+    } else if cur_opt_num(c, "reset_after_seconds") is .Some(sec) {
+        let delta = if sec < 0.0 { 0i64 } else { (sec * 1000.0).to_i64() }
+        .Some(now_ms + delta)
+    } else {
+        .None
+    }
+
+    .Some(CodexQuotaWindow { duration_ms, used_pct, resets_at_ms })
+}
+
+priv fn parse_credits_balance(c: std.json.Cursor) -> Option<CodexCreditsBalance> {
+    try {
+        if !(c.kind()? is .Object) { return .None }
+        let has_c = (c.opt_bool("has_credits")? ?? false) || (c.opt_bool("hasCredits")? ?? false)
+        let unlim = c.opt_bool("unlimited")? ?? false
+        let bal: Option<str> = if c.opt_field("balance")? is .Some(bf) {
+            match bf.kind()? {
+                .Str => .Some(bf.as_str()?)
+                .Number => {
+                    let raw_slice = bf.raw()?
+                    try { .Some(std.text.from_utf8_slice(raw_slice)?) } catch { std.Malformed { .. } => .None }
+                }
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        .Some(CodexCreditsBalance { has_credits: has_c, unlimited: unlim, balance: bal })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn parse_codex_usage_json(body: str, now_ms: i64) -> Option<CodexUsagePayload> {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        if !(root.kind()? is .Object) { return .None }
+        let source = root.opt_field("rate_limit_status")? ?? root
+        let rate_limit = match source.opt_field("rate_limit")? {
+            .Some(rl) => rl
+            .None => match root.opt_field("rate_limit")? {
+                .Some(rl) => rl
+                .None => return .None
+            }
+        }
+        if !(rate_limit.kind()? is .Object) { return .None }
+
+        let plan = source.opt_str("plan_type")? ?? (root.opt_str("plan_type")? ?? "")
+        let credits: Option<CodexCreditsBalance> = match source.opt_field("credits")? {
+            .Some(cf) => parse_credits_balance(cf)
+            .None => match root.opt_field("credits")? {
+                .Some(cf) => parse_credits_balance(cf)
+                .None => .None
+            }
+        }
+
+        let windows: Vec<CodexQuotaWindow> = []
+        let has_primary = false
+        let has_secondary = false
+        let pw_opt: Option<std.json.Cursor> = match rate_limit.opt_field("primary_window")? {
+            .Some(v) => .Some(v)
+            .None => rate_limit.opt_field("primary")?
+        }
+        if pw_opt is .Some(pw) {
+            if !(pw.kind()? is .Null) {
+                has_primary = true
+                if parse_codex_window(pw, now_ms) is .Some(w) {
+                    windows.push(w)
+                }
+            }
+        }
+        let sw_opt: Option<std.json.Cursor> = match rate_limit.opt_field("secondary_window")? {
+            .Some(v) => .Some(v)
+            .None => rate_limit.opt_field("secondary")?
+        }
+        if sw_opt is .Some(sw) {
+            if !(sw.kind()? is .Null) {
+                has_secondary = true
+                if parse_codex_window(sw, now_ms) is .Some(w) {
+                    let dup = false
+                    for existing in windows {
+                        if existing.duration_ms == w.duration_ms { dup = true }
+                    }
+                    if !dup { windows.push(w) }
+                }
+            }
+        }
+
+        if (has_primary || has_secondary) && windows.is_empty() {
+            return .None
+        }
+        .Some(CodexUsagePayload { windows, plan, credits })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn parse_codex_reset_credits_json(body: str) -> Option<CodexResetCreditsPayload> {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        if !(root.kind()? is .Object) { return .None }
+        let credits: Vec<CodexResetCredit> = []
+        let found_list = false
+        if root.opt_field("credits")? is .Some(arr) {
+            if arr.kind()? is .Array {
+                found_list = true
+                let it = arr
+                while it.next_elem()? is .Some(item) {
+                    if !(item.kind()? is .Object) { continue }
+                    let st = item.opt_str("status")? ?? "available"
+                    let exp: Option<str> = match item.opt_str("expires_at_utc")? {
+                        .Some(v) => .Some(v)
+                        .None => match item.opt_str("expires_at")? {
+                            .Some(v) => .Some(v)
+                            .None => item.opt_str("expiresAtUtc")?
+                        }
+                    }
+                    credits.push(CodexResetCredit { status: st, expires_at_utc: exp })
+                }
+            }
+        }
+        let avail_opt: Option<f64> = match cur_opt_num(root, "available_count") {
+            .Some(v) => .Some(v)
+            .None => cur_opt_num(root, "availableCount")
+        }
+        let earned_opt: Option<f64> = match cur_opt_num(root, "total_earned_count") {
+            .Some(v) => .Some(v)
+            .None => cur_opt_num(root, "totalEarnedCount")
+        }
+        if !found_list && avail_opt is .None { return .None }
+        let avail_u64 = match avail_opt {
+            .Some(v) if v >= 0.0 => (v + 0.5).to_u64()
+            _ => credits.len()
+        }
+        let earned_u64 = match earned_opt {
+            .Some(v) if v >= 0.0 => (v + 0.5).to_u64()
+            _ => 0u64
+        }
+        .Some(CodexResetCreditsPayload {
+            available_count: avail_u64,
+            total_earned_count: earned_u64,
+            credits,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn classify_codex_http_err(err: hemoquota.ffi.HttpError) -> (CodexApiStatusCode, str) {
+    match err {
+        .ProxyRequired => (.ProxyRequired, "System local proxy unavailable; Codex requests paused.")
+        .Timeout => (.Timeout, "Codex usage request timed out.")
+        .TooLarge => (.HttpError, "Codex usage response exceeded 128 KB limit.")
+        .RedirectBlocked => (.HttpError, "Codex usage redirect blocked for token safety.")
+        .BadUrl => (.UnsupportedEndpoint, "Codex usage URL must be HTTPS.")
+        _ => (.Network, "Codex usage network error.")
+    }
+}
+
+priv fn fallback_codex_usage_url(url: str) -> Option<str> {
+    if url.ends_with("/backend-api/wham/usage") {
+        let prefix: view str = url[0u64..(url.len() - 23u64)]
+        return .Some("${prefix}/api/codex/usage")
+    }
+    .None
+}
+
+priv fn fallback_codex_reset_credits_url(url: str) -> Option<str> {
+    if url.ends_with("/backend-api/wham/rate-limit-reset-credits") {
+        let prefix: view str = url[0u64..(url.len() - 42u64)]
+        return .Some("${prefix}/api/codex/rate-limit-reset-credits")
+    }
+    .None
+}
+
+pub fn fetch_codex_usage(
+    creds: CodexCredentials,
+    proxy_mode: u32,
+    now_ms: i64,
+) -> CodexUsageResult needs { hemoquota.ffi.HttpClient } {
+    if !creds.custom_base_url_valid {
+        return CodexUsageResult {
+            usage: .None,
+            status: .UnsupportedEndpoint,
+            http_status: 0u32,
+            retry_after_ms: 0i64,
+            detail: "Custom chatgpt_base_url must use chatgpt.com or chat.openai.com.",
+        }
+    }
+    let url = resolve_codex_usage_url(creds.base_url)
+    let headers = format_codex_headers(creds.access_token, creds.account_id)
+    let resp = try {
+        hemoquota.ffi.HttpClient.get(
+            url,
+            headers,
+            proxy_mode,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_TIMEOUT_MS,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_MAX_BYTES,
+        )?
+    } catch {
+        e => {
+            let (st, msg) = classify_codex_http_err(e)
+            return CodexUsageResult {
+                usage: .None,
+                status: st,
+                http_status: 0u32,
+                retry_after_ms: 0i64,
+                detail: msg,
+            }
+        }
+    }
+    // Automatic 404 fallback from /backend-api/wham/usage -> /api/codex/usage
+    if resp.status == 404u32 {
+        if fallback_codex_usage_url(url) is .Some(fb_url) {
+            resp = try {
+                hemoquota.ffi.HttpClient.get(
+                    fb_url,
+                    headers,
+                    proxy_mode,
+                    hemoquota.ffi.HQ_HTTP_DEFAULT_TIMEOUT_MS,
+                    hemoquota.ffi.HQ_HTTP_DEFAULT_MAX_BYTES,
+                )?
+            } catch {
+                e => {
+                    let (st, msg) = classify_codex_http_err(e)
+                    return CodexUsageResult {
+                        usage: .None,
+                        status: st,
+                        http_status: 0u32,
+                        retry_after_ms: 0i64,
+                        detail: msg,
+                    }
+                }
+            }
+        }
+    }
+    if resp.status == 401u32 {
+        return CodexUsageResult {
+            usage: .None, status: .Unauthorized, http_status: 401u32, retry_after_ms: 0i64,
+            detail: "Codex usage token rejected or expired.",
+        }
+    }
+    if resp.status == 403u32 {
+        return CodexUsageResult {
+            usage: .None, status: .Forbidden, http_status: 403u32, retry_after_ms: 0i64,
+            detail: "Codex usage access denied.",
+        }
+    }
+    if resp.status == 429u32 {
+        let ra_ms: i64 = resp.retry_after_sec.to_i64() * 1000i64
+        return CodexUsageResult {
+            usage: .None, status: .RateLimited, http_status: 429u32, retry_after_ms: ra_ms,
+            detail: "Codex usage endpoint rate limited (HTTP 429).",
+        }
+    }
+    if resp.status < 200u32 || resp.status >= 300u32 {
+        return CodexUsageResult {
+            usage: .None, status: .HttpError, http_status: resp.status, retry_after_ms: 0i64,
+            detail: "Codex usage endpoint returned HTTP ${resp.status}.",
+        }
+    }
+    match parse_codex_usage_json(resp.body, now_ms) {
+        .Some(payload) => CodexUsageResult {
+            usage: .Some(payload),
+            status: .Ok,
+            http_status: resp.status,
+            retry_after_ms: 0i64,
+            detail: "",
+        }
+        .None => CodexUsageResult {
+            usage: .None,
+            status: .SchemaChanged,
+            http_status: resp.status,
+            retry_after_ms: 0i64,
+            detail: "Codex usage JSON schema unrecognized.",
+        }
+    }
+}
+
+pub fn fetch_codex_reset_credits(
+    creds: CodexCredentials,
+    proxy_mode: u32,
+) -> CodexResetCreditsResult needs { hemoquota.ffi.HttpClient } {
+    if !creds.custom_base_url_valid {
+        return CodexResetCreditsResult {
+            data: .None, status: .UnsupportedEndpoint, http_status: 0u32,
+            detail: "Custom chatgpt_base_url must use chatgpt.com or chat.openai.com.",
+        }
+    }
+    let url = resolve_codex_reset_credits_url(creds.base_url)
+    let headers = format_codex_headers(creds.access_token, creds.account_id)
+    let resp = try {
+        hemoquota.ffi.HttpClient.get(
+            url,
+            headers,
+            proxy_mode,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_TIMEOUT_MS,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_MAX_BYTES,
+        )?
+    } catch {
+        e => {
+            let (st, msg) = classify_codex_http_err(e)
+            return CodexResetCreditsResult { data: .None, status: st, http_status: 0u32, detail: msg }
+        }
+    }
+    if resp.status == 404u32 {
+        if fallback_codex_reset_credits_url(url) is .Some(fb_url) {
+            resp = try {
+                hemoquota.ffi.HttpClient.get(
+                    fb_url,
+                    headers,
+                    proxy_mode,
+                    hemoquota.ffi.HQ_HTTP_DEFAULT_TIMEOUT_MS,
+                    hemoquota.ffi.HQ_HTTP_DEFAULT_MAX_BYTES,
+                )?
+            } catch {
+                e => {
+                    let (st, msg) = classify_codex_http_err(e)
+                    return CodexResetCreditsResult { data: .None, status: st, http_status: 0u32, detail: msg }
+                }
+            }
+        }
+    }
+    if resp.status == 404u32 {
+        return CodexResetCreditsResult {
+            data: .None, status: .SchemaChanged, http_status: 404u32,
+            detail: "Codex reset-credits endpoint returned HTTP 404.",
+        }
+    }
+    if resp.status < 200u32 || resp.status >= 300u32 {
+        return CodexResetCreditsResult {
+            data: .None, status: .HttpError, http_status: resp.status,
+            detail: "Codex reset-credits returned HTTP ${resp.status}.",
+        }
+    }
+    match parse_codex_reset_credits_json(resp.body) {
+        .Some(d) => CodexResetCreditsResult { data: .Some(d), status: .Ok, http_status: resp.status, detail: "" }
+        .None => CodexResetCreditsResult {
+            data: .None, status: .SchemaChanged, http_status: resp.status,
+            detail: "Codex reset-credits JSON schema unrecognized.",
+        }
+    }
+}

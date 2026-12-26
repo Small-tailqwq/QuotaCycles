@@ -1,0 +1,819 @@
+namespace app.state
+
+/// How online quota API requests route through Windows networking.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum ProxyMode {
+    /// Fail closed unless Windows resolves a loopback proxy (localhost / 127.0.0.1 / [::1]).
+    StrictLocalProxy,
+    /// Use Windows automatic proxy detection with direct fallback.
+    AutoDirect,
+}
+
+/// UI display language.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum Lang {
+    Zh,
+    En,
+}
+
+/// Vitality alert tier derived from quota usage vs thresholds.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum AlertLevel {
+    Healthy,
+    Elevated,
+    Warning,
+    Critical,
+}
+
+/// Codex request speed tier affecting C-point multipliers.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum CodexSpeedTier {
+    Unknown,
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+/// Provenance / connectivity state of a provider's quota snapshot.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum QuotaSourceKind {
+    LiveApi,
+    LocalBridge,
+    LocalLog,
+    Cached,
+    Offline,
+    ProxyBlocked,
+    AuthRequired,
+}
+
+/// User-persisted HemoQuota settings (`%APPDATA%\HemoQuota\config.json`).
+@derive(Copy, Eq, Show, Default, std.Json, bind.Pack)
+pub struct AppConfig {
+    pub proxy_mode: ProxyMode = .StrictLocalProxy
+    pub lang: Lang = .Zh
+    pub mini_hud_enabled: bool = false
+    pub skydive_enabled: bool = true
+    pub alert_warn_pct: u64 = 80
+    pub alert_crit_pct: u64 = 90
+    pub pro100_baseline_c: f64 = 27000.0
+    pub codex_enabled: bool = true
+    pub claude_enabled: bool = true
+    pub antigravity_enabled: bool = true
+    pub antigravity_show_third_party: bool = false
+}
+
+/// Per-model (and multiplier-merged) C-point breakdown row inside a Codex window.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ModelCreditRow {
+    pub model: str = ""
+    pub display_name: str = ""
+    pub speed: CodexSpeedTier = .Unknown
+    pub multiplier: u64 = 1
+    pub unknown_speed: bool = false
+    pub input_tokens: u64 = 0
+    pub cached_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub used_c: f64 = 0.0
+    pub cache_c: f64 = 0.0
+    pub cost_usd: f64 = 0.0
+    pub unpriced: bool = false
+}
+
+/// Live Codex 5h or 7d quota & C-point projection view.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct CodexWindowView {
+    pub window_key: str = ""
+    pub period_label: str = ""
+    pub active: bool = false
+    pub used_pct: f64 = 0.0
+    pub net_pct: f64 = 0.0
+    pub elapsed_pct: f64 = 0.0
+    pub start_ms: i64 = 0
+    pub resets_at_ms: i64 = 0
+    pub remaining_ms: i64 = 0
+    pub used_c: f64 = 0.0
+    pub est_full_c: Option<f64> = .None
+    pub remaining_c: Option<f64> = .None
+    pub cache_c: f64 = 0.0
+    pub cache_share_pct: Option<f64> = .None
+    pub approximate: bool = false
+    pub blocked: bool = false
+    pub unknown_speed: bool = false
+    pub sky_seconds: f64 = 0.0
+    pub sky_share_pct: Option<f64> = .None
+    pub cost_usd: f64 = 0.0
+    pub alert: AlertLevel = .Healthy
+    pub models: Vec<ModelCreditRow> = []
+}
+
+/// One historical or active 7d cycle point for the Allowance Trend chart.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct CycleTrendPoint {
+    pub start_ms: i64 = 0
+    pub end_ms: i64 = 0
+    pub date_label: str = ""
+    pub pct: f64 = 0.0
+    pub net_pct: f64 = 0.0
+    pub used_c: f64 = 0.0
+    pub estimate_c: Option<f64> = .None
+    pub prior_mean_c: Option<f64> = .None
+    pub allowance_index: Option<f64> = .None
+    pub dominant_share_pct: f64 = 0.0
+    pub is_active: bool = false
+    pub early_reset: bool = false
+    pub unknown_speed: bool = false
+    pub exclude_reason: str = ""
+}
+
+/// Multi-week learned Codex C-point allowance summary for the active account/plan/model.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct AccountEstimateView {
+    pub account_label: str = ""
+    pub plan_key: str = ""
+    pub plan_display: str = ""
+    pub primary_model: str = "gpt-6.3-astra"
+    pub primary_model_display: str = "GPT-6.3 Astra"
+    pub valid_cycle_count: u64 = 0
+    pub mean_c: Option<f64> = .None
+    pub median_c: Option<f64> = .None
+    pub optimistic_p75_c: Option<f64> = .None
+    pub current_index: Option<f64> = .None
+    pub baseline_diff_pct: Option<f64> = .None
+    pub volatile: bool = false
+    pub unknown_speed: bool = false
+    pub skydive_adjusted: bool = false
+    pub points: Vec<CycleTrendPoint> = []
+}
+
+/// Codex rate-limit reset credits pill data.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ResetCreditsView {
+    pub available_count: u64 = 0
+    pub total_earned_count: u64 = 0
+    pub next_expires_label: str = ""
+    pub has_data: bool = false
+}
+
+/// Live Claude Code 5h, 7d, or model-scoped quota meter.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeWindowView {
+    pub window_key: str = ""
+    pub label: str = ""
+    pub is_model_scoped: bool = false
+    pub active: bool = false
+    pub used_pct: f64 = 0.0
+    pub elapsed_pct: f64 = 0.0
+    pub resets_at_ms: i64 = 0
+    pub remaining_ms: i64 = 0
+    pub alert: AlertLevel = .Healthy
+}
+
+/// Claude Code monthly Extra Usage cap status.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct ExtraUsageView {
+    pub enabled: bool = false
+    pub used_credits: f64 = 0.0
+    pub monthly_limit: f64 = 0.0
+    pub utilization_pct: f64 = 0.0
+}
+
+/// One local Claude model usage row (rolling 5h or 7d).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeLocalModelRow {
+    pub model: str = ""
+    pub display_name: str = ""
+    pub total_tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+    pub request_count: u64 = 0
+}
+
+/// Rolling local Claude Code consumption stats parsed from `~/.claude/projects/**/*.jsonl`.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeLocalWindowView {
+    pub total_tokens: u64 = 0
+    pub cache_hit_pct: f64 = 0.0
+    pub cost_usd: f64 = 0.0
+    pub request_count: u64 = 0
+    pub models: Vec<ClaudeLocalModelRow> = []
+}
+
+/// Combined local Claude Code 5h + 7d telemetry view.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeLocalSummaryView {
+    pub has_data: bool = false
+    pub window_5h: ClaudeLocalWindowView = ClaudeLocalWindowView {}
+    pub window_7d: ClaudeLocalWindowView = ClaudeLocalWindowView {}
+    pub files_total: u64 = 0
+    pub files_cached: u64 = 0
+    pub last_activity_ms: i64 = 0
+}
+
+/// One quota group/bucket returned by Antigravity account snapshot / local RPC.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct AntigravityQuotaRow {
+    pub group_label: str = ""
+    pub bucket_label: str = ""
+    pub window_label: str = ""
+    pub pool_key: str = ""
+    pub is_third_party: bool = false
+    pub remaining_pct: f64 = 0.0
+    pub used_pct: f64 = 0.0
+    pub elapsed_pct: f64 = 0.0
+    pub resets_at_ms: i64 = 0
+    pub remaining_ms: i64 = 0
+    pub used_usd: Option<f64> = .None
+    pub est_full_usd: Option<f64> = .None
+    pub remaining_usd: Option<f64> = .None
+    pub usd_sample_count: u64 = 0
+    pub alert: AlertLevel = .Healthy
+}
+
+/// Antigravity account + live RPC quota snapshot.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct AntigravityView {
+    pub connected: bool = false
+    pub source_kind: QuotaSourceKind = .Offline
+    pub status_code: str = "not-running"
+    pub plan_name: str = ""
+    pub account_label: str = ""
+    pub rows: Vec<AntigravityQuotaRow> = []
+}
+
+/// Selectable account/plan entry for multi-account Codex C-point estimates.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct AccountOptionView {
+    pub account_label: str = ""
+    pub plan_key: str = ""
+    pub plan_display: str = ""
+    pub primary_model: str = ""
+    pub is_current: bool = false
+    pub valid_cycle_count: u64 = 0
+}
+
+/// Complete immutable snapshot rendered by Dashboard, Mini HUD, and Settings views.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct AppSnapshot {
+    pub now_ms: i64 = 0
+    pub last_updated_ms: i64 = 0
+    pub is_demo: bool = false
+    pub refreshing: bool = false
+    pub config: AppConfig = AppConfig {}
+    pub codex_plan_key: str = ""
+    pub codex_plan_display: str = ""
+    pub codex_speed_tier: CodexSpeedTier = .Standard
+    pub codex_source: QuotaSourceKind = .Offline
+    pub codex_status_text: str = ""
+    pub codex_5h: CodexWindowView = CodexWindowView {}
+    pub codex_7d: CodexWindowView = CodexWindowView {}
+    pub codex_reset_credits: ResetCreditsView = ResetCreditsView {}
+    pub codex_estimate: AccountEstimateView = AccountEstimateView {}
+    pub codex_estimates: Vec<AccountEstimateView> = []
+    pub codex_accounts: Vec<AccountOptionView> = []
+    pub burn_curve: Vec<f64> = []
+    pub claude_plan_display: str = ""
+    pub claude_source: QuotaSourceKind = .Offline
+    pub claude_status_text: str = ""
+    pub claude_5h: ClaudeWindowView = ClaudeWindowView {}
+    pub claude_7d: ClaudeWindowView = ClaudeWindowView {}
+    pub claude_scoped: Vec<ClaudeWindowView> = []
+    pub claude_extra: ExtraUsageView = ExtraUsageView {}
+    pub claude_local: ClaudeLocalSummaryView = ClaudeLocalSummaryView {}
+    pub antigravity: AntigravityView = AntigravityView {}
+    pub scan_files_total: u64 = 0
+    pub scan_files_cached: u64 = 0
+    pub last_scan_ms: u64 = 0
+}
+
+/// Compute vitality alert level from used percentage and configured warn/crit thresholds.
+pub fn alert_for_pct(used_pct: f64, warn_pct: u64, crit_pct: u64) -> AlertLevel {
+    let w: f64 = warn_pct.to_f64()
+    let c: f64 = crit_pct.to_f64()
+    if used_pct >= c {
+        .Critical
+    } else if used_pct >= w {
+        .Warning
+    } else if used_pct >= 55.0 {
+        .Elevated
+    } else {
+        .Healthy
+    }
+}
+
+/// Format a Codex model slug into a concise human display name.
+pub fn format_model_display(model: str) -> str {
+    if model == "gpt-6.3-astra" { return "GPT-6.3 Astra" }
+    if model == "gpt-6.2-astra" { return "GPT-6.2 Astra" }
+    if model == "gpt-6.2-sol" { return "GPT-6.2 Sol" }
+    if model == "gpt-6.1-sol" { return "GPT-6.1 Sol" }
+    if model == "gpt-6.1-terra" { return "GPT-6.1 Terra" }
+    if model == "gpt-6-astra" { return "GPT-6 Astra" }
+    if model == "gpt-6-sol" { return "GPT-6 Sol" }
+    if model == "gpt-6-luna" { return "GPT-6 Luna" }
+    if model == "gpt-5.6-sol" { return "GPT-5.6 Sol" }
+    if model == "gpt-5.6-terra" { return "GPT-5.6 Terra" }
+    if model == "gpt-5.6-luna" { return "GPT-5.6 Luna" }
+    if model == "gpt-5.3-codex" { return "GPT-5.3 Codex" }
+    if model == "mixed" { return "Mixed" }
+    if model == "unpriced" { return "Unpriced" }
+    if model.starts_with("claude-opus-") { return "Claude Opus" }
+    if model.starts_with("claude-sonnet-") { return "Claude Sonnet" }
+    if model.starts_with("claude-haiku-") { return "Claude Haiku" }
+    model.clone()
+}
+
+/// Format a normalized plan key into a crisp badge label.
+pub fn format_plan_display(plan_key: str) -> str {
+    if plan_key == "pro100" || plan_key == "prolite" { return "PRO 100" }
+    if plan_key == "pro200" || plan_key == "pro" { return "PRO 200" }
+    if plan_key == "pro500" { return "PRO 500" }
+    if plan_key == "plus" { return "PLUS" }
+    if plan_key == "team" { return "TEAM" }
+    if plan_key == "business" { return "BUSINESS" }
+    if plan_key == "enterprise" { return "ENTERPRISE" }
+    if plan_key == "free" { return "FREE" }
+    if plan_key.is_empty() { return "CODEX" }
+    plan_key.clone()
+}
+
+/// Rich deterministic demo snapshot for `--demo` / `--headless-render` visual verification.
+pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
+    let now_ms: i64 = 1_797_835_200_000
+    let five_h_ms: i64 = 18_000_000
+    let seven_d_ms: i64 = 604_800_000
+    let codex_7d_rem: i64 = 331_200_000
+    let claude_5h_rem: i64 = 11_700_000
+    let claude_7d_rem: i64 = 248_400_000
+
+    let codex_status: str = match lang {
+        .Zh => "实时 · 本地代理",
+        .En => "Live · Local Proxy",
+    }
+    let claude_status: str = match lang {
+        .Zh => "兼容 API · 已连接",
+        .En => "OAuth Compat · Live",
+    }
+    let expires_label: str = match lang {
+        .Zh => "6 天后过期",
+        .En => "Expires in 6d",
+    }
+
+    let models_5h: Vec<ModelCreditRow> = [
+        ModelCreditRow {
+            model: "gpt-6.3-astra",
+            display_name: "GPT-6.3 Astra",
+            speed: .Standard,
+            multiplier: 1,
+            input_tokens: 1_850_000,
+            cached_tokens: 18_400_000,
+            output_tokens: 1_120_000,
+            total_tokens: 21_370_000,
+            used_c: 1674.0,
+            cache_c: 184.0,
+            cost_usd: 78.16,
+            unpriced: false,
+        },
+        ModelCreditRow {
+            model: "gpt-6.2-sol",
+            display_name: "GPT-6.2 Sol",
+            speed: .Fast,
+            multiplier: 2,
+            input_tokens: 620_000,
+            cached_tokens: 5_200_000,
+            output_tokens: 410_000,
+            total_tokens: 6_230_000,
+            used_c: 293.0,
+            cache_c: 26.0,
+            cost_usd: 11.86,
+            unpriced: false,
+        },
+    ]
+
+    let models_7d: Vec<ModelCreditRow> = [
+        ModelCreditRow {
+            model: "gpt-6.3-astra",
+            display_name: "GPT-6.3 Astra",
+            speed: .Standard,
+            multiplier: 1,
+            input_tokens: 13_400_000,
+            cached_tokens: 142_000_000,
+            output_tokens: 7_280_000,
+            total_tokens: 162_680_000,
+            used_c: 11380.0,
+            cache_c: 1420.0,
+            cost_usd: 528.00,
+            unpriced: false,
+        },
+        ModelCreditRow {
+            model: "gpt-6.2-sol",
+            display_name: "GPT-6.2 Sol",
+            speed: .Fast,
+            multiplier: 2,
+            input_tokens: 3_100_000,
+            cached_tokens: 24_800_000,
+            output_tokens: 2_180_000,
+            total_tokens: 30_080_000,
+            used_c: 1524.0,
+            cache_c: 124.0,
+            cost_usd: 57.96,
+            unpriced: false,
+        },
+        ModelCreditRow {
+            model: "gpt-6.1-terra",
+            display_name: "GPT-6.1 Terra",
+            speed: .Standard,
+            multiplier: 1,
+            input_tokens: 1_900_000,
+            cached_tokens: 9_600_000,
+            output_tokens: 1_400_000,
+            total_tokens: 12_900_000,
+            used_c: 234.5,
+            cache_c: 12.0,
+            cost_usd: 9.38,
+            unpriced: false,
+        },
+    ]
+
+    let trend_points: Vec<CycleTrendPoint> = [
+        CycleTrendPoint {
+            start_ms: now_ms - 6 * seven_d_ms,
+            end_ms: now_ms - 5 * seven_d_ms,
+            date_label: "11/09",
+            pct: 74.0,
+            net_pct: 74.0,
+            used_c: 19610.0,
+            estimate_c: .Some(26500.0),
+            prior_mean_c: .None,
+            allowance_index: .None,
+            dominant_share_pct: 94.2,
+            is_active: false,
+            early_reset: false,
+            unknown_speed: false,
+            exclude_reason: "",
+        },
+        CycleTrendPoint {
+            start_ms: now_ms - 5 * seven_d_ms,
+            end_ms: now_ms - 4 * seven_d_ms,
+            date_label: "11/16",
+            pct: 82.0,
+            net_pct: 82.0,
+            used_c: 22222.0,
+            estimate_c: .Some(27100.0),
+            prior_mean_c: .None,
+            allowance_index: .None,
+            dominant_share_pct: 96.1,
+            is_active: false,
+            early_reset: false,
+            unknown_speed: false,
+            exclude_reason: "",
+        },
+        CycleTrendPoint {
+            start_ms: now_ms - 4 * seven_d_ms,
+            end_ms: now_ms - 3 * seven_d_ms,
+            date_label: "11/23",
+            pct: 91.0,
+            net_pct: 89.5,
+            used_c: 24702.0,
+            estimate_c: .Some(27600.0),
+            prior_mean_c: .Some(26800.0),
+            allowance_index: .Some(102.98),
+            dominant_share_pct: 92.8,
+            is_active: false,
+            early_reset: false,
+            unknown_speed: false,
+            exclude_reason: "",
+        },
+        CycleTrendPoint {
+            start_ms: now_ms - 3 * seven_d_ms,
+            end_ms: now_ms - 2 * seven_d_ms,
+            date_label: "11/30",
+            pct: 66.0,
+            net_pct: 66.0,
+            used_c: 18480.0,
+            estimate_c: .Some(28000.0),
+            prior_mean_c: .Some(27066.7),
+            allowance_index: .Some(103.45),
+            dominant_share_pct: 95.5,
+            is_active: false,
+            early_reset: false,
+            unknown_speed: false,
+            exclude_reason: "",
+        },
+        CycleTrendPoint {
+            start_ms: now_ms - 2 * seven_d_ms,
+            end_ms: now_ms - 1 * seven_d_ms,
+            date_label: "12/07",
+            pct: 88.0,
+            net_pct: 86.2,
+            used_c: 23914.0,
+            estimate_c: .Some(27742.0),
+            prior_mean_c: .Some(27300.0),
+            allowance_index: .Some(101.62),
+            dominant_share_pct: 93.4,
+            is_active: false,
+            early_reset: false,
+            unknown_speed: false,
+            exclude_reason: "",
+        },
+        CycleTrendPoint {
+            start_ms: now_ms - 1 * seven_d_ms,
+            end_ms: now_ms - seven_d_ms + codex_7d_rem,
+            date_label: "12/14",
+            pct: 94.0,
+            net_pct: 92.5,
+            used_c: 26242.0,
+            estimate_c: .Some(28370.0),
+            prior_mean_c: .Some(27388.4),
+            allowance_index: .Some(103.58),
+            dominant_share_pct: 97.0,
+            is_active: false,
+            early_reset: true,
+            unknown_speed: false,
+            exclude_reason: "",
+        },
+        CycleTrendPoint {
+            start_ms: now_ms - (seven_d_ms - codex_7d_rem),
+            end_ms: now_ms + codex_7d_rem,
+            date_label: "12/20",
+            pct: 48.0,
+            net_pct: 47.0,
+            used_c: 13138.5,
+            estimate_c: .Some(27954.3),
+            prior_mean_c: .Some(27552.0),
+            allowance_index: .Some(101.46),
+            dominant_share_pct: 91.2,
+            is_active: true,
+            early_reset: false,
+            unknown_speed: false,
+            exclude_reason: match lang { .Zh => "进行中", .En => "Active" },
+        },
+    ]
+
+    let burn_curve: Vec<f64> = [
+        0.18, 0.24, 0.21, 0.35, 0.42, 0.38, 0.56, 0.72,
+        0.64, 0.51, 0.59, 0.68, 0.78, 0.74, 0.69, 0.78,
+    ]
+
+    let claude_scoped: Vec<ClaudeWindowView> = [
+        ClaudeWindowView {
+            window_key: "claude.group.fable",
+            label: "Fable",
+            is_model_scoped: true,
+            active: true,
+            used_pct: 29.0,
+            elapsed_pct: 58.9,
+            resets_at_ms: now_ms + claude_7d_rem,
+            remaining_ms: claude_7d_rem,
+            alert: .Healthy,
+        },
+    ]
+
+    AppSnapshot {
+        now_ms,
+        last_updated_ms: now_ms - 8_000,
+        is_demo: true,
+        refreshing: false,
+        config: AppConfig { lang, ..AppConfig {} },
+        codex_plan_key: "pro100",
+        codex_plan_display: "PRO 100",
+        codex_speed_tier: .Standard,
+        codex_source: .LiveApi,
+        codex_status_text: codex_status,
+        codex_5h: CodexWindowView {
+            window_key: "codex.account.5h",
+            period_label: "5h",
+            active: false,
+            used_pct: 0.0,
+            net_pct: 0.0,
+            elapsed_pct: 0.0,
+            start_ms: now_ms - five_h_ms,
+            resets_at_ms: now_ms,
+            remaining_ms: 0,
+            used_c: 0.0,
+            est_full_c: .None,
+            remaining_c: .None,
+            cache_c: 0.0,
+            cache_share_pct: .None,
+            approximate: false,
+            blocked: false,
+            unknown_speed: false,
+            sky_seconds: 0.0,
+            sky_share_pct: .None,
+            cost_usd: 0.0,
+            alert: .Healthy,
+            models: models_5h,
+        },
+        codex_7d: CodexWindowView {
+            window_key: "codex.account.7d",
+            period_label: "7d",
+            active: true,
+            used_pct: 48.0,
+            net_pct: 47.0,
+            elapsed_pct: 45.2,
+            start_ms: now_ms - (seven_d_ms - codex_7d_rem),
+            resets_at_ms: now_ms + codex_7d_rem,
+            remaining_ms: codex_7d_rem,
+            used_c: 13138.5,
+            est_full_c: .Some(27954.26),
+            remaining_c: .Some(14815.76),
+            cache_c: 1556.0,
+            cache_share_pct: .Some(11.84),
+            approximate: false,
+            blocked: false,
+            unknown_speed: false,
+            sky_seconds: 180.0,
+            sky_share_pct: .Some(1.0),
+            cost_usd: 595.34,
+            alert: .Healthy,
+            models: models_7d,
+        },
+        codex_reset_credits: ResetCreditsView {
+            available_count: 2,
+            total_earned_count: 4,
+            next_expires_label: expires_label,
+            has_data: true,
+        },
+        codex_estimate: AccountEstimateView {
+            account_label: "A1B2C3",
+            plan_key: "pro100",
+            plan_display: "PRO 100",
+            primary_model: "gpt-6.3-astra",
+            primary_model_display: "GPT-6.3 Astra",
+            valid_cycle_count: 6,
+            mean_c: .Some(27552.0),
+            median_c: .Some(27671.0),
+            optimistic_p75_c: .Some(27935.5),
+            current_index: .Some(101.46),
+            baseline_diff_pct: .Some(2.04),
+            volatile: false,
+            unknown_speed: false,
+            skydive_adjusted: true,
+            points: trend_points,
+        },
+        codex_estimates: [],
+        codex_accounts: [
+            AccountOptionView {
+                account_label: "A1B2C3",
+                plan_key: "pro100",
+                plan_display: "PRO 100",
+                primary_model: "gpt-6.3-astra",
+                is_current: true,
+                valid_cycle_count: 6,
+            },
+        ],
+        burn_curve,
+        claude_plan_display: "Pro",
+        claude_source: .LiveApi,
+        claude_status_text: claude_status,
+        claude_5h: ClaudeWindowView {
+            window_key: "claude.account.5h",
+            label: "5h",
+            is_model_scoped: false,
+            active: true,
+            used_pct: 36.0,
+            elapsed_pct: 35.0,
+            resets_at_ms: now_ms + claude_5h_rem,
+            remaining_ms: claude_5h_rem,
+            alert: .Healthy,
+        },
+        claude_7d: ClaudeWindowView {
+            window_key: "claude.account.7d",
+            label: "7d",
+            is_model_scoped: false,
+            active: true,
+            used_pct: 61.0,
+            elapsed_pct: 58.9,
+            resets_at_ms: now_ms + claude_7d_rem,
+            remaining_ms: claude_7d_rem,
+            alert: .Elevated,
+        },
+        claude_scoped,
+        claude_extra: ExtraUsageView {
+            enabled: false,
+            used_credits: 18.4,
+            monthly_limit: 100.0,
+            utilization_pct: 18.4,
+        },
+        claude_local: ClaudeLocalSummaryView {
+            has_data: true,
+            window_5h: ClaudeLocalWindowView {
+                total_tokens: 4_820_000,
+                cache_hit_pct: 91.4,
+                cost_usd: 14.62,
+                request_count: 42,
+                models: [
+                    ClaudeLocalModelRow { model: "claude-opus-5-6", display_name: "Claude Opus", total_tokens: 4_100_000, cost_usd: 12.80, request_count: 31 },
+                    ClaudeLocalModelRow { model: "claude-sonnet-5", display_name: "Claude Sonnet", total_tokens: 720_000, cost_usd: 1.82, request_count: 11 },
+                ],
+            },
+            window_7d: ClaudeLocalWindowView {
+                total_tokens: 48_900_000,
+                cache_hit_pct: 93.2,
+                cost_usd: 128.45,
+                request_count: 384,
+                models: [
+                    ClaudeLocalModelRow { model: "claude-opus-5-6", display_name: "Claude Opus", total_tokens: 41_200_000, cost_usd: 112.10, request_count: 290 },
+                    ClaudeLocalModelRow { model: "claude-sonnet-5", display_name: "Claude Sonnet", total_tokens: 7_700_000, cost_usd: 16.35, request_count: 94 },
+                ],
+            },
+            files_total: 18,
+            files_cached: 16,
+            last_activity_ms: now_ms - 180_000,
+        },
+        antigravity: AntigravityView {
+            connected: true,
+            source_kind: .LocalBridge,
+            status_code: "connected",
+            plan_name: "Ultra 5x",
+            account_label: "sm***@gmail.com",
+            rows: [
+                AntigravityQuotaRow {
+                    group_label: "Gemini Models",
+                    bucket_label: "5h",
+                    window_label: "5h",
+                    pool_key: "gemini",
+                    is_third_party: false,
+                    remaining_pct: 70.0,
+                    used_pct: 30.0,
+                    elapsed_pct: 66.0,
+                    resets_at_ms: now_ms + 6_120_000,
+                    remaining_ms: 6_120_000,
+                    used_usd: .Some(40.5),
+                    est_full_usd: .Some(135.0),
+                    remaining_usd: .Some(94.5),
+                    usd_sample_count: 6,
+                    alert: .Healthy,
+                },
+                AntigravityQuotaRow {
+                    group_label: "Gemini Models",
+                    bucket_label: "7d",
+                    window_label: "7d",
+                    pool_key: "gemini",
+                    is_third_party: false,
+                    remaining_pct: 52.0,
+                    used_pct: 48.0,
+                    elapsed_pct: 31.4,
+                    resets_at_ms: now_ms + 414_000_000,
+                    remaining_ms: 414_000_000,
+                    used_usd: .Some(272.0),
+                    est_full_usd: .Some(566.7),
+                    remaining_usd: .Some(294.7),
+                    usd_sample_count: 4,
+                    alert: .Healthy,
+                },
+                AntigravityQuotaRow {
+                    group_label: "Claude and GPT models",
+                    bucket_label: "5h",
+                    window_label: "5h",
+                    pool_key: "claude",
+                    is_third_party: true,
+                    remaining_pct: 100.0,
+                    used_pct: 0.0,
+                    elapsed_pct: 0.0,
+                    resets_at_ms: 0,
+                    remaining_ms: 0,
+                    used_usd: .None,
+                    est_full_usd: .None,
+                    remaining_usd: .None,
+                    usd_sample_count: 0,
+                    alert: .Healthy,
+                },
+                AntigravityQuotaRow {
+                    group_label: "Claude and GPT models",
+                    bucket_label: "7d",
+                    window_label: "7d",
+                    pool_key: "claude",
+                    is_third_party: true,
+                    remaining_pct: 50.0,
+                    used_pct: 50.0,
+                    elapsed_pct: 3.6,
+                    resets_at_ms: now_ms + 583_200_000,
+                    remaining_ms: 583_200_000,
+                    used_usd: .Some(13.2),
+                    est_full_usd: .Some(26.4),
+                    remaining_usd: .Some(13.2),
+                    usd_sample_count: 2,
+                    alert: .Warning,
+                },
+            ],
+        },
+        scan_files_total: 789,
+        scan_files_cached: 785,
+        last_scan_ms: 12,
+    }
+}
+
+/// Ephemeral data kept outside the versioned ledger snapshot.
+@derive(Copy)
+pub struct RuntimeInfo {
+    pub short: core.forecast.Forecast = core.forecast.Forecast {}
+    pub week: core.forecast.Forecast = core.forecast.Forecast {}
+    pub config_error: bool = false
+    pub ledger_error: bool = false
+    pub compact: bool = false
+}
+
+pub struct RefreshResult {
+    pub snapshot: AppSnapshot
+    pub info: RuntimeInfo
+}

@@ -1,0 +1,158 @@
+namespace ingest.speed_journal
+
+/// Maximum rows requested per SQLite read-only poll batch.
+pub const SPEED_POLL_BATCH_LIMIT: u32 = 2048u32
+
+/// Maximum sequential batches drained in one refresh (64 * 2048 = 131,072 rows).
+pub const SPEED_POLL_MAX_BATCHES: u64 = 64
+
+/// Persisted speed tag mapping for one `(thread_id, turn_id)` pair.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct SpeedTurnEntry {
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub speed: core.types.CodexSpeed = .Unknown
+    pub conflicted: bool = false
+}
+
+/// Incremental speed tag journal state persisted across refreshes.
+/// Retains only `(thread_id, turn_id, speed)` — never full log bodies.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct SpeedJournal {
+    pub cursor_id: i64 = 0
+    pub entries: Vec<SpeedTurnEntry> = []
+}
+
+/// O(1) in-memory lookup index over `SpeedJournal.entries` (keyed by `"thread_id\0turn_id"`).
+pub struct SpeedJournalIndex {
+    priv map: Map<str, core.types.CodexSpeed>
+}
+
+priv fn speed_map_key(thread_id: str, turn_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(thread_id.len() + turn_id.len() + 1)
+    b.push_str(thread_id)
+    b.push_byte(0u8)
+    b.push_str(turn_id)
+    b.to_str() ?? ""
+}
+
+/// Build an O(1) hash index from persisted `SpeedJournal` entries once per refresh pass.
+pub fn SpeedJournal.build_index(j: SpeedJournal) -> SpeedJournalIndex {
+    let map: Map<str, core.types.CodexSpeed> = Map.new()
+    for e in j.entries {
+        let resolved: core.types.CodexSpeed = if e.conflicted { .Unknown } else { e.speed }
+        map.insert(speed_map_key(e.thread_id, e.turn_id), resolved)
+    }
+    SpeedJournalIndex { map }
+}
+
+/// Empty O(1) index (for headless scans or benchmarks without SQLite speed tags).
+pub fn SpeedJournalIndex.empty() -> SpeedJournalIndex {
+    SpeedJournalIndex { map: Map.new() }
+}
+
+/// O(1) lookup of resolved speed for `(thread_id, turn_id)`.
+pub fn SpeedJournalIndex.lookup(idx: SpeedJournalIndex, thread_id: str, turn_id: str) -> core.types.CodexSpeed {
+    if thread_id.is_empty() || turn_id.is_empty() { return .Unknown }
+    let key: str = speed_map_key(thread_id, turn_id)
+    idx.map.get_cloned(key) ?? .Unknown
+}
+
+/// Record one observed `(thread_id, turn_id, service_tier)` tag into the journal using an O(1) index.
+/// Conflicting speed tiers within the same turn resolve to `.Unknown` (`conflicted = true`),
+/// matching `turnSpeeds` & `SpeedJournal` in QuotaCycles v1.2.0.
+priv fn record_indexed(
+    mut j: SpeedJournal,
+    mut pos_map: Map<str, u64>,
+    thread_id: str,
+    turn_id: str,
+    service_tier: str,
+) -> bool {
+    if thread_id.is_empty() || turn_id.is_empty() { return false }
+    let parsed: core.types.CodexSpeed = core.types.parse_codex_speed(service_tier)
+    let key: str = speed_map_key(thread_id, turn_id)
+    if pos_map.get_view(key) is .Some(idx) {
+        if j.entries[idx].conflicted { return false }
+        if j.entries[idx].speed != parsed {
+            j.entries[idx].speed = .Unknown
+            j.entries[idx].conflicted = true
+            return true
+        }
+        return false
+    }
+    let next_idx: u64 = j.entries.len()
+    j.entries.push(SpeedTurnEntry {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        speed: parsed,
+        conflicted: parsed == .Unknown,
+    })
+    pos_map.insert(key, next_idx)
+    true
+}
+
+/// Cap retained journal entries at 4096 (FIFO drop oldest) so `ledger.bin` stays compact.
+priv fn trim_journal(mut j: SpeedJournal) {
+    if j.entries.len() <= 4096 { return }
+    let trimmed: Vec<SpeedTurnEntry> = Vec.with_capacity(4096)
+    let start: u64 = j.entries.len() - 4096
+    for i in start..j.entries.len() {
+        trimmed.push(j.entries[i].clone())
+    }
+    j.entries = trimmed
+}
+
+/// Incrementally drain Codex `logs_2.sqlite` via `hemoquota.ffi.SqliteRo` for new `feedback_tags`.
+/// Loops across batches up to `SPEED_POLL_MAX_BATCHES` so >2,048 rows drain completely in one refresh.
+/// Returns number of new/updated entries.
+pub fn poll_speed_journal(
+    mut j: SpeedJournal,
+    db_path: str,
+) -> u64 needs { hemoquota.ffi.SqliteRo } {
+    let pos_map: Map<str, u64> = Map.new()
+    for i in 0..j.entries.len() {
+        pos_map.insert(speed_map_key(j.entries[i].thread_id, j.entries[i].turn_id), i)
+    }
+
+    let changed: u64 = 0
+    for _ in 0..SPEED_POLL_MAX_BATCHES {
+        let prev_cursor: i64 = j.cursor_id
+        let batch: hemoquota.ffi.SpeedTagBatch = hemoquota.ffi.SqliteRo.poll_speed_tags(
+            db_path,
+            prev_cursor,
+            SPEED_POLL_BATCH_LIMIT,
+        )
+        if !batch.available { break }
+
+        // Handle log DB rotation/replacement: if max_id regressed, reset cursor to 0 and continue draining.
+        if batch.max_id > 0 && batch.max_id < prev_cursor {
+            j.cursor_id = 0
+            continue
+        }
+
+        let row_count: u64 = batch.rows.len()
+        for row in batch.rows {
+            if record_indexed(mut j, mut pos_map, row.thread_id, row.turn_id, row.service_tier) {
+                changed += 1
+            }
+        }
+        if batch.max_id > j.cursor_id {
+            j.cursor_id = batch.max_id
+        }
+        if row_count < SPEED_POLL_BATCH_LIMIT.to_u64() || j.cursor_id <= prev_cursor {
+            break
+        }
+    }
+
+    trim_journal(mut j)
+    changed
+}
+
+test "speed_journal: conflict resolves to Unknown" {
+    let j: SpeedJournal = SpeedJournal {}
+    let pos_map: Map<str, u64> = Map.new()
+    assert record_indexed(mut j, mut pos_map, "th1", "turn1", "priority")
+    assert j.build_index().lookup("th1", "turn1") == .Fast
+    assert record_indexed(mut j, mut pos_map, "th1", "turn1", "default")
+    assert j.build_index().lookup("th1", "turn1") == .Unknown
+}

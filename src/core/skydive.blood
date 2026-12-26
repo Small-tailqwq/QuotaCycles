@@ -1,0 +1,130 @@
+namespace core.skydive
+
+/// Strip whitespace, `$`, and `-` and lowercase a plan string for Skydive weekly minute lookup.
+priv fn normalize_sky_plan(plan: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plan.len())
+    for i in 0..plan.len() {
+        let c: u8 = plan.byte(i)
+        if c == ' ' || c == '$' || c == '-' { continue }
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Weekly Skydive minute allowance for personal Pro plans.
+/// Exact port of `weeklyMinutes(plan)` in `src/shared/skydive.ts`.
+pub fn weekly_minutes(plan: str) -> Option<u64> {
+    let key: str = normalize_sky_plan(plan)
+    if key == "prolite" || key == "pro100" { return .Some(300) }
+    if key == "pro200" { return .Some(600) }
+    if key == "pro500" { return .Some(1500) }
+    .None
+}
+
+/// Adjusted Codex usage percentage after deducting Skydive's estimated share.
+/// Exact port of `adjustedPct(pct, sky)` in `src/shared/skydive.ts`.
+pub fn adjusted_pct(pct: f64, sky: Option<core.types.SkyUsage>) -> f64 {
+    match sky {
+        .Some(s) => match s.share {
+            .Some(sh) => pct - sh,
+            .None => pct,
+        },
+        .None => pct,
+    }
+}
+
+/// Merge existing intervals with newly observed point timestamps (`ms`),
+/// coalescing gaps `<= 60_000 ms` (60 seconds).
+/// Exact port of `mergeActivity(previous, points)` in `src/main/skydive.ts`.
+pub fn merge_activity(previous: [core.types.TimeInterval], points_ms: [i64]) -> Vec<core.types.TimeInterval> {
+    let all: Vec<core.types.TimeInterval> = Vec.with_capacity(previous.len + points_ms.len)
+    for iv in previous {
+        all.push(iv)
+    }
+    for pt in points_ms {
+        all.push(core.types.TimeInterval { start_ms: pt, end_ms: pt })
+    }
+    all.sort_by { a, b =>
+        if a.start_ms < b.start_ms {
+            Ordering.Less
+        } else if a.start_ms > b.start_ms {
+            Ordering.Greater
+        } else if a.end_ms < b.end_ms {
+            Ordering.Less
+        } else if a.end_ms > b.end_ms {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let spans: Vec<core.types.TimeInterval> = []
+    for iv in all {
+        let n: u64 = spans.len()
+        if n > 0 {
+            let last_end: i64 = spans[n - 1].end_ms
+            if iv.start_ms - last_end <= 60_000 {
+                if iv.end_ms > last_end {
+                    spans[n - 1].end_ms = iv.end_ms
+                }
+                continue
+            }
+        }
+        spans.push(iv)
+    }
+    spans
+}
+
+/// Measure Skydive overlap inside `[start_ms, end_ms]` and compute shared weekly quota percentage.
+/// Exact port of `measureSky(intervals, start, end, plan, state)` in `src/shared/skydive.ts`.
+pub fn measure_sky(
+    intervals: [core.types.TimeInterval],
+    start_ms: i64,
+    end_ms: i64,
+    plan: str,
+    state: core.types.SkyState,
+) -> core.types.SkyUsage {
+    let seconds: f64 = 0.0
+    let sessions: u64 = 0
+    let covered: bool = false
+
+    for iv in intervals {
+        let lo: i64 = if iv.start_ms > start_ms { iv.start_ms } else { start_ms }
+        let hi: i64 = if iv.end_ms < end_ms { iv.end_ms } else { end_ms }
+        let length: i64 = hi - lo
+        if length > 0 {
+            seconds += length.to_f64() / 1000.0
+            sessions += 1
+        }
+        if iv.start_ms < end_ms && iv.end_ms >= start_ms {
+            covered = true
+        }
+    }
+    if !covered && intervals.len > 0 && intervals[0].start_ms <= start_ms {
+        covered = true
+    }
+
+    let minutes_per_week: Option<u64> = weekly_minutes(plan)
+    let share: Option<f64> = match minutes_per_week {
+        .Some(mins) => {
+            if covered && state != .Ambiguous {
+                .Some((seconds * 100.0) / (mins.to_f64() * 60.0))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+
+    core.types.SkyUsage {
+        seconds,
+        sessions,
+        share,
+        minutes_per_week,
+        state,
+        covered,
+    }
+}

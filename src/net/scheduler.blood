@@ -1,0 +1,169 @@
+/// Polling & backoff scheduler for Codex and Claude quota endpoints.
+/// Codex: 5m auto min / 60s manual cooldown / 10m max backoff.
+/// Claude: 15m compat min / 60m max backoff / auth-pause until credential hash changes.
+namespace hemoquota.net
+
+pub const CODEX_MIN_INTERVAL_MS: i64 = 300_000i64
+pub const CODEX_MANUAL_COOLDOWN_MS: i64 = 60_000i64
+pub const CODEX_MAX_BACKOFF_MS: i64 = 600_000i64
+
+pub const CLAUDE_MIN_INTERVAL_MS: i64 = 900_000i64
+pub const CLAUDE_MAX_BACKOFF_MS: i64 = 3_600_000i64
+
+@derive(Eq)
+pub struct CodexPollSchedule {
+    pub last_attempt_ms: i64 = 0i64
+    pub last_success_ms: i64 = 0i64
+    pub next_allowed_ms: i64 = 0i64
+    pub consecutive_failures: u32 = 0u32
+    pub paused_auth_marker: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct ClaudePollSchedule {
+    pub last_attempt_ms: i64 = 0i64
+    pub last_success_ms: i64 = 0i64
+    pub next_allowed_ms: i64 = 0i64
+    pub consecutive_failures: u32 = 0u32
+    pub paused_auth_marker: Option<str> = .None
+}
+
+priv fn exp_backoff_ms(base_ms: i64, failures: u32, max_ms: i64) -> i64 {
+    let shift: u32 = if failures == 0u32 { 0u32 } else if failures > 6u32 { 6u32 } else { failures - 1u32 }
+    let mult: i64 = 1i64 << shift.to_i64()
+    let raw = base_ms * mult
+    if raw > max_ms { max_ms } else { raw }
+}
+
+priv fn auth_marker_changed(paused: Option<str>, current: Option<str>) -> bool {
+    match paused {
+        .None => false
+        .Some(pm) => match current {
+            .None => true
+            .Some(cm) => pm != cm
+        }
+    }
+}
+
+pub fn CodexPollSchedule.can_auto_poll(s: CodexPollSchedule, now_ms: i64, current_marker: Option<str>) -> bool {
+    if s.paused_auth_marker is .Some {
+        if !auth_marker_changed(s.paused_auth_marker, current_marker) {
+            return false
+        }
+        return true
+    }
+    now_ms >= s.next_allowed_ms
+}
+
+pub fn CodexPollSchedule.can_manual_poll(s: CodexPollSchedule, now_ms: i64, current_marker: Option<str>) -> bool {
+    if s.paused_auth_marker is .Some {
+        if !auth_marker_changed(s.paused_auth_marker, current_marker) {
+            return false
+        }
+        return true
+    }
+    if s.last_attempt_ms <= 0i64 { return true }
+    (now_ms - s.last_attempt_ms) >= CODEX_MANUAL_COOLDOWN_MS
+}
+
+pub fn CodexPollSchedule.record_result(
+    mut s: CodexPollSchedule,
+    now_ms: i64,
+    status: CodexApiStatusCode,
+    retry_after_ms: i64,
+    current_marker: Option<str>,
+) {
+    s.last_attempt_ms = now_ms
+    match status {
+        .Ok => {
+            s.last_success_ms = now_ms
+            s.consecutive_failures = 0u32
+            s.paused_auth_marker = .None
+            s.next_allowed_ms = now_ms + CODEX_MIN_INTERVAL_MS
+        }
+        .Unauthorized | .Forbidden => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = current_marker.clone()
+            s.next_allowed_ms = now_ms + CODEX_MAX_BACKOFF_MS
+        }
+        .RateLimited => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = .None
+            let base = exp_backoff_ms(CODEX_MIN_INTERVAL_MS, s.consecutive_failures, CODEX_MAX_BACKOFF_MS)
+            let clamped_ra = if retry_after_ms > CODEX_MAX_BACKOFF_MS { CODEX_MAX_BACKOFF_MS } else { retry_after_ms }
+            let delay = if clamped_ra > base { clamped_ra } else { base }
+            s.next_allowed_ms = now_ms + delay
+        }
+        .SchemaChanged | .UnsupportedEndpoint => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = .None
+            s.next_allowed_ms = now_ms + CODEX_MAX_BACKOFF_MS
+        }
+        .NoCredentials => {
+            s.paused_auth_marker = .None
+            s.next_allowed_ms = now_ms + CODEX_MIN_INTERVAL_MS
+        }
+        .ProxyRequired | .Timeout | .Network | .HttpError => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = .None
+            let delay = exp_backoff_ms(CODEX_MIN_INTERVAL_MS, s.consecutive_failures, CODEX_MAX_BACKOFF_MS)
+            s.next_allowed_ms = now_ms + delay
+        }
+    }
+}
+
+pub fn ClaudePollSchedule.can_poll(s: ClaudePollSchedule, now_ms: i64, current_marker: Option<str>) -> bool {
+    if s.paused_auth_marker is .Some {
+        if !auth_marker_changed(s.paused_auth_marker, current_marker) {
+            return false
+        }
+        return true
+    }
+    now_ms >= s.next_allowed_ms
+}
+
+pub fn ClaudePollSchedule.record_result(
+    mut s: ClaudePollSchedule,
+    now_ms: i64,
+    status: ClaudeApiStatusCode,
+    retry_after_ms: i64,
+    current_marker: Option<str>,
+) {
+    s.last_attempt_ms = now_ms
+    match status {
+        .OkBridge | .OkOauth => {
+            s.last_success_ms = now_ms
+            s.consecutive_failures = 0u32
+            s.paused_auth_marker = .None
+            s.next_allowed_ms = now_ms + CLAUDE_MIN_INTERVAL_MS
+        }
+        .CredentialsExpired | .Unauthorized | .Forbidden => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = current_marker.clone()
+            s.next_allowed_ms = now_ms + CLAUDE_MAX_BACKOFF_MS
+        }
+        .RateLimited => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = .None
+            let base = exp_backoff_ms(CLAUDE_MIN_INTERVAL_MS, s.consecutive_failures, CLAUDE_MAX_BACKOFF_MS)
+            let clamped_ra = if retry_after_ms > CLAUDE_MAX_BACKOFF_MS { CLAUDE_MAX_BACKOFF_MS } else { retry_after_ms }
+            let delay = if clamped_ra > base { clamped_ra } else { base }
+            s.next_allowed_ms = now_ms + delay
+        }
+        .SchemaChanged => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = .None
+            s.next_allowed_ms = now_ms + CLAUDE_MAX_BACKOFF_MS
+        }
+        .NoCredentials => {
+            s.paused_auth_marker = .None
+            s.next_allowed_ms = now_ms + CLAUDE_MIN_INTERVAL_MS
+        }
+        .ProxyRequired | .Timeout | .Network | .HttpError => {
+            s.consecutive_failures += 1u32
+            s.paused_auth_marker = .None
+            let delay = exp_backoff_ms(CLAUDE_MIN_INTERVAL_MS, s.consecutive_failures, CLAUDE_MAX_BACKOFF_MS)
+            s.next_allowed_ms = now_ms + delay
+        }
+    }
+}

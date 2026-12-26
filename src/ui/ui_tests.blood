@@ -1,0 +1,246 @@
+/// Headless UI layout, interaction, bilingual rendering, and formatter tests using `ui.FakeShell` + `ui.OutlineText`.
+namespace hemoquota.ui
+
+priv fn on_scene(mut s: UiState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    update_ui_state(mut s, move msg, mut cmds)
+    move cmds
+}
+
+test "formatters render C-points, percentages, USD, and bilingual durations cleanly" {
+    assert fmt_u64_commas(0u64) == "0"
+    assert fmt_u64_commas(999u64) == "999"
+    assert fmt_u64_commas(14816u64) == "14,816"
+    assert fmt_u64_commas(1234567u64) == "1,234,567"
+    assert fmt_cpoints_compact(554.79) == "555"
+    assert fmt_cpoints_compact(14815.76) == "14.8k"
+    assert fmt_cpoints_full(27552.0) == "27,552 C"
+    assert fmt_pct_int(78.4) == "78%"
+    assert fmt_pct_1dp(10.68) == "10.7%"
+    assert fmt_usd(18.4) == "$18.40"
+    assert fmt_duration_ms(8_100_000i64, true) == "2时15分"
+    assert fmt_duration_ms(8_100_000i64, false) == "2h 15m"
+    assert fmt_duration_ms(331_200_000i64, false) == "3d 20h"
+    assert fmt_duration_ms(0i64, true) == "已重置"
+}
+
+test "dashboard ZH and EN demo views render cleanly through FakeShell" {
+    for lang in [app.state.Lang.Zh, app.state.Lang.En] {
+        let s = UiState.from_snapshot(app.state.demo_snapshot(lang), false)
+        let w = ui.Scene.open<UiMsg>(512, 520.0, 820.0)
+        let sh = ui.FakeShell {}
+        let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert !(kind is ui.engine.FrameKind.Idle)
+        let root_r = w.rect_of(ui.key("root"))
+        assert root_r is .Some(_)
+    }
+}
+
+test "dashboard interactions toggle settings, language, proxy mode, HUD, and alert thresholds" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    let w = ui.Scene.open<UiMsg>(512, 520.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+
+    // Toggle language via toolbar button
+    let lang_btn = ui.key("root").child("header").child("toolbar").child("btn_lang")
+    w.input_with(mut s, .Activate { id: lang_btn }, draw_dashboard_window, on_scene)
+    assert s.snap.config.lang is .En
+
+    // Toggle Mini HUD via toolbar button
+    let hud_btn = ui.key("root").child("header").child("toolbar").child("btn_hud")
+    w.input_with(mut s, .Activate { id: hud_btn }, draw_dashboard_window, on_scene)
+    assert s.hud_open && s.snap.config.mini_hud_enabled
+
+    // Open settings panel
+    let cfg_btn = ui.key("root").child("header").child("toolbar").child("btn_settings")
+    w.input_with(mut s, .Activate { id: cfg_btn }, draw_dashboard_window, on_scene)
+    assert s.page is .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+
+    // Switch proxy mode to AutoDirect inside settings
+    let proxy_auto = ui.key("root").child("body_scroll").child("settings_wrap").child("sec_proxy").child("proxy_choices").child("proxy_auto")
+    w.input_with(mut s, .Activate { id: proxy_auto }, draw_dashboard_window, on_scene)
+    assert s.snap.config.proxy_mode is .AutoDirect
+
+    // Switch alert threshold preset
+    let th_btn = ui.key("root").child("body_scroll").child("settings_wrap").child("sec_alerts").child("alert_row").child("th_70_85")
+    w.input_with(mut s, .Activate { id: th_btn }, draw_dashboard_window, on_scene)
+    assert s.snap.config.alert_warn_pct == 70u64 && s.snap.config.alert_crit_pct == 85u64
+
+    // Reset cache notice
+    let rst_btn = ui.key("root").child("body_scroll").child("settings_wrap").child("sec_maint").child("actions").child("act_reset")
+    w.input_with(mut s, .Activate { id: rst_btn }, draw_dashboard_window, on_scene)
+    assert s.cache_reset_notice
+}
+
+test "floating mini HUD renders and focuses dashboard on click" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    s.dashboard_visible = false
+    s.page = .Settings
+    let w = ui.Scene.open<UiMsg>(128, HUD_WIDTH_PT, HUD_HEIGHT_PT)
+    let sh = ui.FakeShell {}
+    let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_hud_window)
+    assert !(kind is ui.engine.FrameKind.Idle)
+
+    let root = ui.key("hud_root")
+    w.input_with(mut s, .Activate { id: root }, draw_hud_window, on_scene)
+    assert s.dashboard_visible && s.page is .Dashboard
+}
+
+test "empty and offline snapshot renders without trapping" {
+    let empty = app.state.AppSnapshot {}
+    let s = UiState.from_snapshot(move empty, false)
+    let w = ui.Scene.open<UiMsg>(512, 440.0, 680.0)
+    let sh = ui.FakeShell {}
+    let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    assert !(kind is ui.engine.FrameKind.Idle)
+}
+
+test "sparse 3-point and 0-point trend charts render across narrow and wide widths" {
+    let sparse = app.state.demo_snapshot(.Zh)
+    let pts: Vec<app.state.CycleTrendPoint> = [
+        app.state.CycleTrendPoint {
+            date_label: "12/13"
+            pct: 38.0
+            net_pct: 38.0
+            used_c: 10800.0
+            estimate_c: .Some(28400.0)
+            allowance_index: .Some(101.2)
+            is_active: false
+        },
+        app.state.CycleTrendPoint {
+            date_label: "12/15"
+            pct: 87.9
+            net_pct: 87.9
+            used_c: 24400.0
+            estimate_c: .Some(27700.0)
+            allowance_index: .Some(98.7)
+            is_active: false
+        },
+        app.state.CycleTrendPoint {
+            date_label: "12/19"
+            pct: 98.0
+            net_pct: 94.8
+            used_c: 26520.0
+            estimate_c: .Some(28000.0)
+            allowance_index: .Some(99.8)
+            is_active: true
+        },
+    ]
+    sparse.codex_estimate.valid_cycle_count = 2u64
+    sparse.codex_estimate.points = move pts
+    sparse.codex_estimates = []
+    let s3 = UiState.from_snapshot(move sparse, false)
+    let sh = ui.FakeShell {}
+    let w_narrow = ui.Scene.open<UiMsg>(512, 540.0, 960.0)
+    assert !(w_narrow.step_with(s3, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+    let w_wide = ui.Scene.open<UiMsg>(512, 900.0, 960.0)
+    assert !(w_wide.step_with(s3, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+
+    let zero = app.state.demo_snapshot(.Zh)
+    zero.codex_estimate.valid_cycle_count = 0u64
+    zero.codex_estimate.points = []
+    zero.codex_estimates = []
+    let s0 = UiState.from_snapshot(move zero, false)
+    let w0 = ui.Scene.open<UiMsg>(512, 540.0, 960.0)
+    assert !(w0.step_with(s0, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+}
+
+test "compact USD formatter, Antigravity 3P toggle, and unified Claude live/local dual rings" {
+    assert fmt_usd_compact(14.62) == "$14.6"
+    assert fmt_usd_compact(135.0) == "$135"
+    assert fmt_usd_compact(566.7) == "$567"
+
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    assert !s.snap.config.antigravity_show_third_party
+    assert s.snap.claude_plan_display == "Pro"
+    assert s.snap.antigravity.plan_name == "Ultra 5x"
+    let sh = ui.FakeShell {}
+
+    // Exercise local-only cards first, then switch to official data below.
+    s.snap.claude_5h.active = false
+    s.snap.claude_7d.active = false
+    s.snap.claude_source = .LocalLog
+    // Render Gemini-only default at 540px and 880px
+    let w540 = ui.Scene.open<UiMsg>(512, 540.0, 1280.0)
+    assert !(w540.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+    let w880 = ui.Scene.open<UiMsg>(512, 880.0, 1280.0)
+    assert !(w880.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+
+    // Toggle 3rd-party Claude/GPT models ON via header button
+    let tog_btn = ui.key("root").child("body_scroll").child("ag_card").child("head").child("btn_ag_3p")
+    w540.input_with(mut s, .Activate { id: tog_btn }, draw_dashboard_window, on_scene)
+    assert s.snap.config.antigravity_show_third_party
+    assert !(w540.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+
+    // Render Claude Code in Live API dual-ring mode as well
+    s.snap.claude_5h.active = true
+    s.snap.claude_7d.active = true
+    s.snap.claude_source = .LiveApi
+    s.bump_rev()
+    let w_live = ui.Scene.open<UiMsg>(512, 540.0, 2400.0)
+    assert !(w_live.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+    w_live.input_with(mut s, .Activate { id: tog_btn }, draw_dashboard_window, on_scene)
+    assert !s.snap.config.antigravity_show_third_party
+}
+
+test "closing the live dashboard hides to tray only when the icon is available" {
+    let s = UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    s.snap.is_demo = false
+    s.tray_active = true
+    let cmds = ui.Cmds.new<UiMsg>()
+    update_ui_state(mut s, .WindowClosed(.Main), mut cmds)
+    assert !s.dashboard_visible && cmds.is_empty()
+    update_ui_state(mut s, .FocusDashboard, mut cmds)
+    assert s.dashboard_visible
+    s.tray_active = false
+    update_ui_state(mut s, .WindowClosed(.Main), mut cmds)
+    assert !cmds.is_empty()
+}
+
+test "Claude forecast renders at minimum width with errors and missing periods" {
+    for lang in [app.state.Lang.Zh, app.state.Lang.En] {
+        let s = UiState.from_snapshot(app.state.demo_snapshot(lang), false)
+        assert s.info.short.full_usd == .Some(25.0)
+        assert s.info.week.depletion_ms.is_some()
+        s.info.config_error = true
+        s.info.ledger_error = true
+        s.snap.claude_7d.active = false
+        let scene = ui.Scene.open<UiMsg>(512, 440.0, 2400.0)
+        let sh = ui.FakeShell {}
+        assert !(scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window) is ui.engine.FrameKind.Idle)
+        let grid = ui.key("root").child("body_scroll").child("claude_card").child("cl_primary")
+        assert scene.rect_of(grid.child("cl_5h").child("metrics").child("eta")) is .Some
+        assert scene.rect_of(grid.child("cl_7d").child("none")) is .Some
+        assert scene.rect_of(ui.key("root").child("ledger_error")) is .Some
+    }
+}
+
+test "long history still shows six rows and scroll thumb expires once" {
+    let snap = app.state.demo_snapshot(.Zh)
+    snap.codex_estimates = []
+    let pt = snap.codex_estimate.points[0].clone()
+    for _ in 0..1000u64 { snap.codex_estimate.points.push(pt.clone()) }
+    let s = UiState.from_snapshot(move snap, false)
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<UiMsg>(512, 540.0, 760.0)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    let body = ui.key("root").child("body_scroll")
+    let table = body.child("learning_card").child("cycle_tbl")
+    assert scene.rect_of(table.child("tr_5")) is .Some
+    assert scene.rect_of(table.child("tr_6")) is .None
+    assert !update_scroll_thumb(mut s, scene, 1)
+    scene.input_with(mut s, .Wheel { x: 200.0, y: 420.0, dy: 72.0 }, draw_dashboard_window, on_scene)
+    assert update_scroll_thumb(mut s, scene, 2)
+    assert s.scroll_offset == 72.0 && s.scroll_thumb.h >= 28.0
+    let due = s.scroll_until
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    scene.input_with(mut s, .Wheel { x: 200.0, y: 420.0, dy: 72.0 }, draw_dashboard_window, on_scene)
+    assert update_scroll_thumb(mut s, scene, 3)
+    let next = s.scroll_until
+    let cmds = ui.Cmds.new<UiMsg>()
+    update_ui_state(mut s, .HideScroll(due), mut cmds)
+    assert s.scroll_until == next && next > due
+    update_ui_state(mut s, .HideScroll(next), mut cmds)
+    assert s.scroll_until == 0
+}

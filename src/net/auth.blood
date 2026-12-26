@@ -1,0 +1,425 @@
+/// Read-only credential loading, JWT account_id extraction, and Codex URL allowlist validation.
+/// Never refreshes or mutates Codex or Claude credentials on disk.
+namespace hemoquota.net
+
+pub const CODEX_DEFAULT_BASE_URL: str = "https://chatgpt.com/backend-api"
+pub const CLAUDE_USAGE_URL: str = "https://api.anthropic.com/api/oauth/usage"
+
+@derive(Eq)
+pub struct CodexCredentials {
+    pub access_token: str
+    pub account_id: Option<str>
+    pub auth_identity_hash: str
+    pub base_url: str
+    pub custom_base_url_valid: bool
+}
+
+@derive(Eq)
+pub struct ClaudeCredentials {
+    pub access_token: str
+    pub marker: str
+    pub plan_name: str
+    pub expires_at_ms: Option<i64>
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Deterministic 64-bit FNV-1a hex fingerprint for in-memory auth change detection (never logs secrets).
+@overflow(wrap)
+pub fn fingerprint_hex(tag: str, secret: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..tag.len() {
+        h = (h ^ tag.byte(i).to_u64()) * prime
+    }
+    h = (h ^ 58u64) * prime
+    for i in 0u64..secret.len() {
+        h = (h ^ secret.byte(i).to_u64()) * prime
+    }
+    let hex_chars: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for shift in 0u64..16u64 {
+        let nibble: u64 = (h >> ((15u64 - shift) * 4u64)) & 15u64
+        out.push_byte(hex_chars.byte(nibble))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+pub fn codex_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CODEX_HOME") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    std.path.join(home, ".codex")
+}
+
+pub fn claude_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    std.path.join(home, ".claude")
+}
+
+pub fn claude_live_session_path() -> str needs { std.sys.Env } {
+    let appdata = std.sys.Env.var("APPDATA") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    std.path.join(std.path.join(appdata, "WhereMyTokens"), "live-session.json")
+}
+
+/// Parse `chatgpt_base_url = "..."` from Codex `config.toml` (ignoring `#` comments).
+pub fn parse_chatgpt_base_url_from_toml(contents: str) -> Option<str> {
+    for raw_line in contents.lines() {
+        let line_no_comment = try {
+            let hash_pos = raw_line.find("#")?
+            raw_line[0u64..hash_pos].clone()
+        } catch {
+            NotFound { .. } => raw_line.clone()
+        }
+        let line = line_no_comment.trim()
+        if line.is_empty() { continue }
+        let eq_pos = try {
+            line.find("=")?
+        } catch {
+            NotFound { .. } => continue
+        }
+        let key = line[0u64..eq_pos].trim()
+        if key != "chatgpt_base_url" { continue }
+        let val = line[(eq_pos + 1u64)..line.len()].trim()
+        let unquoted = if val.len() >= 2u64 && ((val.starts_with("\"") && val.ends_with("\"")) || (val.starts_with("'") && val.ends_with("'"))) {
+            val[1u64..(val.len() - 1u64)].trim()
+        } else {
+            val
+        }
+        if !unquoted.is_empty() {
+            return .Some(unquoted)
+        }
+    }
+    .None
+}
+
+/// Extract lowercase host (without port) from an `https://` URL. Rejects userinfo (`@`) and non-HTTPS.
+priv fn extract_https_host(raw_url: str) -> Option<str> {
+    let trimmed = raw_url.trim()
+    let lower = ascii_to_lower(trimmed)
+    if !lower.starts_with("https://") { return .None }
+    let rest: view str = lower[8u64..lower.len()]
+    if rest.is_empty() { return .None }
+    // Authority ends at '/', '?', or '#'
+    let auth_end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == 0u64 { return .None }
+    let authority: view str = rest[0u64..auth_end]
+    // Reject embedded credentials / userinfo
+    if authority.contains("@") { return .None }
+    // Strip optional :443 port (reject non-numeric ports or non-443?)
+    let host_end: u64 = authority.len()
+    for i in 0u64..authority.len() {
+        if authority.byte(i) == ':' {
+            // Only allow explicit :443 for token safety
+            let port_part: view str = authority[(i + 1u64)..authority.len()]
+            if port_part != "443" { return .None }
+            host_end = i
+            break
+        }
+    }
+    if host_end == 0u64 { return .None }
+    .Some(authority[0u64..host_end].clone())
+}
+
+/// Strict allowlist for Codex custom `chatgpt_base_url`: ONLY `https://chatgpt.com` or `https://chat.openai.com`.
+pub fn is_allowed_codex_base_url(base_url: str) -> bool {
+    let .Some(host) = extract_https_host(base_url) else { return false }
+    host == "chatgpt.com" || host == "chat.openai.com"
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+pub fn normalize_codex_base_url(base_url: str) -> str {
+    let base = trim_trailing_slashes(base_url.trim())
+    if base.is_empty() || !is_allowed_codex_base_url(base) {
+        return CODEX_DEFAULT_BASE_URL.clone()
+    }
+    if !base.contains("/backend-api") && !base.contains("/api/codex") {
+        base.push("/backend-api")
+    }
+    base
+}
+
+pub fn resolve_codex_usage_url(base_url: str) -> str {
+    let base = normalize_codex_base_url(base_url)
+    if base.ends_with("/wham/usage") || base.ends_with("/api/codex/usage") {
+        return base
+    }
+    if base.ends_with("/api/codex") {
+        return "${base}/usage"
+    }
+    if base.contains("/backend-api") {
+        "${base}/wham/usage"
+    } else {
+        "${base}/api/codex/usage"
+    }
+}
+
+pub fn resolve_codex_reset_credits_url(base_url: str) -> str {
+    let base = normalize_codex_base_url(base_url)
+    if base.ends_with("/wham/usage") {
+        let prefix: view str = base[0u64..(base.len() - 11u64)]
+        return "${prefix}/wham/rate-limit-reset-credits"
+    }
+    if base.ends_with("/api/codex/usage") {
+        let prefix: view str = base[0u64..(base.len() - 16u64)]
+        return "${prefix}/api/codex/rate-limit-reset-credits"
+    }
+    if base.ends_with("/api/codex") {
+        return "${base}/rate-limit-reset-credits"
+    }
+    if base.contains("/backend-api") {
+        "${base}/wham/rate-limit-reset-credits"
+    } else {
+        "${base}/api/codex/rate-limit-reset-credits"
+    }
+}
+
+priv fn b64url_val(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
+    if b >= 'a' && b <= 'z' { return .Some(b - 'a' + 26u8) }
+    if b >= '0' && b <= '9' { return .Some(b - '0' + 52u8) }
+    if b == '-' || b == '+' { return .Some(62u8) }
+    if b == '_' || b == '/' { return .Some(63u8) }
+    .None
+}
+
+/// Pure Blood Base64URL decoder (accepts unpadded or `=`-padded input).
+pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
+    let clean_len: u64 = s.len()
+    while clean_len > 0u64 && s.byte(clean_len - 1u64) == '=' {
+        clean_len -= 1u64
+    }
+    let rem = clean_len % 4u64
+    if rem == 1u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>((clean_len * 3u64) / 4u64 + 1u64)
+    let i: u64 = 0u64
+    while i < clean_len {
+        let .Some(v0) = b64url_val(s.byte(i)) else { return .None }
+        let .Some(v1) = b64url_val(s.byte(i + 1u64)) else { return .None }
+        out.push((v0 << 2u8) | (v1 >> 4u8))
+        if i + 2u64 < clean_len {
+            let .Some(v2) = b64url_val(s.byte(i + 2u64)) else { return .None }
+            out.push(((v1 & 15u8) << 4u8) | (v2 >> 2u8))
+            if i + 3u64 < clean_len {
+                let .Some(v3) = b64url_val(s.byte(i + 3u64)) else { return .None }
+                out.push(((v2 & 3u8) << 6u8) | v3)
+            }
+        }
+        i += 4u64
+    }
+    .Some(out)
+}
+
+/// Extract `chatgpt_account_id` from a JWT `id_token` payload (no signature verification needed; read-only display/header ID).
+pub fn extract_jwt_account_id(id_token: str) -> Option<str> {
+    let parts = id_token.split(".")
+    if parts.len() < 2u64 { return .None }
+    let .Some(payload_bytes) = base64url_decode(parts[1]) else { return .None }
+    try {
+        let cur = std.json.Cursor.new(payload_bytes.view_of())
+        if cur.opt_field("https://api.openai.com/auth")? is .Some(auth_obj) {
+            if auth_obj.opt_str("chatgpt_account_id")? is .Some(aid) {
+                let t = aid.trim()
+                if !t.is_empty() { return .Some(t) }
+            }
+        }
+        if cur.opt_str("chatgpt_account_id")? is .Some(aid) {
+            let t = aid.trim()
+            if !t.is_empty() { return .Some(t) }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn non_empty_trimmed(opt: Option<str>) -> Option<str> {
+    let .Some(s) = opt else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Parse Codex `auth.json` text (plus optional `chatgpt_base_url` from `config.toml`).
+pub fn parse_codex_auth_json(raw: str, custom_base_url: Option<str>) -> Option<CodexCredentials> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let .Some(tokens) = root.opt_field("tokens")? else { return .None }
+        let .Some(access_token) = non_empty_trimmed(tokens.opt_str("access_token")?) else {
+            return .None
+        }
+        let account_id: Option<str> = match non_empty_trimmed(tokens.opt_str("account_id")?) {
+            .Some(v) => .Some(v)
+            .None => match non_empty_trimmed(root.opt_str("account_id")?) {
+                .Some(v) => .Some(v)
+                .None => match non_empty_trimmed(tokens.opt_str("id_token")?) {
+                    .Some(tok) => extract_jwt_account_id(tok)
+                    .None => .None
+                }
+            }
+        }
+        let auth_identity_hash = match account_id {
+            .Some(aid) => fingerprint_hex("account", aid)
+            .None => fingerprint_hex("token", access_token)
+        }
+        let (base_url, custom_valid) = match custom_base_url {
+            .Some(u) => if is_allowed_codex_base_url(u) {
+                (normalize_codex_base_url(u), true)
+            } else {
+                (u.clone(), false)
+            }
+            .None => (CODEX_DEFAULT_BASE_URL.clone(), true)
+        }
+        .Some(CodexCredentials {
+            access_token,
+            account_id,
+            auth_identity_hash,
+            base_url,
+            custom_base_url_valid: custom_valid,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn read_codex_credentials() -> Option<CodexCredentials> needs { std.sys.Env, std.sys.Fs } {
+    let home = codex_home_dir()
+    let auth_path = std.path.join(home, "auth.json")
+    let raw = try {
+        std.sys.Fs.read_text(auth_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let cfg_path = std.path.join(home, "config.toml")
+    let custom_base = try {
+        let cfg_text = std.sys.Fs.read_text(cfg_path)?
+        parse_chatgpt_base_url_from_toml(cfg_text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    parse_codex_auth_json(raw, custom_base)
+}
+
+priv fn plan_from_claude_oauth(rate_limit_tier: str, subscription_type: str) -> str {
+    let tier = ascii_to_lower(rate_limit_tier)
+    let sub = ascii_to_lower(subscription_type)
+    if tier.contains("max_5") || tier.contains("5x") { return "Max 5x" }
+    if tier.contains("max") || sub == "max" { return "Max" }
+    if tier.contains("pro") || sub == "pro" { return "Pro" }
+    if tier.contains("free") || sub == "free" { return "Free" }
+    if !subscription_type.is_empty() { return subscription_type.clone() }
+    rate_limit_tier.clone()
+}
+
+/// Parse Claude Code `.credentials.json` (`claudeAiOauth`).
+pub fn parse_claude_credentials_json(raw: str) -> Option<ClaudeCredentials> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let .Some(oauth) = root.opt_field("claudeAiOauth")? else { return .None }
+        let .Some(access_token) = non_empty_trimmed(oauth.opt_str("accessToken")?) else {
+            return .None
+        }
+        let tier = oauth.opt_str("rateLimitTier")? ?? ""
+        let sub = oauth.opt_str("subscriptionType")? ?? ""
+        let exp_opt: Option<i64> = match oauth.opt_i64("expiresAt")? {
+            .Some(v) if v > 0i64 => .Some(v)
+            _ => match oauth.opt_f64("expiresAt")? {
+                .Some(f) if f > 0.0 => .Some(f.to_i64())
+                _ => .None
+            }
+        }
+        .Some(ClaudeCredentials {
+            marker: fingerprint_hex("claude", access_token),
+            plan_name: plan_from_claude_oauth(tier, sub),
+            expires_at_ms: exp_opt,
+            access_token,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn read_claude_credentials() -> Option<ClaudeCredentials> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(claude_config_dir(), ".credentials.json")
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    parse_claude_credentials_json(raw)
+}
+
+pub fn claude_profile_json_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    std.path.join(home, ".claude.json")
+}
+
+/// Extract live Claude subscription tier from `~/.claude.json` (`oauthAccount`), which stays
+/// fresher than an expired `.credentials.json`.
+pub fn parse_claude_account_plan_json(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let .Some(oa) = root.opt_field("oauthAccount")? else { return .None }
+        let org_type = oa.opt_str("organizationType")? ?? ""
+        let org_tier = oa.opt_str("organizationRateLimitTier")? ?? ""
+        let user_tier = oa.opt_str("userRateLimitTier")? ?? ""
+        let seat_tier = oa.opt_str("seatTier")? ?? ""
+        let combined = ascii_to_lower("${org_type} ${org_tier} ${user_tier} ${seat_tier}")
+        if combined.contains("max_20") || combined.contains("20x") { return .Some("Max 20x") }
+        if combined.contains("max_5") || combined.contains("5x") { return .Some("Max 5x") }
+        if combined.contains("claude_max") || combined.contains("max") { return .Some("Max") }
+        if combined.contains("claude_pro") || combined.contains("pro") { return .Some("Pro") }
+        if combined.contains("enterprise") { return .Some("Enterprise") }
+        if combined.contains("team") { return .Some("Team") }
+        if combined.contains("free") { return .Some("Free") }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn read_claude_account_plan() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = claude_profile_json_path()
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    parse_claude_account_plan_json(raw)
+}

@@ -1,0 +1,447 @@
+/// Custom GPU vector canvas primitives for HemoQuota:
+/// - Blood-drop vector emblem
+/// - Dual hero vitality rings (270-deg arterial arc + outer glow halo + pace tick + GPU-only drift pulse)
+/// - Arterial burn-rate Bezier curve with translucent triangle area fill + GPU-only heartbeat pulse tracer
+/// - 7-day cycle C-point allowance trend chart with `100` prior mean baseline
+/// - Razor-thin HUD bottom arterial vitality bar
+namespace hemoquota.ui
+
+priv const PI_F32: f32 = 3.14159265
+priv const RING_START_RAD: f32 = 2.3561945
+priv const RING_END_RAD: f32 = 7.0685835
+
+/// Crisp crimson blood-drop emblem drawn via static canvas (memoizable inside `v.col_rev`).
+pub fn blood_drop_emblem<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
+    let s = if size > 8.0 { size } else { 18.0 }
+    v.canvas_static(key, ui.Size { w: s, h: s }) { mut c =>
+        let cx = s * 0.5
+        let cy = s * 0.60
+        let r = s * 0.30
+        let tip = ui.canvas.Pt.new(cx, s * 0.10)
+        let left = ui.canvas.Pt.new(cx - r * 0.94, cy - r * 0.18)
+        let right = ui.canvas.Pt.new(cx + r * 0.94, cy - r * 0.18)
+        let mid_bot = ui.canvas.Pt.new(cx, cy + r * 0.12)
+        let crim = c_crimson()
+        let bright = c_pulse()
+        c.tri(tip, left, right, bright, crim, crim, 0u32)
+        c.tri_solid(left, right, mid_bot, crim, 0u32)
+        let bulb = ui.canvas.StrokeStyle { width: r * 1.12, ink: crim, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt.new(cx, cy), r * 0.44, 0.0, PI_F32 * 2.0, bulb)
+        // Subtle arterial highlight glint on the upper-left flank
+        let glint = ui.canvas.StrokeStyle { width: s * 0.07, ink: ui.Color.from_rgb(0xff9aa6u32, 0.72), caps: ui.CAP_ROUND }
+        c.quad_bezier(
+            ui.canvas.Pt.new(cx - r * 0.46, cy - r * 0.10),
+            ui.canvas.Pt.new(cx - r * 0.58, cy + r * 0.25),
+            ui.canvas.Pt.new(cx - r * 0.28, cy + r * 0.48),
+            glint,
+        )
+    }
+    v.decorative()
+}
+
+/// Hero 270-degree arterial vitality ring gauge.
+/// `remaining_pct`: 0..100 remaining lifeblood; `pace_pct`: optional elapsed window % (0..100, <0 hides marker).
+/// When `pulse_anim` is true, adds a GPU-only `Drift.Slide` highlight along the active arc (zero `draw()` cost).
+pub fn vitality_ring<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    remaining_pct: f64,
+    pace_pct: f64,
+    color: ui.Color,
+    pulse_anim: bool,
+) {
+    let s = if size > 48.0 { size } else { 112.0 }
+    let level = ui.clamp01((remaining_pct / 100.0).to_f32())
+    let has_pace = pace_pct >= 0.0 && pace_pct <= 100.0
+    let pace_rem = ui.clamp01(((100.0 - pace_pct) / 100.0).to_f32())
+    v.canvas(key, ui.Size { w: s, h: s }) { mut c, _ =>
+        let cx = s * 0.5
+        let cy = s * 0.52
+        let center = ui.canvas.Pt.new(cx, cy)
+        let stroke_w = std.num.max<f32>(7.0, s * 0.078)
+        let r = s * 0.5 - stroke_w - 4.0
+
+        // Soft ambient crimson halo behind the active ring
+        let halo_outer = ui.canvas.StrokeStyle {
+            width: stroke_w * 2.3
+            ink: color.with_alpha(0.11)
+            caps: ui.CAP_ROUND
+        }
+        if level > 0.01 {
+            c.ring(center, r, RING_START_RAD, RING_END_RAD, level, halo_outer)
+        }
+
+        // Recessed obsidian track
+        let track = ui.canvas.StrokeStyle {
+            width: stroke_w
+            ink: ui.Color.from_rgb(RGB_BG_SELECTED, 0.85)
+            caps: ui.CAP_ROUND
+        }
+        c.arc(center, r, RING_START_RAD, RING_END_RAD, track)
+
+        // Subtle inner guide ring
+        let inner_guide = ui.canvas.StrokeStyle {
+            width: 1.0
+            ink: c_hairline().with_alpha(0.65)
+            caps: ui.CAP_ROUND
+        }
+        c.arc(center, r - stroke_w * 0.85, RING_START_RAD, RING_END_RAD, inner_guide)
+
+        // Active arterial vitality fill
+        if level > 0.005 {
+            let fill_st = ui.canvas.StrokeStyle {
+                width: stroke_w
+                ink: color
+                caps: ui.CAP_ROUND
+            }
+            c.ring(center, r, RING_START_RAD, RING_END_RAD, level, fill_st)
+
+            // Crisp GPU-driven arterial shimmer sliding along the live vitality arc
+            if pulse_anim && level > 0.08 {
+                let end_lit = RING_START_RAD + (RING_END_RAD - RING_START_RAD) * level
+                let shimmer = ui.canvas.StrokeStyle {
+                    width: stroke_w * 0.48
+                    ink: ui.Color.over_srgb(color, ui.Color.from_rgb(0xffffffu32, 1.0), 0.52).with_alpha(0.75)
+                    s1: 0.24
+                    tail_feather_px: 26.0
+                    caps: ui.CAP_ROUND
+                    drift: ui.canvas.Drift.Slide { period_ns: 2_600_000_000u64 }
+                }
+                c.arc(center, r, RING_START_RAD, end_lit, shimmer)
+            }
+        }
+
+        // Optional expected-remaining pace tick on the outer perimeter
+        if has_pace {
+            let ang = RING_START_RAD + (RING_END_RAD - RING_START_RAD) * pace_rem
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let p0 = ui.canvas.Pt.new(cx + cs * (r - stroke_w * 0.65), cy + sn * (r - stroke_w * 0.65))
+            let p1 = ui.canvas.Pt.new(cx + cs * (r + stroke_w * 0.65), cy + sn * (r + stroke_w * 0.65))
+            let tick = ui.canvas.StrokeStyle {
+                width: 2.0
+                ink: ui.Color.from_rgb(0xdee2e7u32, 0.88)
+                caps: ui.CAP_ROUND
+            }
+            c.line(p0, p1, tick)
+        }
+    }
+    v.decorative()
+}
+
+/// Arterial burn-rate curve rendered as smooth Bezier segments + translucent area gradient mesh
+/// + GPU-only sliding arterial heartbeat tracer (zero `draw()` overhead).
+pub fn arterial_burn_curve<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    samples: [f32],
+    color: ui.Color,
+    pulse_anim: bool,
+) {
+    let w = if width > 40.0 { width } else { 220.0 }
+    let h = if height > 24.0 { height } else { 44.0 }
+    // Copy up to 16 normalized samples into a Copy array so the canvas paint closure stays self-contained
+    let pts: [f32; 16] = [0.0; 16]
+    let n: u64 = if samples.len() > 16u64 { 16u64 } else { samples.len() }
+    for i in 0u64..n {
+        pts[i] = ui.clamp01(samples[i])
+    }
+    v.canvas(key, ui.Size { w, h }) { mut c, _ =>
+        let pad_x: f32 = 4.0
+        let pad_y: f32 = 5.0
+        let usable_w = w - pad_x * 2.0
+        let usable_h = h - pad_y * 2.0
+        let base_y = h - pad_y
+
+        // Subtle midline guide
+        let guide = ui.canvas.StrokeStyle { width: 1.0, ink: c_hairline().with_alpha(0.55) }
+        c.line(ui.canvas.Pt.new(pad_x, base_y), ui.canvas.Pt.new(w - pad_x, base_y), guide)
+
+        if n < 2u64 {
+            // Flat calm baseline with gentle arterial pulse
+            let mid_y = pad_y + usable_h * 0.65
+            let p0 = ui.canvas.Pt.new(pad_x, mid_y)
+            let pm = ui.canvas.Pt.new(w * 0.5, mid_y)
+            let p1 = ui.canvas.Pt.new(w - pad_x, mid_y)
+            let base_st = ui.canvas.StrokeStyle { width: 1.8, ink: color.with_alpha(0.55), caps: ui.CAP_ROUND }
+            c.line(p0, p1, base_st)
+            if pulse_anim {
+                let tracer = ui.canvas.StrokeStyle {
+                    width: 2.4
+                    ink: c_pulse()
+                    s1: 0.22
+                    tail_feather_px: 34.0
+                    caps: ui.CAP_ROUND
+                    drift: ui.canvas.Drift.Slide { period_ns: 2_100_000_000u64 }
+                }
+                c.quad_bezier(p0, pm, p1, tracer)
+            }
+            return
+        }
+
+        let step = usable_w / (n - 1u64).to_f32()
+        let top_fill = color.with_alpha(0.24)
+        let bot_fill = color.with_alpha(0.01)
+        let line_st = ui.canvas.StrokeStyle { width: 2.0, ink: color, caps: ui.CAP_ROUND }
+
+        for i in 0u64..(n - 1u64) {
+            let x0 = pad_x + i.to_f32() * step
+            let x1 = pad_x + (i + 1u64).to_f32() * step
+            let y0 = base_y - pts[i] * usable_h
+            let y1 = base_y - pts[i + 1u64] * usable_h
+            let a = ui.canvas.Pt.new(x0, y0)
+            let b = ui.canvas.Pt.new(x1, y1)
+            let a0 = ui.canvas.Pt.new(x0, base_y)
+            let b0 = ui.canvas.Pt.new(x1, base_y)
+            // Gradient area under curve (2 tris per segment)
+            c.tri(a, b, b0, top_fill, top_fill, bot_fill, 0u32)
+            c.tri(a, b0, a0, top_fill, bot_fill, bot_fill, 0u32)
+            let mid_x = (x0 + x1) * 0.5
+            c.cubic_bezier(a, ui.canvas.Pt.new(mid_x, y0), ui.canvas.Pt.new(mid_x, y1), b, line_st)
+        }
+
+        // Single smooth overarching arterial pulse tracer across the waveform
+        if pulse_anim {
+            let p0 = ui.canvas.Pt.new(pad_x, base_y - pts[0u64] * usable_h)
+            let mid_ix = n / 2u64
+            let pm = ui.canvas.Pt.new(pad_x + mid_ix.to_f32() * step, base_y - pts[mid_ix] * usable_h)
+            let p1 = ui.canvas.Pt.new(w - pad_x, base_y - pts[n - 1u64] * usable_h)
+            let tracer = ui.canvas.StrokeStyle {
+                width: 2.6
+                ink: c_pulse()
+                s1: 0.25
+                tail_feather_px: 36.0
+                caps: ui.CAP_ROUND
+                drift: ui.canvas.Drift.Slide { period_ns: 2_200_000_000u64 }
+            }
+            c.quad_bezier(p0, pm, p1, tracer)
+        }
+    }
+    v.decorative()
+}
+
+priv fn bezier_pt(x0: f32, y0: f32, x1: f32, y1: f32, mid_x: f32, t: f32) -> ui.canvas.Pt {
+    let u = 1.0 - t
+    let u2 = u * u
+    let u3 = u2 * u
+    let t2 = t * t
+    let t3 = t2 * t
+    let bx = u3 * x0 + 3.0 * u2 * t * mid_x + 3.0 * u * t2 * mid_x + t3 * x1
+    let by = u3 * y0 + 3.0 * u2 * t * y0 + 3.0 * u * t2 * y1 + t3 * y1
+    ui.canvas.Pt.new(bx, by)
+}
+
+/// 7-day cycle C-point allowance trend chart rendered as a Blood arterial waveform
+/// with drop-stems, translucent crimson gradient fill, fine dashed `100` mean baseline,
+/// and glowing arterial nodes aligned 1:1 with the x-axis grid columns below.
+pub fn allowance_trend_chart<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    height: f32,
+    values: [f32],
+    active_idx: f32,
+) {
+    let w = if width > 80.0 { width } else { 320.0 }
+    let h = if height > 44.0 { height } else { 56.0 }
+    let has_active = std.f32.is_finite(active_idx) && active_idx > 0.0
+    let max_closed: u64 = if has_active { 11u64 } else { 12u64 }
+
+    // Collect valid positive closed values (keeping the most recent entries if over cap)
+    let raw_valid: [f32; 12] = [0.0; 12]
+    let valid_n: u64 = 0u64
+    let vlen = values.len()
+    let start_scan: u64 = if vlen > max_closed { vlen - max_closed } else { 0u64 }
+    for i in start_scan..vlen {
+        let v_i = values[i]
+        if std.f32.is_finite(v_i) && v_i > 0.0 && valid_n < max_closed {
+            raw_valid[valid_n] = v_i
+            valid_n += 1u64
+        }
+    }
+
+    let pts: [f32; 12] = [0.0; 12]
+    let total_slots: u64 = 0u64
+    for i in 0u64..valid_n {
+        pts[total_slots] = raw_valid[i]
+        total_slots += 1u64
+    }
+    if has_active && total_slots < 12u64 {
+        pts[total_slots] = active_idx
+        total_slots += 1u64
+    }
+
+    let min_val: f32 = 96.0
+    let max_val: f32 = 104.0
+    for i in 0u64..total_slots {
+        let pv = pts[i]
+        if pv < min_val { min_val = pv }
+        if pv > max_val { max_val = pv }
+    }
+    // Focused range anchored around 100.0 so cycle variance reads clearly without clipping
+    let lo_axis = std.num.max<f32>(0.0, std.num.min<f32>(90.0, min_val - 5.0))
+    let hi_axis = std.num.max<f32>(106.0, max_val + 4.0)
+    let span_axis = std.num.max<f32>(10.0, hi_axis - lo_axis)
+
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let pad_top: f32 = 10.0
+        let pad_bot: f32 = 6.0
+        let plot_h = h - pad_top - pad_bot
+        let base_y = h - pad_bot
+
+        // Layer A: Subtle architectural guides
+        let top_guide = ui.canvas.StrokeStyle { width: 0.8, ink: c_hairline().with_alpha(0.32) }
+        c.line(ui.canvas.Pt.new(0.0, pad_top), ui.canvas.Pt.new(w, pad_top), top_guide)
+
+        let floor_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_hairline().with_alpha(0.55) }
+        c.line(ui.canvas.Pt.new(0.0, base_y), ui.canvas.Pt.new(w, base_y), floor_st)
+
+        // Fine crimson-tinted dashed 100 mean baseline (adaptive step caps dashes <= 36)
+        let ref_frac = ui.clamp01((100.0 - lo_axis) / span_axis)
+        let ref_y = base_y - ref_frac * plot_h
+        let dash_st = ui.canvas.StrokeStyle { width: 1.0, ink: c_crimson().with_alpha(0.45), caps: ui.CAP_ROUND }
+        let dash_step = std.num.max<f32>(8.0, (w - 4.0) / 36.0)
+        let dash_len = dash_step * 0.44
+        let dx: f32 = 2.0
+        while dx < w - 2.0 {
+            let x2 = std.num.min<f32>(w - 2.0, dx + dash_len)
+            c.line(ui.canvas.Pt.new(dx, ref_y), ui.canvas.Pt.new(x2, ref_y), dash_st)
+            dx += dash_step
+        }
+
+        if total_slots == 0u64 {
+            let empty_st = ui.canvas.StrokeStyle { width: 1.2, ink: c_crimson().with_alpha(0.28), caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(4.0, ref_y), ui.canvas.Pt.new(w - 4.0, ref_y), empty_st)
+            return
+        }
+
+        let slot_w = w / total_slots.to_f32()
+        let xs: [f32; 12] = [0.0; 12]
+        let ys: [f32; 12] = [0.0; 12]
+        for i in 0u64..total_slots {
+            xs[i] = (i.to_f32() + 0.5) * slot_w
+            let frac = ui.clamp01((pts[i] - lo_axis) / span_axis)
+            ys[i] = base_y - frac * plot_h
+        }
+
+        // Layer B: Translucent crimson area fill tightly following the cubic Bezier curve
+        if total_slots >= 2u64 {
+            let top_fill = c_crimson().with_alpha(0.22)
+            let bot_fill = c_crimson().with_alpha(0.01)
+            for i in 0u64..(total_slots - 1u64) {
+                let x0 = xs[i]
+                let y0 = ys[i]
+                let x1 = xs[i + 1u64]
+                let y1 = ys[i + 1u64]
+                let mid_x = (x0 + x1) * 0.5
+                for step_i in 0u64..3u64 {
+                    let t0 = step_i.to_f32() / 3.0
+                    let t1 = (step_i + 1u64).to_f32() / 3.0
+                    let p0 = bezier_pt(x0, y0, x1, y1, mid_x, t0)
+                    let p1 = bezier_pt(x0, y0, x1, y1, mid_x, t1)
+                    let b0 = ui.canvas.Pt.new(p0.x, base_y)
+                    let b1 = ui.canvas.Pt.new(p1.x, base_y)
+                    c.tri(p0, p1, b1, top_fill, top_fill, bot_fill, 0u32)
+                    c.tri(p0, b1, b0, top_fill, bot_fill, bot_fill, 0u32)
+                }
+            }
+        }
+
+        // Layer C: Vertical arterial drop-stems
+        for i in 0u64..total_slots {
+            let is_act = has_active && (i + 1u64 == total_slots)
+            let stem_st = if is_act {
+                ui.canvas.StrokeStyle { width: 1.6, ink: c_pulse().with_alpha(0.55) }
+            } else {
+                ui.canvas.StrokeStyle { width: 1.2, ink: c_crimson().with_alpha(0.32) }
+            }
+            c.line(ui.canvas.Pt.new(xs[i], base_y), ui.canvas.Pt.new(xs[i], ys[i]), stem_st)
+        }
+
+        // Layer D: Arterial waveform spline
+        if total_slots == 1u64 {
+            let wing_st = ui.canvas.StrokeStyle { width: 2.0, ink: c_crimson().with_alpha(0.70), caps: ui.CAP_ROUND }
+            let wx0 = std.num.max<f32>(4.0, xs[0u64] - 18.0)
+            let wx1 = std.num.min<f32>(w - 4.0, xs[0u64] + 18.0)
+            c.line(ui.canvas.Pt.new(wx0, ys[0u64]), ui.canvas.Pt.new(wx1, ys[0u64]), wing_st)
+        } else {
+            let glow_st = ui.canvas.StrokeStyle { width: 5.0, ink: c_crimson().with_alpha(0.18), caps: ui.CAP_ROUND }
+            let core_st = ui.canvas.StrokeStyle { width: 2.0, ink: c_crimson(), caps: ui.CAP_ROUND }
+            for i in 0u64..(total_slots - 1u64) {
+                let x0 = xs[i]
+                let y0 = ys[i]
+                let x1 = xs[i + 1u64]
+                let y1 = ys[i + 1u64]
+                let mid_x = (x0 + x1) * 0.5
+                let a = ui.canvas.Pt.new(x0, y0)
+                let c1 = ui.canvas.Pt.new(mid_x, y0)
+                let c2 = ui.canvas.Pt.new(mid_x, y1)
+                let b = ui.canvas.Pt.new(x1, y1)
+                c.cubic_bezier(a, c1, c2, b, glow_st)
+                c.cubic_bezier(a, c1, c2, b, core_st)
+            }
+        }
+
+        // Layer E: Blood-themed arterial nodes
+        let full_turn = PI_F32 * 2.0
+        for i in 0u64..total_slots {
+            let pt = ui.canvas.Pt.new(xs[i], ys[i])
+            let is_act = has_active && (i + 1u64 == total_slots)
+            if is_act {
+                c.arc(pt, 7.0, 0.0, full_turn, ui.canvas.StrokeStyle { width: 2.8, ink: c_crimson().with_alpha(0.20) })
+                c.arc(pt, 4.6, 0.0, full_turn, ui.canvas.StrokeStyle { width: 1.4, ink: c_pulse().with_alpha(0.58) })
+                c.arc(pt, 2.0, 0.0, full_turn, ui.canvas.StrokeStyle { width: 3.8, ink: c_pulse() })
+                c.arc(pt, 0.7, 0.0, full_turn, ui.canvas.StrokeStyle { width: 1.3, ink: ui.Color.from_rgb(0xffd6dcu32, 0.95) })
+            } else if pts[i] >= 100.0 {
+                c.arc(pt, 4.4, 0.0, full_turn, ui.canvas.StrokeStyle { width: 1.2, ink: c_accent_soft().with_alpha(0.38) })
+                c.arc(pt, 1.8, 0.0, full_turn, ui.canvas.StrokeStyle { width: 3.2, ink: c_accent_soft() })
+                c.arc(pt, 0.6, 0.0, full_turn, ui.canvas.StrokeStyle { width: 1.1, ink: c_text().with_alpha(0.85) })
+            } else {
+                c.arc(pt, 1.8, 0.0, full_turn, ui.canvas.StrokeStyle { width: 3.2, ink: c_sunken() })
+                c.arc(pt, 3.2, 0.0, full_turn, ui.canvas.StrokeStyle { width: 1.7, ink: c_crimson().with_alpha(0.88) })
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// Compact razor-thin arterial bar at the bottom of the Floating Mini HUD.
+pub fn hud_vitality_strip<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    remaining_pct: f64,
+    color: ui.Color,
+    pulse_anim: bool,
+) {
+    let w = if width > 40.0 { width } else { 260.0 }
+    let frac = ui.clamp01((remaining_pct / 100.0).to_f32())
+    v.canvas(key, ui.Size { w, h: 4.0 }) { mut c, _ =>
+        let track = ui.canvas.StrokeStyle { width: 2.5, ink: c_selected(), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(1.5, 2.0), ui.canvas.Pt.new(w - 1.5, 2.0), track)
+        if frac > 0.01 {
+            let x_end = 1.5 + (w - 3.0) * frac
+            let fill = ui.canvas.StrokeStyle { width: 2.8, ink: color, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(1.5, 2.0), ui.canvas.Pt.new(x_end, 2.0), fill)
+            if pulse_anim && frac > 0.10 {
+                let pulse = ui.canvas.StrokeStyle {
+                    width: 2.8
+                    ink: ui.Color.from_rgb(0xffffffu32, 0.72)
+                    s1: 0.18
+                    tail_feather_px: 20.0
+                    caps: ui.CAP_ROUND
+                    drift: ui.canvas.Drift.Slide { period_ns: 2_400_000_000u64 }
+                }
+                c.quad_bezier(
+                    ui.canvas.Pt.new(1.5, 2.0),
+                    ui.canvas.Pt.new((1.5 + x_end) * 0.5, 2.0),
+                    ui.canvas.Pt.new(x_end, 2.0),
+                    pulse,
+                )
+            }
+        }
+    }
+    v.decorative()
+}

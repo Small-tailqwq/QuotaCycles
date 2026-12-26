@@ -1,0 +1,116 @@
+namespace ingest.checkpoint
+
+/// Size of each O(1) anchor slice (4 KB head + 4 KB tail = 8 KB max read regardless of file size).
+pub const ANCHOR_BYTES: u64 = 4096
+
+/// Persistent per-source checkpoint stored in `ledger.bin`.
+/// Replaces QuotaCycles' slow full-prefix SHA-256 re-read with O(1) 8 KB head+tail anchors.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct FileCheckpoint {
+    pub source_id: str = ""
+    pub file_path: str = ""
+    pub is_archive: bool = false
+    pub file_size: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub head_hash_4k: str = ""
+    pub tail_hash_4k: str = ""
+    pub parsed_offset: u64 = 0
+    pub generation: u64 = 0
+    pub raw_model: str = ""
+    pub speed_turn: str = ""
+    pub turn_tier: str = ""
+    pub last_valid_ts_ms: i64 = 0
+    pub accounting: core.accounting.CodexAccountingState = core.accounting.CodexAccountingState {}
+    pub history: core.cycles.CodexHistory = core.cycles.CodexHistory {}
+    pub live_5h_pct: Option<f64> = .None
+    pub live_5h_reset_ms: i64 = 0
+    pub live_5h_ts_ms: i64 = 0
+    pub live_7d_pct: Option<f64> = .None
+    pub live_7d_reset_ms: i64 = 0
+    pub live_7d_ts_ms: i64 = 0
+    pub live_plan: str = ""
+}
+
+/// Outcome of O(1) checkpoint validation before scanning a JSONL file.
+@derive(Copy, Eq, Show)
+pub enum ScanStartPlan {
+    /// File size and mtime match cached checkpoint — skip completely in O(1).
+    Unchanged,
+    /// Anchor hashes match at `parsed_offset` — seek directly to `start_offset` and tail-append.
+    Resume { start_offset: u64 },
+    /// File was truncated, rewritten, or newly discovered — scan from offset 0 with `generation`.
+    Rebase { generation: u64 },
+}
+
+/// Compute 4 KB head + 4 KB tail SHA-256 hex anchors up to `offset` in O(1) I/O (`<= 8 KB` read).
+pub fn compute_anchor_hashes_fd(
+    fd: std.os.Fd,
+    offset: u64,
+) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset == 0 {
+        return ("", "")
+    }
+    let head_len: u64 = if offset < ANCHOR_BYTES { offset } else { ANCHOR_BYTES }
+    let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_len)
+    let _ = std.sys.Fs.read_at(fd, 0, head_len, mut head_buf)?
+    let head_hash: str = core.accounting.hex_sha256(head_buf.view_of())
+
+    let tail_start: u64 = if offset > ANCHOR_BYTES { offset - ANCHOR_BYTES } else { 0 }
+    let tail_len: u64 = offset - tail_start
+    let tail_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tail_len)
+    let _ = std.sys.Fs.read_at(fd, tail_start, tail_len, mut tail_buf)?
+    let tail_hash: str = core.accounting.hex_sha256(tail_buf.view_of())
+
+    (head_hash, tail_hash)
+}
+
+/// Compute 4 KB head + 4 KB tail SHA-256 hex anchors over an in-memory buffer up to `offset`.
+pub fn compute_anchor_hashes_bytes(bytes: [u8], offset: u64) -> (str, str) {
+    let lim: u64 = if offset < bytes.len { offset } else { bytes.len }
+    if lim == 0 { return ("", "") }
+    let head_len: u64 = if lim < ANCHOR_BYTES { lim } else { ANCHOR_BYTES }
+    let head_hash: str = core.accounting.hex_sha256(bytes[0..head_len])
+    let tail_start: u64 = if lim > ANCHOR_BYTES { lim - ANCHOR_BYTES } else { 0 }
+    let tail_hash: str = core.accounting.hex_sha256(bytes[tail_start..lim])
+    (head_hash, tail_hash)
+}
+
+/// Decide whether to skip, seek-resume, or rebase a plain JSONL file using O(1) 8 KB anchor hashes.
+pub fn plan_jsonl_scan(
+    cp: Option<FileCheckpoint>,
+    fd: std.os.Fd,
+    file_size: u64,
+    mtime_ns: i64,
+) -> ScanStartPlan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(prev) = cp else {
+        return .Rebase { generation: 0 }
+    }
+    if prev.file_size == file_size && prev.mtime_ns == mtime_ns && prev.parsed_offset <= file_size {
+        return .Unchanged
+    }
+    if prev.parsed_offset == 0 || prev.parsed_offset > file_size {
+        return .Rebase { generation: prev.generation + 1 }
+    }
+    let anchors: (str, str) = compute_anchor_hashes_fd(fd, prev.parsed_offset)?
+    if anchors.0 == prev.head_hash_4k && anchors.1 == prev.tail_hash_4k {
+        .Resume { start_offset: prev.parsed_offset }
+    } else {
+        .Rebase { generation: prev.generation + 1 }
+    }
+}
+
+/// Decide whether a `.jsonl.zst` archive needs decompression (parse once, skip if size+mtime unchanged).
+pub fn plan_archive_scan(
+    cp: Option<FileCheckpoint>,
+    file_size: u64,
+    mtime_ns: i64,
+) -> ScanStartPlan {
+    let .Some(prev) = cp else {
+        return .Rebase { generation: 0 }
+    }
+    if prev.is_archive && prev.file_size == file_size && prev.mtime_ns == mtime_ns {
+        .Unchanged
+    } else {
+        .Rebase { generation: prev.generation + 1 }
+    }
+}

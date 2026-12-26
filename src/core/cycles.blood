@@ -1,0 +1,670 @@
+namespace core.cycles
+
+/// Seven-day window duration in milliseconds (604,800,000 ms).
+pub const WEEK_MS: i64 = 604_800_000
+
+/// Historical reset drift clustering tolerance (10 minutes).
+pub const RESET_DRIFT_MS: i64 = 600_000
+
+/// Canonical Codex 7-day account quota key.
+pub const CODEX_7D_KEY: str = "codex.account.7d"
+
+/// Canonical Codex 5-hour account quota key.
+pub const CODEX_5H_KEY: str = "codex.account.5h"
+
+/// Single live observation point `(t, reset, pct, cost_usd)` for `cycles.ts` ledger.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct CyclePoint {
+    pub t_ms: i64 = 0
+    pub reset_ms: i64 = 0
+    pub pct: f64 = 0.0
+    pub cost_usd: f64 = 0.0
+}
+
+/// Live cycle ledger row matching `Cycle` in `src/main/cycles.ts`.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct LiveCycleRow {
+    pub start_ms: Option<i64> = .None
+    pub first: CyclePoint = CyclePoint {}
+    pub last: CyclePoint = CyclePoint {}
+    pub kind: str = ""
+    pub full_usd: Option<f64> = .None
+}
+
+/// Historical rate-limit sample aggregated per reset timestamp (`Sample` in `cycleHistory.ts`).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct LimitSample {
+    pub reset_ms: i64 = 0
+    pub first_ms: i64 = 0
+    pub first_pct: f64 = 0.0
+    pub last_ms: i64 = 0
+    pub pct: f64 = 0.0
+    pub peak_pct: f64 = 0.0
+    pub count: u64 = 0
+    pub plan: str = ""
+}
+
+/// 1-second usage bucket per `(second_ms, model, speed)` (`Bucket` in `cycleHistory.ts`).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct HistoryBucket {
+    pub timestamp_ms: i64 = 0
+    pub model: str = ""
+    pub speed: core.types.CodexSpeed = .Unknown
+    pub input: u64 = 0
+    pub cached: u64 = 0
+    pub output: u64 = 0
+    pub tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+/// Compact per-session Codex weekly history (`CodexHistory` in `cycleHistory.ts`).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct CodexHistory {
+    pub account_hash: Option<str> = .None
+    pub account_scoped: bool = false
+    pub external: bool = false
+    pub limits: Vec<LimitSample> = []
+    pub usage: Vec<HistoryBucket> = []
+}
+
+/// Prepend a live cycle row and cap the ledger at 24 entries.
+priv fn prepend_capped(mut rows: Vec<LiveCycleRow>, move row: LiveCycleRow, cap: u64) {
+    let next: Vec<LiveCycleRow> = Vec.with_capacity(if rows.len() + 1 < cap { rows.len() + 1 } else { cap })
+    next.push(move row)
+    let limit: u64 = if rows.len() + 1 < cap { rows.len() } else { cap - 1 }
+    for i in 0..limit {
+        next.push(rows[i].clone())
+    }
+    rows = next
+}
+
+/// Update live Codex cycle ledger with one observation point.
+/// Exact port of `sampleCodex(rows, x, duration)` in `src/main/cycles.ts`.
+pub fn sample_codex(mut rows: Vec<LiveCycleRow>, x: CyclePoint, duration_ms: i64) {
+    let start_ms: i64 = x.reset_ms - duration_ms
+    if !(duration_ms > 0 && x.t_ms >= start_ms && x.t_ms < x.reset_ms && x.pct >= 0.0 && x.pct <= 100.0 && x.cost_usd >= 0.0) {
+        return
+    }
+    if !rows.is_empty() {
+        let last_t: i64 = rows[0].last.t_ms
+        let last_r: i64 = rows[0].last.reset_ms
+        if x.t_ms < last_t || x.reset_ms < last_r - 10_000 {
+            return
+        }
+        if core.types.abs_diff_i64(x.reset_ms, last_r) > 10_000 {
+            let kind: str = if start_ms < last_r { "提前重置" } else { "到期重置" }
+            prepend_capped(mut rows, LiveCycleRow {
+                start_ms: .Some(start_ms),
+                first: x,
+                last: x,
+                kind,
+                full_usd: .None,
+            }, 24)
+        }
+    } else {
+        rows.push(LiveCycleRow {
+            start_ms: .Some(start_ms),
+            first: x,
+            last: x,
+            kind: "周期起点",
+            full_usd: .None,
+        })
+    }
+    rows[0].start_ms = .Some(start_ms)
+    rows[0].last = x
+    rows[0].full_usd = if x.pct >= 5.0 && x.cost_usd > 0.0 {
+        .Some((x.cost_usd * 100.0) / x.pct)
+    } else {
+        .None
+    }
+}
+
+/// Update live Claude cycle ledger with one observation point.
+/// Exact port of `sample(rows, x)` in `src/main/cycles.ts`.
+pub fn sample_claude(mut rows: Vec<LiveCycleRow>, x: CyclePoint) {
+    if !rows.is_empty() {
+        if x.t_ms < rows[0].last.t_ms { return }
+        let last_r: i64 = rows[0].last.reset_ms
+        let last_p: f64 = rows[0].last.pct
+        let first_t: i64 = rows[0].first.t_ms
+        let due: bool = x.t_ms >= last_r && x.reset_ms > last_r
+        let drop: bool = last_p - x.pct >= 5.0
+        let moved: bool = core.types.abs_diff_i64(x.reset_ms, last_r) > 120_000
+        if moved && x.reset_ms < last_r && x.t_ms - first_t < 300_000 {
+            for i in 1..rows.len() {
+                if core.types.abs_diff_i64(rows[i].last.reset_ms, x.reset_ms) < 120_000 {
+                    return
+                }
+            }
+        }
+        if due || drop || moved {
+            let kind: str = if due {
+                "到期重置"
+            } else if drop {
+                "疑似提前重置"
+            } else {
+                "窗口调整"
+            }
+            prepend_capped(mut rows, LiveCycleRow {
+                start_ms: .None,
+                first: x,
+                last: x,
+                kind,
+                full_usd: .None,
+            }, 24)
+        }
+    } else {
+        rows.push(LiveCycleRow {
+            start_ms: .None,
+            first: x,
+            last: x,
+            kind: "首次采样",
+            full_usd: .None,
+        })
+    }
+
+    if x.pct < rows[0].last.pct || x.cost_usd + 0.001 < rows[0].last.cost_usd {
+        return
+    }
+    rows[0].last = x
+    let dp: f64 = x.pct - rows[0].first.pct
+    let dc: f64 = x.cost_usd - rows[0].first.cost_usd
+    if dp >= 5.0 && dc > 0.0 {
+        rows[0].full_usd = .Some((dc * 100.0) / dp)
+    } else if rows[0].kind != "疑似提前重置" && rows[0].kind != "窗口调整" && x.pct >= 5.0 && x.cost_usd > 0.0 {
+        rows[0].full_usd = .Some((x.cost_usd * 100.0) / x.pct)
+    }
+}
+
+/// Record one weekly rate-limit observation into `CodexHistory`.
+/// Exact port of `observeWeek(history, payload, time)` in `src/main/providers/codex/cycleHistory.ts`.
+pub fn observe_week(
+    mut history: CodexHistory,
+    limit_id: str,
+    window_minutes: u64,
+    reset_sec: i64,
+    used_pct: f64,
+    plan: str,
+    time_ms: i64,
+) {
+    if !limit_id.is_empty() && limit_id != "codex" { return }
+    if window_minutes != 10_080 || reset_sec <= 0 { return }
+    let reset_ms: i64 = reset_sec * 1000
+    if time_ms < reset_ms - WEEK_MS - RESET_DRIFT_MS || time_ms > reset_ms + RESET_DRIFT_MS { return }
+    if used_pct < 0.0 || used_pct > 100.0 { return }
+
+    for i in 0..history.limits.len() {
+        if history.limits[i].reset_ms == reset_ms {
+            if time_ms < history.limits[i].first_ms {
+                history.limits[i].first_ms = time_ms
+                history.limits[i].first_pct = used_pct
+            }
+            if time_ms >= history.limits[i].last_ms {
+                history.limits[i].last_ms = time_ms
+                history.limits[i].pct = used_pct
+            }
+            if !plan.is_empty() {
+                history.limits[i].plan = plan.clone()
+            }
+            if used_pct > history.limits[i].peak_pct {
+                history.limits[i].peak_pct = used_pct
+            }
+            history.limits[i].count += 1
+            return
+        }
+    }
+    history.limits.push(LimitSample {
+        reset_ms,
+        first_ms: time_ms,
+        first_pct: used_pct,
+        last_ms: time_ms,
+        pct: used_pct,
+        peak_pct: used_pct,
+        count: 1,
+        plan: plan.clone(),
+    })
+}
+
+/// Add a usage event into the 1-second-precision `CodexHistory.usage` bucket table.
+/// Exact port of `addHistoryUsage` in `src/main/providers/codex/cycleHistory.ts`.
+pub fn add_history_usage(
+    mut history: CodexHistory,
+    timestamp_ms: i64,
+    model: str,
+    speed: core.types.CodexSpeed,
+    input: u64,
+    cached: u64,
+    output: u64,
+    cost_usd: f64,
+) {
+    let sec_ms: i64 = (timestamp_ms / 1000) * 1000
+    let added_tokens: u64 = input + cached + output
+    if added_tokens == 0 { return }
+
+    for i in 0..history.usage.len() {
+        if history.usage[i].timestamp_ms == sec_ms
+            && history.usage[i].model == model
+            && history.usage[i].speed == speed {
+            history.usage[i].input += input
+            history.usage[i].cached += cached
+            history.usage[i].output += output
+            history.usage[i].tokens = history.usage[i].input + history.usage[i].cached + history.usage[i].output
+            history.usage[i].cost_usd += cost_usd
+            return
+        }
+    }
+    history.usage.push(HistoryBucket {
+        timestamp_ms: sec_ms,
+        model: model.clone(),
+        speed,
+        input,
+        cached,
+        output,
+        tokens: added_tokens,
+        cost_usd,
+    })
+}
+
+/// Clustered weekly reset group emitted by `cluster_weeks`.
+@derive(Eq, Show)
+pub struct ResetCluster {
+    pub reset_ms: i64
+    pub group: Vec<LimitSample>
+}
+
+/// Group weekly reset samples within `RESET_DRIFT_MS` (10 min), resolving the canonical reset timestamp
+/// via sample-count mode voting, `firstPct == 0` 60-second snapping, and active-reset alignment.
+/// Exact port of `cluster(samples, active)` in `src/main/providers/codex/cycleHistory.ts`.
+pub fn cluster_weeks(samples_in: [LimitSample], active_reset: Option<i64>) -> Vec<ResetCluster> {
+    let samples: Vec<LimitSample> = Vec.with_capacity(samples_in.len)
+    for s in samples_in {
+        samples.push(s.clone())
+    }
+    samples.sort_by { a, b =>
+        if a.reset_ms < b.reset_ms { Ordering.Less }
+        else if a.reset_ms > b.reset_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let groups: Vec<Vec<LimitSample>> = []
+    for sample in move samples {
+        let n: u64 = groups.len()
+        if n == 0 || sample.reset_ms - groups[n - 1][0].reset_ms > RESET_DRIFT_MS {
+            let g: Vec<LimitSample> = [move sample]
+            groups.push(move g)
+        } else {
+            groups[n - 1].push(move sample)
+        }
+    }
+
+    let result: Vec<ResetCluster> = Vec.with_capacity(groups.len() + 1)
+    for group in groups {
+        // Mode vote by total sample count per reset_ms.
+        let vote_keys: Vec<i64> = []
+        let vote_counts: Vec<u64> = []
+        for s in group {
+            let found: bool = for idx in 0..vote_keys.len() {
+                if vote_keys[idx] == s.reset_ms {
+                    vote_counts[idx] += s.count
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                vote_keys.push(s.reset_ms)
+                vote_counts.push(s.count)
+            }
+        }
+        let best_reset: i64 = vote_keys[0]
+        let best_votes: u64 = vote_counts[0]
+        for idx in 1..vote_keys.len() {
+            if vote_counts[idx] > best_votes {
+                best_votes = vote_counts[idx]
+                best_reset = vote_keys[idx]
+            }
+        }
+
+        // Earliest observation in cluster.
+        let first_idx: u64 = 0
+        for idx in 1..group.len() {
+            if group[idx].first_ms < group[first_idx].first_ms {
+                first_idx = idx
+            }
+        }
+        let first_pct: f64 = group[first_idx].first_pct
+        let first_reset: i64 = group[first_idx].reset_ms
+        if first_pct == 0.0 && core.types.abs_diff_i64(first_reset, best_reset) <= 60_000 {
+            if first_reset < best_reset {
+                best_reset = first_reset
+            }
+        }
+        if active_reset is .Some(act) && core.types.abs_diff_i64(act, best_reset) <= RESET_DRIFT_MS {
+            best_reset = act
+        }
+        result.push(ResetCluster { reset_ms: best_reset, group: group.clone() })
+    }
+
+    if active_reset is .Some(act) {
+        let exists: bool = for r in result {
+            if r.reset_ms == act { break true }
+        } else {
+            false
+        }
+        if !exists {
+            result.push(ResetCluster { reset_ms: act, group: [] })
+        }
+    }
+
+    result.sort_by { a, b =>
+        if a.reset_ms < b.reset_ms { Ordering.Less }
+        else if a.reset_ms > b.reset_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    result
+}
+
+/// Replay weekly Codex cycles from historical per-session limit samples & 1-second usage buckets.
+/// Exact port of `replayWeeks` in `src/main/providers/codex/cycleHistory.ts`.
+pub fn replay_weeks(
+    previous: [core.types.CycleReport],
+    histories: [CodexHistory],
+    now_ms: i64,
+    active_reset: Option<i64>,
+    include_open: bool,
+) -> Vec<core.types.CycleReport> {
+    let all_limits: Vec<LimitSample> = []
+    let all_usage: Vec<HistoryBucket> = []
+    for h in histories {
+        if h.external { continue }
+        for s in h.limits {
+            all_limits.push(s.clone())
+        }
+        for b in h.usage {
+            all_usage.push(b.clone())
+        }
+    }
+
+    let weeks: Vec<ResetCluster> = cluster_weeks(all_limits.view_of(), active_reset)
+    if weeks.is_empty() {
+        let unchanged: Vec<core.types.CycleReport> = []
+        for r in previous { unchanged.push(r.clone()) }
+        return unchanged
+    }
+
+    all_usage.sort_by { a, b =>
+        if a.timestamp_ms < b.timestamp_ms { Ordering.Less }
+        else if a.timestamp_ms > b.timestamp_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let live: Vec<core.types.CycleReport> = []
+    let other_keys: Vec<core.types.CycleReport> = []
+    for r in previous {
+        if r.key == CODEX_7D_KEY {
+            if r.source == .Live { live.push(r.clone()) }
+        } else {
+            other_keys.push(r.clone())
+        }
+    }
+
+    let rows: Vec<core.types.CycleReport> = []
+    for r in live { rows.push(r.clone()) }
+
+    let cursor: u64 = 0
+    for idx in 0..weeks.len() {
+        let reset_ms: i64 = weeks[idx].reset_ms
+        let start_ms: i64 = reset_ms - WEEK_MS
+        let end_ms: i64 = if idx + 1 < weeks.len() {
+            let next_start: i64 = weeks[idx + 1].reset_ms - WEEK_MS
+            if next_start < reset_ms { next_start } else { reset_ms }
+        } else {
+            reset_ms
+        }
+
+        let is_active: bool = match active_reset {
+            .Some(act) => act == reset_ms,
+            .None => false,
+        }
+        if !include_open && (end_ms > now_ms || is_active) { continue }
+        if weeks[idx].group.is_empty() { continue }
+
+        let covered_by_live: bool = for lr in live {
+            if core.types.abs_diff_i64(lr.reset_ms, reset_ms) <= RESET_DRIFT_MS {
+                break true
+            }
+        } else {
+            false
+        }
+        if covered_by_live { continue }
+
+        let first_i: u64 = 0
+        let last_i: u64 = 0
+        for gi in 1..weeks[idx].group.len() {
+            if weeks[idx].group[gi].first_ms < weeks[idx].group[first_i].first_ms {
+                first_i = gi
+            }
+            if weeks[idx].group[gi].last_ms >= weeks[idx].group[last_i].last_ms {
+                last_i = gi
+            }
+        }
+        let first_s: LimitSample = weeks[idx].group[first_i].clone()
+        let last_s: LimitSample = weeks[idx].group[last_i].clone()
+        let pct: f64 = last_s.pct
+
+        let dropped: bool = for s in weeks[idx].group {
+            if s.peak_pct > pct + 5.0 { break true }
+        } else {
+            false
+        }
+        let partial: bool = dropped
+            || first_s.first_pct > 0.0
+            || first_s.first_ms < start_ms
+            || last_s.last_ms >= end_ms
+            || first_s.first_ms > start_ms + core.types.DAY_MS
+
+        let plan: str = if !last_s.plan.is_empty() { last_s.plan.clone() } else { first_s.plan.clone() }
+        let business: bool = core.types.is_business_plan(plan)
+
+        let models: Vec<core.types.CycleModel> = []
+        while cursor < all_usage.len() && all_usage[cursor].timestamp_ms < end_ms {
+            let row_ts: i64 = all_usage[cursor].timestamp_ms
+            if row_ts >= start_ms {
+                let b_model: str = all_usage[cursor].model.clone()
+                let b_speed: core.types.CodexSpeed = all_usage[cursor].speed
+                let b_in: u64 = all_usage[cursor].input
+                let b_cached: u64 = all_usage[cursor].cached
+                let b_out: u64 = all_usage[cursor].output
+                let b_tok: u64 = all_usage[cursor].tokens
+                let b_cost: f64 = all_usage[cursor].cost_usd
+                let matched: bool = for mi in 0..models.len() {
+                    if models[mi].model == b_model && models[mi].speed == b_speed {
+                        models[mi].input += b_in
+                        models[mi].cached += b_cached
+                        models[mi].output += b_out
+                        models[mi].tokens += b_tok
+                        models[mi].cost_usd += b_cost
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    models.push(core.types.CycleModel {
+                        model: b_model,
+                        speed: b_speed,
+                        business,
+                        has_counts: true,
+                        input: b_in,
+                        cached: b_cached,
+                        output: b_out,
+                        tokens: b_tok,
+                        cost_usd: b_cost,
+                    })
+                }
+            }
+            cursor += 1
+        }
+        if models.is_empty() { continue }
+
+        models.sort_by { a, b =>
+            if b.tokens < a.tokens { Ordering.Less }
+            else if b.tokens > a.tokens { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+
+        let cost: f64 = 0.0
+        for m in models { cost += m.cost_usd }
+        let full_usd: Option<f64> = if !dropped && pct >= 5.0 && cost > 0.0 {
+            .Some((cost * 100.0) / pct)
+        } else {
+            .None
+        }
+
+        rows.push(core.types.CycleReport {
+            key: CODEX_7D_KEY,
+            label: "Codex",
+            start_ms,
+            reset_ms,
+            end_ms,
+            pct,
+            plan,
+            original_full_usd: .None,
+            sky: .None,
+            as_of_ms: last_s.last_ms,
+            models,
+            source: .Replay,
+            full_usd,
+            partial,
+        })
+    }
+
+    rows.sort_by { a, b =>
+        if b.start_ms < a.start_ms { Ordering.Less }
+        else if b.start_ms > a.start_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let merged: Vec<core.types.CycleReport> = other_keys
+    let take_n: u64 = if rows.len() < 52 { rows.len() } else { 52 }
+    for i in 0..take_n {
+        merged.push(rows[i].clone())
+    }
+    merged.sort_by { a, b =>
+        if b.start_ms < a.start_ms { Ordering.Less }
+        else if b.start_ms > a.start_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    merged
+}
+
+/// Flags governing `update_live_report` provenance and completeness.
+@derive(Copy, Eq, Show, Default)
+pub struct LiveReportFlags {
+    pub from_cache: bool = false
+    pub partial: bool = false
+}
+
+/// Update live cycle report list with a newly observed window snapshot, truncating earlier
+/// overlapping cycles on early reset and retaining at most 52 periods per key.
+/// Exact port of `updateReport` in `src/main/cycleReport.ts`.
+pub fn update_live_report(
+    history: [core.types.CycleReport],
+    key: str,
+    label: str,
+    duration_ms: i64,
+    reset_ms: i64,
+    used_pct: f64,
+    plan: str,
+    as_of_ms: i64,
+    flags: LiveReportFlags,
+    models_in: [core.types.CycleModel],
+    estimated_full_usd: Option<f64>,
+    now_ms: i64,
+) -> Vec<core.types.CycleReport> {
+    let out: Vec<core.types.CycleReport> = []
+    for r in history { out.push(r.clone()) }
+    if duration_ms <= 0 || reset_ms <= now_ms { return out }
+
+    let start_ms: i64 = reset_ms - duration_ms
+    if as_of_ms < start_ms { return out }
+
+    // Reject stale cached snapshot or out-of-order older reset.
+    let prior_plan: str = ""
+    for r in out {
+        if r.key == key && r.reset_ms > reset_ms + 10_000 {
+            return out
+        }
+        if r.key == key && core.types.abs_diff_i64(r.reset_ms, reset_ms) <= 10_000 {
+            if flags.from_cache && r.as_of_ms > as_of_ms {
+                return out
+            }
+            if !r.plan.is_empty() { prior_plan = r.plan.clone() }
+        }
+    }
+
+    let models: Vec<core.types.CycleModel> = Vec.with_capacity(models_in.len)
+    let cost: f64 = 0.0
+    for m in models_in {
+        cost += m.cost_usd
+        models.push(m.clone())
+    }
+    models.sort_by { a, b =>
+        if b.tokens < a.tokens { Ordering.Less }
+        else if b.tokens > a.tokens { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let resolved_full: Option<f64> = match estimated_full_usd {
+        .Some(f) => .Some(f),
+        .None => if used_pct >= 5.0 && cost > 0.0 { .Some((cost * 100.0) / used_pct) } else { .None },
+    }
+    let resolved_plan: str = if !plan.is_empty() { plan.clone() } else { prior_plan }
+
+    let current: core.types.CycleReport = core.types.CycleReport {
+        key: key.clone(),
+        label: label.clone(),
+        start_ms,
+        reset_ms,
+        end_ms: reset_ms,
+        pct: used_pct,
+        plan: resolved_plan,
+        original_full_usd: .None,
+        sky: .None,
+        as_of_ms,
+        models,
+        source: .Live,
+        full_usd: resolved_full,
+        partial: flags.partial,
+    }
+
+    let next: Vec<core.types.CycleReport> = [move current]
+    for r in out {
+        if r.key == key && core.types.abs_diff_i64(r.reset_ms, reset_ms) <= 10_000 {
+            continue
+        }
+        let adjusted: core.types.CycleReport = r.clone()
+        if adjusted.key == key && adjusted.start_ms < start_ms && adjusted.end_ms > start_ms {
+            adjusted.end_ms = start_ms
+        }
+        next.push(move adjusted)
+    }
+
+    next.sort_by { a, b =>
+        if b.start_ms < a.start_ms { Ordering.Less }
+        else if b.start_ms > a.start_ms { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let counts: Map<str, u64> = Map.new()
+    let capped: Vec<core.types.CycleReport> = []
+    for r in next {
+        let prev_c: u64 = counts.get_cloned(r.key) ?? 0
+        let c: u64 = prev_c + 1
+        counts.insert(r.key.clone(), c)
+        if c <= 52 {
+            capped.push(r.clone())
+        }
+    }
+    capped
+}

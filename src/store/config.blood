@@ -1,0 +1,112 @@
+namespace store.config
+
+/// Resolve the HemoQuota application data directory (`%APPDATA%\HemoQuota`).
+pub fn app_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.trim().is_empty() {
+        return std.path.join(appdata.trim(), "HemoQuota")
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(home) && !home.trim().is_empty() {
+        let p1: str = std.path.join(home.trim(), "AppData")
+        let p2: str = std.path.join(p1, "Roaming")
+        return std.path.join(p2, "HemoQuota")
+    }
+    "HemoQuota"
+}
+
+/// Default config file path (`%APPDATA%\HemoQuota\config.json`).
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    std.path.join(app_data_dir(), "config.json")
+}
+
+priv fn parse_config_compat(text: str) -> app.state.AppConfig {
+    let cfg = app.state.AppConfig {}
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return cfg }
+    if kind != .Object { return cfg }
+    if (try { root.opt_str("proxy_mode")? } catch { std.json.Bad { .. } => .None }) is .Some(pm) {
+        if pm == "AutoDirect" { cfg.proxy_mode = .AutoDirect }
+        else if pm == "StrictLocalProxy" { cfg.proxy_mode = .StrictLocalProxy }
+    }
+    if (try { root.opt_str("lang")? } catch { std.json.Bad { .. } => .None }) is .Some(lg) {
+        if lg == "En" { cfg.lang = .En }
+        else if lg == "Zh" { cfg.lang = .Zh }
+    }
+    if (try { root.opt_bool("mini_hud_enabled")? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.mini_hud_enabled = b
+    }
+    if (try { root.opt_bool("skydive_enabled")? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.skydive_enabled = b
+    }
+    if (try { root.opt_u64("alert_warn_pct")? } catch { std.json.Bad { .. } => .None }) is .Some(n) {
+        cfg.alert_warn_pct = n
+    }
+    if (try { root.opt_u64("alert_crit_pct")? } catch { std.json.Bad { .. } => .None }) is .Some(n) {
+        cfg.alert_crit_pct = n
+    }
+    if (try { root.opt_f64("pro100_baseline_c")? } catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        cfg.pro100_baseline_c = f
+    }
+    if (try { root.opt_bool("codex_enabled")? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.codex_enabled = b
+    }
+    if (try { root.opt_bool("claude_enabled")? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.claude_enabled = b
+    }
+    if (try { root.opt_bool("antigravity_enabled")? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.antigravity_enabled = b
+    }
+    if (try { root.opt_bool("antigravity_show_third_party")? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.antigravity_show_third_party = b
+    }
+    cfg
+}
+
+/// Load `AppConfig` from JSON file, preserving known fields from older config schemas.
+pub fn load_config(path: str) -> app.state.AppConfig needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return app.state.AppConfig {}
+        std.Malformed { .. } => return app.state.AppConfig {}
+    }
+    let cfg: app.state.AppConfig = try {
+        std.json.decode<app.state.AppConfig>(text)?
+    } catch {
+        std.json.Bad { .. } => parse_config_compat(text)
+    }
+    sanitize_config(cfg)
+}
+
+/// Clamp user-editable config fields into valid bounds.
+pub fn sanitize_config(cfg: app.state.AppConfig) -> app.state.AppConfig {
+    let warn: u64 = if cfg.alert_warn_pct < 10 { 10 } else if cfg.alert_warn_pct > 99 { 99 } else { cfg.alert_warn_pct }
+    let crit: u64 = if cfg.alert_crit_pct <= warn {
+        if warn + 5 <= 100 { warn + 5 } else { 100 }
+    } else if cfg.alert_crit_pct > 100 {
+        100
+    } else {
+        cfg.alert_crit_pct
+    }
+    let baseline: f64 = if cfg.pro100_baseline_c < 100.0 || cfg.pro100_baseline_c > 1_000_000.0 {
+        27000.0
+    } else {
+        cfg.pro100_baseline_c
+    }
+    app.state.AppConfig {
+        alert_warn_pct: warn,
+        alert_crit_pct: crit,
+        pro100_baseline_c: baseline,
+        ..cfg
+    }
+}
+
+/// Atomically persist `AppConfig` to JSON (`Fs.write_atomic`).
+pub fn save_config(path: str, cfg: app.state.AppConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean: app.state.AppConfig = sanitize_config(cfg)
+    if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let json_text: str = std.json.encode<app.state.AppConfig>(clean)
+    let bytes: Vec<u8> = std.bytes.of_str(json_text)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}

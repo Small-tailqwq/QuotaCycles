@@ -1,0 +1,332 @@
+namespace core.credits
+
+/// Published Codex C-point rates per 1,000,000 tokens (Standard speed).
+/// Source: QuotaCycles v1.2.0 `src/shared/codexCredits.ts`
+/// (`https://help.openai.com/en/articles/12642688`).
+/// Output rate includes reasoning tokens. No long-context multiplier applies to C-points.
+@derive(Copy, Eq, Show)
+pub struct ModelCreditRate {
+    pub input_per_m: f64
+    pub cached_per_m: f64
+    pub output_per_m: f64
+}
+
+/// Why a model row could not be converted into C-points.
+@derive(Copy, Eq, Show)
+pub enum CreditIssue {
+    MissingCounts,
+    MissingRate,
+}
+
+/// Computed C-point usage for a single `CycleModel` row.
+@derive(Copy, Eq, Show)
+pub struct ModelCreditResult {
+    pub used: f64
+    pub cache: f64
+    pub multiplier: u64
+}
+
+/// One model skipped during `credit_summary`.
+@derive(Eq, Show)
+pub struct SkippedModelCredit {
+    pub model: str
+    pub issue: CreditIssue
+}
+
+/// Aggregated C-point summary and full-cycle extrapolation for a Codex window.
+@derive(Eq, Show)
+pub struct CreditSummary {
+    pub used: f64
+    pub cache: f64
+    pub cached_tokens: u64
+    pub skipped: Vec<SkippedModelCredit>
+    pub blocked: bool
+    pub full: Option<f64>
+    pub approximate: bool
+    pub share: Option<f64>
+    pub remaining: Option<f64>
+}
+
+/// Look up exact Standard C-point rates for a Codex model slug (case-insensitive, trimmed, zero heap alloc).
+pub fn lookup_credit_rate(model_raw: str) -> Option<ModelCreditRate> {
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6.3-astra")
+        || core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6.2-astra") {
+        return .Some(ModelCreditRate { input_per_m: 200.0, cached_per_m: 10.0, output_per_m: 1000.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6.2-sol")
+        || core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6.1-sol") {
+        return .Some(ModelCreditRate { input_per_m: 50.0, cached_per_m: 2.5, output_per_m: 250.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6.1-terra") {
+        return .Some(ModelCreditRate { input_per_m: 25.0, cached_per_m: 1.25, output_per_m: 125.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6-astra") {
+        return .Some(ModelCreditRate { input_per_m: 250.0, cached_per_m: 25.0, output_per_m: 1250.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6-sol") {
+        return .Some(ModelCreditRate { input_per_m: 50.0, cached_per_m: 5.0, output_per_m: 250.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-6-luna") {
+        return .Some(ModelCreditRate { input_per_m: 2.5, cached_per_m: 0.25, output_per_m: 12.5 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-5.6-sol") {
+        return .Some(ModelCreditRate { input_per_m: 125.0, cached_per_m: 12.5, output_per_m: 750.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-5.6-terra") {
+        return .Some(ModelCreditRate { input_per_m: 50.0, cached_per_m: 5.0, output_per_m: 300.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-5.6-luna") {
+        return .Some(ModelCreditRate { input_per_m: 5.0, cached_per_m: 0.5, output_per_m: 30.0 })
+    }
+    if core.types.eq_trimmed_ascii_ci(model_raw, "gpt-5.3-codex") {
+        return .Some(ModelCreditRate { input_per_m: 43.75, cached_per_m: 4.375, output_per_m: 350.0 })
+    }
+    .None
+}
+
+/// Check whether a model name matches the auto-review exemption regex (zero heap alloc):
+/// `/^(codex-auto-review|autoreview|gpt-[a-z0-9.-]+-autoreview)$/i`.
+pub fn is_autoreview_model(model_raw: str) -> bool {
+    if core.types.eq_trimmed_ascii_ci(model_raw, "codex-auto-review")
+        || core.types.eq_trimmed_ascii_ci(model_raw, "autoreview") {
+        return true
+    }
+    let start: u64 = 0
+    let end: u64 = model_raw.len()
+    while start < end && (model_raw.byte(start) == ' ' || model_raw.byte(start) == '\t' || model_raw.byte(start) == '\r' || model_raw.byte(start) == '\n') {
+        start += 1
+    }
+    while end > start && (model_raw.byte(end - 1) == ' ' || model_raw.byte(end - 1) == '\t' || model_raw.byte(end - 1) == '\r' || model_raw.byte(end - 1) == '\n') {
+        end -= 1
+    }
+    let len: u64 = end - start
+    // Must have at least 1 char between "gpt-" (4) and "-autoreview" (11).
+    if len <= 15 { return false }
+    let prefix: str = "gpt-"
+    for i in 0..4 {
+        let c: u8 = model_raw.byte(start + i)
+        let lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lo != prefix.byte(i) { return false }
+    }
+    let suffix: str = "-autoreview"
+    for i in 0..11 {
+        let c: u8 = model_raw.byte(end - 11 + i)
+        let lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lo != suffix.byte(i) { return false }
+    }
+    let mid_end: u64 = end - 11
+    for i in (start + 4)..mid_end {
+        let c: u8 = model_raw.byte(i)
+        let lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        let ok: bool = (lo >= 'a' && lo <= 'z')
+            || (lo >= '0' && lo <= '9')
+            || lo == '.'
+            || lo == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Diagnose why a `CycleModel` row cannot be priced, if any.
+pub fn credit_issue(m: core.types.CycleModel) -> Option<CreditIssue> {
+    if !m.has_counts { return .Some(.MissingCounts) }
+    if lookup_credit_rate(m.model) is .Some(_) {
+        .None
+    } else {
+        .Some(.MissingRate)
+    }
+}
+
+/// Compute C-point consumption for one `CycleModel` row (including speed multiplier, zero heap alloc).
+/// Returns `.None` when rate is missing, counts are missing, or Ultrafast multiplier is undefined.
+pub fn model_credits(m: core.types.CycleModel) -> Option<ModelCreditResult> {
+    if !m.has_counts { return .None }
+    let .Some(rate) = lookup_credit_rate(m.model) else { return .None }
+
+    let multiplier: u64 = 1
+    match m.speed {
+        .Fast => {
+            if !m.business { multiplier = 2 }
+        },
+        .Ultrafast => {
+            if m.business { return .None }
+            if core.types.eq_trimmed_ascii_ci(m.model, "gpt-6.2-astra")
+                || core.types.eq_trimmed_ascii_ci(m.model, "gpt-6.2-sol") {
+                multiplier = 6
+            } else if core.types.eq_trimmed_ascii_ci(m.model, "gpt-6-astra")
+                || core.types.eq_trimmed_ascii_ci(m.model, "gpt-6.1-sol") {
+                multiplier = 8
+            } else {
+                return .None
+            }
+        },
+        .Standard | .Unknown => {
+            multiplier = 1
+        },
+    }
+
+    let mult_f: f64 = multiplier.to_f64()
+    let inp_f: f64 = m.input.to_f64()
+    let cached_f: f64 = m.cached.to_f64()
+    let out_f: f64 = m.output.to_f64()
+    let cache: f64 = (cached_f * rate.cached_per_m * mult_f) / 1_000_000.0
+    let used: f64 = ((inp_f * rate.input_per_m) + (cached_f * rate.cached_per_m) + (out_f * rate.output_per_m)) * mult_f / 1_000_000.0
+    .Some(ModelCreditResult { used, cache, multiplier })
+}
+
+/// Aggregate C-point usage across all models in a window and extrapolate full cycle C-points.
+/// Exact port of `creditSummary(models, pct, eligible)` in `src/shared/codexCredits.ts`.
+pub fn credit_summary(models: [core.types.CycleModel], pct: f64, eligible: bool) -> Option<CreditSummary> {
+    let skipped: Vec<SkippedModelCredit> = []
+    let used: f64 = 0.0
+    let cache: f64 = 0.0
+    let cached_tokens: u64 = 0
+
+    for m in models {
+        match model_credits(m) {
+            .Some(val) => {
+                used += val.used
+                cache += val.cache
+                cached_tokens += m.cached
+            },
+            .None => {
+                let issue: CreditIssue = credit_issue(m) ?? .MissingRate
+                skipped.push(SkippedModelCredit { model: m.model.clone(), issue })
+            },
+        }
+    }
+
+    if skipped.len() == models.len() { return .None }
+
+    let blocked: bool = for s in skipped {
+        if s.issue != .MissingRate || !is_autoreview_model(s.model) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let full: Option<f64> = if !blocked && eligible && pct >= 5.0 && pct <= 100.0 && used > 0.0 {
+        .Some((used * 100.0) / pct)
+    } else {
+        .None
+    }
+
+    let approximate: bool = !skipped.is_empty() && full.is_some()
+    let share: Option<f64> = if used > 0.0 { .Some((cache * 100.0) / used) } else { .None }
+    let remaining: Option<f64> = match full {
+        .Some(f) => .Some(if f > used { f - used } else { 0.0 }),
+        .None => .None,
+    }
+
+    .Some(CreditSummary {
+        used,
+        cache,
+        cached_tokens,
+        skipped,
+        blocked,
+        full,
+        approximate,
+        share,
+        remaining,
+    })
+}
+
+/// Secondary reference API USD pricing (`src/main/modelPricing.ts`) for optional USD display.
+/// Includes OpenAI 272,000-token long-context multiplier (`2x` input/cache, `1.5x` output).
+pub fn estimate_api_cost_usd(
+    model_raw: str,
+    timestamp_ms: i64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+    cache_write_tokens: u64,
+) -> f64 {
+    let m: str = core.types.ascii_lower(model_raw.trim())
+    let gpt56_cut_ms: i64 = 1_785_369_600_000
+    let sonnet5_std_ms: i64 = 1_788_220_800_000
+    let before_56_cut: bool = timestamp_ms > 0 && timestamp_ms < gpt56_cut_ms
+
+    let r_in: f64 = 3.0
+    let r_out: f64 = 15.0
+    let r_cw: f64 = 3.75
+    let r_cr: f64 = 0.3
+    let long_ctx_eligible: bool = false
+
+    if m == "gpt-6-astra" {
+        r_in = 10.0; r_out = 50.0; r_cw = 12.5; r_cr = 1.0; long_ctx_eligible = true
+    } else if m == "gpt-6-luna" {
+        r_in = 0.10; r_out = 0.50; r_cw = 0.125; r_cr = 0.01; long_ctx_eligible = true
+    } else if m == "gpt-6.3-astra" || m == "gpt-6.2-astra" {
+        r_in = 8.0; r_out = 40.0; r_cw = 10.0; r_cr = 0.4; long_ctx_eligible = true
+    } else if m == "gpt-6.2-sol" || m == "gpt-6.1-sol" {
+        r_in = 2.0; r_out = 10.0; r_cw = 2.5; r_cr = 0.1; long_ctx_eligible = true
+    } else if m == "gpt-6.1-terra" {
+        r_in = 1.0; r_out = 5.0; r_cw = 1.25; r_cr = 0.05; long_ctx_eligible = true
+    } else if m.contains("gpt-5.6-luna") {
+        if before_56_cut {
+            r_in = 1.0; r_out = 6.0; r_cw = 1.25; r_cr = 0.1
+        } else {
+            r_in = 0.2; r_out = 1.2; r_cw = 0.25; r_cr = 0.02
+        }
+        long_ctx_eligible = true
+    } else if m.contains("gpt-5.6-terra") {
+        if before_56_cut {
+            r_in = 2.5; r_out = 15.0; r_cw = 3.125; r_cr = 0.25
+        } else {
+            r_in = 2.0; r_out = 12.0; r_cw = 2.5; r_cr = 0.2
+        }
+        long_ctx_eligible = true
+    } else if m.contains("gpt-5.6-sol") || m == "gpt-5.6" {
+        r_in = 5.0; r_out = 30.0; r_cw = 6.25; r_cr = 0.5; long_ctx_eligible = true
+    } else if m.contains("gpt-5.4-mini") {
+        r_in = 0.75; r_out = 4.5; r_cw = 0.75; r_cr = 0.075
+    } else if m.contains("gpt-5.4-nano") {
+        r_in = 0.2; r_out = 1.25; r_cw = 0.2; r_cr = 0.02
+    } else if m.contains("gpt-5.4") {
+        r_in = 2.5; r_out = 15.0; r_cw = 2.5; r_cr = 0.25
+    } else if m.contains("gpt-5.3-codex") || m.contains("gpt-5.2-codex") {
+        r_in = 1.75; r_out = 14.0; r_cw = 1.75; r_cr = 0.175
+    } else if m.contains("gpt-5.1-codex-mini") {
+        r_in = 0.25; r_out = 2.0; r_cw = 0.25; r_cr = 0.025
+    } else if m.contains("gpt-5.1-codex") || m.contains("gpt-5-codex") {
+        r_in = 1.25; r_out = 10.0; r_cw = 1.25; r_cr = 0.125
+    } else if m.contains("codex-mini-latest") {
+        r_in = 1.5; r_out = 6.0; r_cw = 1.5; r_cr = 0.375
+    } else if m.contains("claude-fable-5") {
+        r_in = 10.0; r_out = 50.0; r_cw = 12.5; r_cr = 1.0
+    } else if m.contains("claude-opus-5") || m.contains("claude-opus-4-5") || m.contains("claude-opus-4-6") || m.contains("claude-opus-4-7") || m.contains("claude-opus-4-8") {
+        r_in = 5.0; r_out = 25.0; r_cw = 6.25; r_cr = 0.5
+    } else if m.contains("claude-opus") {
+        r_in = 15.0; r_out = 75.0; r_cw = 18.75; r_cr = 1.5
+    } else if m.contains("claude-sonnet-5") {
+        if timestamp_ms > 0 && timestamp_ms < sonnet5_std_ms {
+            r_in = 2.0; r_out = 10.0; r_cw = 2.5; r_cr = 0.2
+        } else {
+            r_in = 3.0; r_out = 15.0; r_cw = 3.75; r_cr = 0.3
+        }
+    } else if m.contains("claude-sonnet") {
+        r_in = 3.0; r_out = 15.0; r_cw = 3.75; r_cr = 0.3
+    } else if m.contains("claude-haiku-4") {
+        r_in = 1.0; r_out = 5.0; r_cw = 1.25; r_cr = 0.1
+    } else if m.contains("claude-haiku") {
+        r_in = 0.8; r_out = 4.0; r_cw = 1.0; r_cr = 0.08
+    } else if m.contains("gpt-4o") {
+        r_in = 2.5; r_out = 10.0; r_cw = 0.0; r_cr = 1.25
+    } else if m.contains("gpt-4") {
+        r_in = 2.0; r_out = 8.0; r_cw = 0.0; r_cr = 0.5
+    } else if m.starts_with("gpt") || m == "codex" {
+        r_in = 2.5; r_out = 15.0; r_cw = 2.5; r_cr = 0.25
+    }
+
+    let prompt_tokens: u64 = input_tokens + cache_write_tokens + cached_tokens
+    let long_ctx: bool = long_ctx_eligible && prompt_tokens > 272_000
+    let in_mult: f64 = if long_ctx { 2.0 } else { 1.0 }
+    let out_mult: f64 = if long_ctx { 1.5 } else { 1.0 }
+
+    let total: f64 = input_tokens.to_f64() * (r_in * in_mult)
+        + output_tokens.to_f64() * (r_out * out_mult)
+        + cache_write_tokens.to_f64() * (r_cw * in_mult)
+        + cached_tokens.to_f64() * (r_cr * in_mult)
+    total / 1_000_000.0
+}

@@ -1,0 +1,603 @@
+namespace core.accounting
+
+/// Maximum recent deduplication keys retained per session (matches `CODEX_RECENT_OBSERVATIONS = 128`).
+pub const CODEX_RECENT_OBSERVATIONS: u64 = 128
+
+/// Counter tracking mode inside a Codex rollout session.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum CounterMode {
+    Unset,
+    Single,
+    Cumulative,
+}
+
+/// Persistent v4 Codex accounting state across incremental scans.
+/// Exact port of `CodexAccountingState` in `src/main/providers/codex/accounting.ts`.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct CodexAccountingState {
+    pub version: u64 = 4
+    pub notification_offset: Option<core.types.TokenVector> = .None
+    pub notification_raw_total: Option<core.types.TokenVector> = .None
+    pub notification_turn_id: str = ""
+    pub detailed_total: Option<core.types.TokenVector> = .None
+    pub detailed_turn_total: Option<core.types.TokenVector> = .None
+    pub detailed_turn_id: str = ""
+    pub generation: u64 = 0
+    pub last_entry_id: Option<str> = .None
+    pub notification_total: Option<core.types.TokenVector> = .None
+    pub session_id: str = ""
+    pub created_ms: i64 = 0
+    pub forked: bool = false
+    pub turn_id: str = ""
+    pub inherited: bool = false
+    pub mode: CounterMode = .Unset
+    pub total: Option<core.types.TokenVector> = .None
+    pub segment: u64 = 0
+    pub fresh_output: bool = false
+    pub external: bool = false
+    pub recent: Vec<str> = []
+}
+
+/// Decision kind emitted by `codex_usage_decision`.
+@derive(Copy, Eq, Show)
+pub enum DecisionKind {
+    Usage,
+    Alias,
+}
+
+/// Resolved accounting decision for a single Codex JSONL event.
+@derive(Eq, Show)
+pub struct CodexUsageDecision {
+    pub kind: DecisionKind
+    pub request_id: str
+    pub identity_key: str
+    pub identity_origin: str
+    pub usage: core.types.TokenVector
+    pub observation_key: Option<str>
+    pub response_key: Option<str>
+}
+
+/// Parsed subset of a Codex JSONL event relevant to v4 token accounting.
+@derive(Eq, Show)
+pub enum CodexEvent {
+    SessionMeta {
+        id: str,
+        created_ms: i64,
+        forked: bool,
+        model_provider: str,
+    },
+    TaskStarted {
+        turn_id: str,
+        started_ms: Option<i64>,
+    },
+    AssistantOutput,
+    TokenUsageRecord {
+        timestamp_raw: str,
+        timestamp_ms: i64,
+        thread_id: str,
+        turn_id: str,
+        response_id: str,
+        usage: Option<core.types.TokenVector>,
+        thread_total: Option<core.types.TokenVector>,
+        turn_total: Option<core.types.TokenVector>,
+    },
+    TokenCountNotification {
+        timestamp_raw: str,
+        timestamp_ms: i64,
+        last_usage: Option<core.types.TokenVector>,
+        total_usage: Option<core.types.TokenVector>,
+    },
+}
+
+/// Construct a fresh v4 accounting state for a session generation.
+pub fn new_accounting_state(generation: u64) -> CodexAccountingState {
+    CodexAccountingState {
+        version: 4,
+        generation,
+        mode: .Unset,
+        ..CodexAccountingState {}
+    }
+}
+
+/// Check whether a Codex `model_provider` belongs to first-party OpenAI/ChatGPT.
+pub fn is_openai_provider(provider: str) -> bool {
+    if provider.is_empty() { return true }
+    let lower: str = core.types.ascii_lower(provider.trim())
+    lower == "openai" || lower == "openai-chatgpt" || lower == "chatgpt"
+}
+
+/// Hex-encode a 32-byte SHA-256 digest into 64 lowercase hex chars.
+pub fn hex_sha256(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    let hex_chars: [u8; 16] = b"0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_chars[(b >> 4u8).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Canonical JSON array encoding matching `JSON.stringify([sessionId, observedTime, [i,c,o,r]])`.
+priv fn observation_key_for(session_id: str, observed_time: str, total: core.types.TokenVector) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    b.push_byte('[')
+    std.json.push_str(mut b, session_id)
+    b.push_byte(',')
+    std.json.push_str(mut b, observed_time)
+    b.push_bytes(b",[")
+    b.push_u64(total.input)
+    b.push_byte(',')
+    b.push_u64(total.cached)
+    b.push_byte(',')
+    b.push_u64(total.output)
+    b.push_byte(',')
+    b.push_u64(total.reasoning)
+    b.push_bytes(b"]]")
+    let h: str = hex_sha256(b.view_of())
+    "codex:observation:$h"
+}
+
+/// Canonical JSON array encoding matching `JSON.stringify([sessionId, generation, segment, [i,c,o,r]])`.
+priv fn counter_key_for(session_id: str, generation: u64, segment: u64, total: core.types.TokenVector) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    b.push_byte('[')
+    std.json.push_str(mut b, session_id)
+    b.push_byte(',')
+    b.push_u64(generation)
+    b.push_byte(',')
+    b.push_u64(segment)
+    b.push_bytes(b",[")
+    b.push_u64(total.input)
+    b.push_byte(',')
+    b.push_u64(total.cached)
+    b.push_byte(',')
+    b.push_u64(total.output)
+    b.push_byte(',')
+    b.push_u64(total.reasoning)
+    b.push_bytes(b"]]")
+    let h: str = hex_sha256(b.view_of())
+    "codex:counter:$h"
+}
+
+priv fn vec_le_io(a: core.types.TokenVector, b: core.types.TokenVector) -> bool {
+    a.input <= b.input && a.output <= b.output
+}
+
+priv fn vec_ge_io(a: core.types.TokenVector, b: core.types.TokenVector) -> bool {
+    a.input >= b.input && a.output >= b.output
+}
+
+priv fn vec_nonneg_offset(total: core.types.TokenVector, raw: core.types.TokenVector) -> Option<core.types.TokenVector> {
+    if total.input < raw.input || total.cached < raw.cached || total.output < raw.output || total.reasoning < raw.reasoning {
+        return .None
+    }
+    .Some(core.types.TokenVector {
+        input: total.input - raw.input,
+        cached: total.cached - raw.cached,
+        output: total.output - raw.output,
+        reasoning: total.reasoning - raw.reasoning,
+    })
+}
+
+priv fn vec_add(a: core.types.TokenVector, b: core.types.TokenVector) -> core.types.TokenVector {
+    core.types.TokenVector {
+        input: a.input + b.input,
+        cached: a.cached + b.cached,
+        output: a.output + b.output,
+        reasoning: a.reasoning + b.reasoning,
+    }
+}
+
+priv fn state_has_recent(state: CodexAccountingState, key: str) -> bool {
+    for item in state.recent {
+        if item == key { return true }
+    }
+    false
+}
+
+priv fn remember_key(mut state: CodexAccountingState, key: Option<str>) {
+    let .Some(k) = key else { return }
+    if k.is_empty() || state_has_recent(state, k) { return }
+    state.recent.push(k.clone())
+    if state.recent.len() > CODEX_RECENT_OBSERVATIONS {
+        // Shift left by 1 (small fixed cap 128).
+        let next: Vec<str> = Vec.with_capacity(CODEX_RECENT_OBSERVATIONS)
+        for i in 1..state.recent.len() {
+            next.push(state.recent[i].clone())
+        }
+        state.recent = next
+    }
+}
+
+/// Core v4 Codex token accounting state machine.
+/// Exact port of `codexUsageDecision` in `src/main/providers/codex/accounting.ts`.
+/// `identities` maps known global identity keys -> owning `source_id`.
+pub fn codex_usage_decision(
+    mut state: CodexAccountingState,
+    event: CodexEvent,
+    source_id: str,
+    physical_id: str,
+    identities: Map<str, str>,
+) -> Option<CodexUsageDecision> {
+    let structured: bool = false
+    let timestamp_raw: str = ""
+    let timestamp_ms: i64 = 0
+    let thread_id: str = ""
+    let event_turn_id: str = ""
+    let raw_response_id: str = ""
+    let last: Option<core.types.TokenVector> = .None
+    let total: Option<core.types.TokenVector> = .None
+    let turn_total: Option<core.types.TokenVector> = .None
+
+    match event {
+        .SessionMeta { id, created_ms, forked, model_provider } => {
+            if !model_provider.is_empty() {
+                state.external = !is_openai_provider(model_provider)
+            }
+            if state.session_id.is_empty() {
+                state.session_id = if !id.is_empty() { id.clone() } else { source_id.clone() }
+                state.created_ms = created_ms
+                state.forked = forked
+                state.inherited = forked
+            }
+            return .None
+        },
+        .TaskStarted { turn_id, started_ms } => {
+            state.turn_id = turn_id.clone()
+            if state.forked {
+                match started_ms {
+                    .Some(s_ms) => {
+                        if state.created_ms > 0 {
+                            let created_sec_ms: i64 = (state.created_ms / 1000) * 1000
+                            state.inherited = s_ms < created_sec_ms
+                        } else {
+                            state.inherited = false
+                        }
+                    },
+                    .None => {
+                        state.inherited = false
+                    },
+                }
+            }
+            return .None
+        },
+        .AssistantOutput => {
+            if !state.inherited {
+                state.fresh_output = true
+            }
+            return .None
+        },
+        .TokenUsageRecord { timestamp_raw: tr, timestamp_ms: tm, thread_id: tid, turn_id: tnid, response_id: rid, usage: u, thread_total: tt, turn_total: tnt } => {
+            structured = true
+            timestamp_raw = tr.clone()
+            timestamp_ms = tm
+            thread_id = tid.clone()
+            event_turn_id = tnid.clone()
+            raw_response_id = rid.clone()
+            last = u
+            total = tt
+            turn_total = tnt
+        },
+        .TokenCountNotification { timestamp_raw: tr, timestamp_ms: tm, last_usage: lu, total_usage: tu } => {
+            structured = false
+            timestamp_raw = tr.clone()
+            timestamp_ms = tm
+            last = lu
+            total = tu
+        },
+    }
+
+    if state.external { return .None }
+
+    let response_id: Option<str> = if structured && !raw_response_id.is_empty() {
+        .Some("codex:response:$raw_response_id")
+    } else {
+        .None
+    }
+
+    let response_owner: Option<str> = match response_id {
+        .Some(rid) => identities.get_cloned(rid),
+        .None => .None,
+    }
+    let already_executed: bool = match response_id {
+        .Some(rid) => state_has_recent(state, rid) || response_owner.is_some(),
+        .None => false,
+    }
+
+    let covered_replay: bool = if already_executed {
+        if total is .Some(t) && state.total is .Some(st) {
+            vec_le_io(t, st)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    let covered_detail: bool = if total is .Some(t) && state.detailed_total is .Some(dt) {
+        vec_le_io(t, dt)
+    } else {
+        false
+    }
+
+    // Reconcile notification counter offset against structured thread/turn totals.
+    if structured && total is .Some(t) && turn_total is .Some(tt) && !covered_replay && !covered_detail {
+        if state.notification_raw_total is .Some(raw) && state.notification_total is .Some(nt)
+            && !event_turn_id.is_empty() && event_turn_id == state.notification_turn_id
+            && (raw == tt || raw == t) {
+            if vec_nonneg_offset(t, raw) is .Some(offset) {
+                if state.total is .Some(st) && st == nt {
+                    state.total = .Some(t)
+                }
+                state.notification_total = .Some(t)
+                state.notification_offset = .Some(offset)
+            }
+        }
+        state.detailed_total = .Some(t)
+        state.detailed_turn_total = .Some(tt)
+        state.detailed_turn_id = event_turn_id.clone()
+    } else if !structured && total is .Some(raw) {
+        if state.detailed_total is .Some(dt) && state.detailed_turn_total is .Some(dtt) {
+            let turn_match: bool = !state.detailed_turn_id.is_empty()
+                && state.turn_id == state.detailed_turn_id
+                && raw == dtt
+            if turn_match || raw == dt {
+                if vec_nonneg_offset(dt, raw) is .Some(offset) {
+                    state.notification_offset = .Some(offset)
+                }
+            }
+            // Without a proven origin, ignore notification so thread total is not corrupted.
+            if state.notification_offset.is_none() { return .None }
+        }
+        state.notification_raw_total = .Some(raw)
+        state.notification_turn_id = state.turn_id.clone()
+        if state.notification_offset is .Some(off) {
+            total = .Some(vec_add(raw, off))
+        }
+    }
+
+    let eff_session: str = if !state.session_id.is_empty() { state.session_id.clone() } else { source_id.clone() }
+    let origin: str = "codex:session:$eff_session"
+
+    let observation_key: Option<str> = if total is .Some(t) && !timestamp_raw.is_empty() {
+        .Some(observation_key_for(eff_session, timestamp_raw, t))
+    } else {
+        .None
+    }
+
+    let obs_owner: Option<str> = match observation_key {
+        .Some(ok) => identities.get_cloned(ok),
+        .None => .None,
+    }
+    let obs_repeated: bool = match observation_key {
+        .Some(ok) => state_has_recent(state, ok) || obs_owner.is_some(),
+        .None => false,
+    }
+
+    // Explicit child execution at or after fork creation ends the inherited prefix.
+    if state.inherited && structured && thread_id == state.session_id && !timestamp_raw.is_empty()
+        && state.created_ms > 0 && timestamp_ms >= state.created_ms {
+        state.inherited = false
+        state.fresh_output = true
+    }
+
+    // Inherited records establish baseline context only.
+    if state.inherited {
+        if total is .Some(t) {
+            state.total = .Some(t)
+            state.mode = .Cumulative
+        }
+        remember_key(mut state, observation_key.clone())
+        return .None
+    }
+
+    // Late detail naming a previously counted observation links without double-charging.
+    if !structured && total is .Some(t) && state.total is .Some(st) && obs_repeated
+        && vec_le_io(t, st) {
+        let notif_ok: bool = match state.notification_total {
+            .Some(nt) => vec_ge_io(t, nt),
+            .None => true,
+        }
+        if notif_ok {
+            state.notification_total = .Some(t)
+        }
+    }
+
+    if obs_owner.is_some() && observation_key is .Some(ok) {
+        if total is .Some(t) {
+            let last_owned_elsewhere: bool = match state.last_entry_id {
+                .Some(lid) => match identities.get_view(lid) {
+                    .Some(owner) => owner != source_id,
+                    .None => true,
+                },
+                .None => true,
+            }
+            let forward: bool = match state.total {
+                .Some(st) => vec_ge_io(t, st),
+                .None => true,
+            }
+            if (state.total.is_none() || last_owned_elsewhere) && forward {
+                state.total = .Some(t)
+                state.mode = .Cumulative
+                state.last_entry_id = .Some(ok.clone())
+            }
+        }
+        if response_id.is_some() {
+            let ok_owned: str = ok.clone()
+            let obs_out: Option<str> = observation_key.clone()
+            remember_key(mut state, observation_key.clone())
+            remember_key(mut state, response_id.clone())
+            return .Some(CodexUsageDecision {
+                kind: .Alias,
+                request_id: ok_owned.clone(),
+                identity_key: ok_owned,
+                identity_origin: origin,
+                usage: core.types.TokenVector {},
+                observation_key: obs_out,
+                response_key: response_id,
+            })
+        }
+        return .None
+    }
+
+    if response_id.is_none() && obs_repeated { return .None }
+
+    if response_owner is .Some(ro) && ro != source_id {
+        if total is .Some(t) {
+            let forward: bool = match state.total {
+                .Some(st) => vec_ge_io(t, st),
+                .None => true,
+            }
+            if forward {
+                state.total = .Some(t)
+                state.mode = .Cumulative
+                state.last_entry_id = response_id.clone()
+            }
+        }
+        remember_key(mut state, observation_key.clone())
+        remember_key(mut state, response_id.clone())
+        return .None
+    }
+
+    if already_executed && total is .Some(t) && state.total is .Some(st) {
+        let not_in_recent: bool = match response_id {
+            .Some(rid) => response_owner.is_some() && !state_has_recent(state, rid),
+            .None => false,
+        }
+        if t.input < st.input || t.output < st.output || not_in_recent {
+            remember_key(mut state, observation_key.clone())
+            return .None
+        }
+    }
+
+    let usage: Option<core.types.TokenVector> = .None
+    let id: str = match response_id {
+        .Some(rid) => rid.clone(),
+        .None => physical_id.clone(),
+    }
+
+    if total is .Some(t) {
+        let previous: Option<core.types.TokenVector> = state.total
+        let previous_mode: CounterMode = state.mode
+        let notification_previous: Option<core.types.TokenVector> = state.notification_total
+
+        if previous is .Some(prev) && state.last_entry_id is .Some(last_id) {
+            let covered: bool = vec_le_io(t, prev)
+            let primary_progress: bool = match notification_previous {
+                .Some(np) => vec_ge_io(t, np),
+                .None => true,
+            }
+            let covered_by_thread: bool = if !structured && state.notification_offset.is_some() {
+                match state.detailed_total {
+                    .Some(dt) => vec_le_io(t, dt),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            let same_notif_prev: bool = match notification_previous {
+                .Some(np) => t == np,
+                .None => false,
+            }
+            let secondary_covered: bool = covered_by_thread
+                || (structured && notification_previous.is_some())
+                || (!structured && primary_progress && (!state.fresh_output || same_notif_prev))
+
+            if covered && secondary_covered {
+                let lid_owned: str = last_id.clone()
+                if !structured { state.notification_total = .Some(t) }
+                remember_key(mut state, observation_key.clone())
+                remember_key(mut state, response_id.clone())
+                return .Some(CodexUsageDecision {
+                    kind: .Alias,
+                    request_id: lid_owned.clone(),
+                    identity_key: lid_owned,
+                    identity_origin: origin,
+                    usage: core.types.TokenVector {},
+                    observation_key,
+                    response_key: response_id,
+                })
+            }
+        }
+
+        if !structured { state.notification_total = .Some(t) }
+
+        if previous is .Some(prev) && prev == t {
+            if response_id.is_some() && state.last_entry_id is .Some(last_id) {
+                let lid_owned: str = last_id.clone()
+                remember_key(mut state, observation_key.clone())
+                remember_key(mut state, response_id.clone())
+                return .Some(CodexUsageDecision {
+                    kind: .Alias,
+                    request_id: lid_owned.clone(),
+                    identity_key: lid_owned,
+                    identity_origin: origin,
+                    usage: core.types.TokenVector {},
+                    observation_key,
+                    response_key: response_id,
+                })
+            }
+            if response_id.is_some() && !already_executed && last is .Some(l) && l.is_nonzero() {
+                usage = .Some(l)
+            } else {
+                remember_key(mut state, observation_key.clone())
+                return .None
+            }
+        } else {
+            state.mode = .Cumulative
+            state.total = .Some(t)
+            if previous.is_none() || previous_mode != .Cumulative {
+                state.last_entry_id = .None
+                if previous_mode == .Unset && !already_executed && last is .Some(l) && l.is_nonzero()
+                    && (t == l || response_id.is_some() || state.fresh_output) {
+                    usage = .Some(l)
+                }
+            } else if previous is .Some(prev) {
+                if t.input < prev.input || t.output < prev.output {
+                    state.segment += 1
+                    state.last_entry_id = .None
+                    state.recent = []
+                    if !already_executed && last is .Some(l) && l.is_nonzero()
+                        && (response_id.is_some() || state.fresh_output) {
+                        usage = .Some(l)
+                    }
+                } else {
+                    let di: u64 = t.input - prev.input
+                    let do_tok: u64 = t.output - prev.output
+                    let dc_raw: u64 = if t.cached >= prev.cached { t.cached - prev.cached } else { 0 }
+                    let dr_raw: u64 = if t.reasoning >= prev.reasoning { t.reasoning - prev.reasoning } else { 0 }
+                    usage = .Some(core.types.TokenVector.clamped(di, dc_raw, do_tok, dr_raw))
+                }
+            }
+        }
+        id = counter_key_for(eff_session, state.generation, state.segment, t)
+    } else if state.mode != .Cumulative && last is .Some(l) && l.is_nonzero() {
+        state.mode = .Single
+        usage = .Some(l)
+    }
+
+    remember_key(mut state, observation_key.clone())
+    remember_key(mut state, response_id.clone())
+    state.fresh_output = false
+
+    let .Some(u) = usage else { return .None }
+    if !u.is_nonzero() { return .None }
+
+    state.last_entry_id = .Some(id.clone())
+    let out_response_key: Option<str> = if response_id.is_some() && !already_executed {
+        response_id
+    } else {
+        .None
+    }
+    .Some(CodexUsageDecision {
+        kind: .Usage,
+        request_id: id.clone(),
+        identity_key: id,
+        identity_origin: origin,
+        usage: u,
+        observation_key,
+        response_key: out_response_key,
+    })
+}

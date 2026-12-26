@@ -1,0 +1,919 @@
+/// Antigravity local LanguageServer RPC client (zero PowerShell, pure daemon hub + WinHTTP loopback).
+namespace hemoquota.net
+
+pub const AG_FIVE_HOURS_MS: i64 = 18_000_000
+pub const AG_SEVEN_DAYS_MS: i64 = 604_800_000
+priv const AG_RPC_TIMEOUT_MS: u32 = 3000u32
+priv const AG_RPC_MAX_BYTES: u64 = 524_288u64
+priv const AG_DATA_MAX_BYTES: u64 = 2_097_152u64
+priv const AG_META_BODY: str = "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"locale\":\"en\"}}"
+
+@derive(Copy, Eq, Show)
+pub enum AntigravityStatus {
+    Connected,
+    AccountCache,
+    NotRunning,
+    Unavailable,
+}
+
+@derive(Eq, Show, Default)
+pub struct AntigravityBucket {
+    pub group_label: str = ""
+    pub bucket_label: str = ""
+    pub window_label: str = ""
+    pub pool_key: str = ""
+    pub is_third_party: bool = false
+    pub remaining_pct: f64 = 0.0
+    pub used_pct: f64 = 0.0
+    pub resets_at_ms: Option<i64> = .None
+    pub duration_ms: Option<i64> = .None
+    pub used_usd: Option<f64> = .None
+    pub est_full_usd: Option<f64> = .None
+    pub remaining_usd: Option<f64> = .None
+    pub usd_sample_count: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct AgyUsdCalib {
+    pub pool_key: str = ""
+    pub window_label: str = ""
+    pub active_reset_ms: i64 = 0i64
+    pub active_obs_usd: Option<f64> = .None
+    pub active_est_usd: Option<f64> = .None
+    pub active_quality_ok: bool = false
+    pub ok_ests: Vec<(i64, f64)> = []
+    pub ref_ests: Vec<(i64, f64)> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct AntigravityUsageSnapshot {
+    pub status: AntigravityStatus = .NotRunning
+    pub plan_name: str = ""
+    pub account_label: str = ""
+    pub buckets: Vec<AntigravityBucket> = []
+}
+
+@derive(Eq, Show)
+pub struct AntigravityHub {
+    pub pid: u32
+    pub http_port: u32
+    pub https_port: u32
+    pub csrf_token: str
+    pub modified_ns: i64
+}
+
+priv fn ag_clamp_pct(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
+}
+
+priv fn ag_opt_obj(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(f) = f_opt else { return .None }
+    let k: std.json.Kind = try { f.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Object { .Some(f) } else { .None }
+}
+
+priv fn ag_opt_arr(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(f) = f_opt else { return .None }
+    let k: std.json.Kind = try { f.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Array { .Some(f) } else { .None }
+}
+
+priv fn ag_opt_str(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    v ?? ""
+}
+
+priv fn ag_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ag_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ag_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    let v: Option<i64> = try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+    if v is .Some(n) { return .Some(n) }
+    match ag_opt_f64(c, key) {
+        .Some(f) => if std.f64.is_finite(f) { .Some(f.to_i64()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn ag_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let v: Option<u64> = try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+    if v is .Some(n) { return .Some(n) }
+    match ag_opt_f64(c, key) {
+        .Some(f) => if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Structured tier metadata fields for `resolve_antigravity_tier_label`.
+@derive(Eq, Show, Default)
+pub struct AgTierFields {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub upgrade_text: str = ""
+    pub upgrade_uri: str = ""
+    pub multiplier: Option<u64> = .None
+}
+
+/// Exact `agy-powertools` `subscriptionIdentity()` tier resolution (`Ultra 5x` / `Ultra 20x` / `Pro` / ...).
+pub fn resolve_antigravity_tier_label(f: AgTierFields) -> str {
+    let combined = core.types.ascii_lower("${f.id} ${f.name} ${f.description}")
+    let up_txt = core.types.ascii_lower(f.upgrade_text)
+    let up_uri = f.upgrade_uri.trim()
+    if combined.contains("ultra") {
+        if f.multiplier == .Some(20u64)
+            || combined.contains("20x")
+            || combined.contains("20×")
+            || up_txt.contains("subscribed to the best google ai plan")
+        {
+            return "Ultra 20x"
+        }
+        if f.multiplier == .Some(5u64)
+            || combined.contains("5x")
+            || combined.contains("5×")
+            || combined.contains("ultra-lite")
+            || combined.contains("ultra_lite")
+            || combined.contains("ultra lite")
+            || !up_uri.is_empty()
+            || up_txt.contains("higher google ai ultra")
+            || up_txt.contains("highest rate limits")
+        {
+            return "Ultra 5x"
+        }
+        return "Ultra"
+    }
+    if combined.contains("pro") { return "Pro" }
+    if combined.contains("plus") { return "Plus" }
+    if combined.contains("team") || combined.contains("business") || combined.contains("enterprise") {
+        return "Team"
+    }
+    if combined.contains("free") || combined.contains("standard") || combined.contains("default") {
+        return "Free"
+    }
+    f.name.trim()
+}
+
+priv fn ag_parse_tier_obj(tier_obj: std.json.Cursor) -> str {
+    resolve_antigravity_tier_label(AgTierFields {
+        id: ag_opt_str(tier_obj, "id"),
+        name: ag_opt_str(tier_obj, "name"),
+        description: ag_opt_str(tier_obj, "description"),
+        upgrade_text: ag_opt_str(tier_obj, "upgradeSubscriptionText"),
+        upgrade_uri: ag_opt_str(tier_obj, "upgradeSubscriptionUri"),
+        multiplier: ag_opt_u64(tier_obj, "multiplier"),
+    })
+}
+
+priv fn ag_pool_and_third_party(group_label: str, bucket_label: str) -> (str, bool) {
+    let combined = core.types.ascii_lower("${group_label} ${bucket_label}")
+    if combined.contains("argon") { return ("argon", false) }
+    if combined.contains("claude") || combined.contains("gpt") || combined.contains("3p") {
+        return ("claude", true)
+    }
+    if combined.contains("gemini") { return ("gemini", false) }
+    ("", false)
+}
+
+/// First 32 hex chars of `sha256(email.trim().toLowerCase())`, matching `agy-powertools`.
+pub fn ag_hash_account_key(email: str) -> str {
+    let norm = core.types.ascii_lower(email.trim())
+    if norm.is_empty() { return "" }
+    let full = core.accounting.hex_sha256(std.bytes.of_str(norm).view_of())
+    if full.len() < 32u64 { return full }
+    full[0u64..32u64].clone()
+}
+
+priv fn ag_parse_reset_ms(c: std.json.Cursor, key: str) -> Option<i64> {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(f) = f_opt else { return .None }
+    let kind: std.json.Kind = try { f.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind == .Str {
+        let s: str = try { f.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if s.is_empty() { return .None }
+        let ts: std.time.Timestamp = try { std.time.parse_rfc3339(s)? } catch { std.Malformed { .. } => return .None }
+        let ms: i64 = ts.ns / 1_000_000i64
+        return if ms > 0i64 { .Some(ms) } else { .None }
+    }
+    if kind == .Number {
+        let n: f64 = try { f.as_f64()? } catch { std.json.Bad { .. } => return .None }
+        if !std.f64.is_finite(n) || n <= 0.0 { return .None }
+        if n < 1_000_000_000_000.0 {
+            return .Some((n * 1000.0).to_i64())
+        }
+        return .Some(n.to_i64())
+    }
+    .None
+}
+
+priv fn ag_bucket_window_info(window_raw: str, bucket_id: str, display_name: str) -> (str, Option<i64>) {
+    let wl = core.types.ascii_lower(window_raw)
+    if wl == "5h" { return ("5h", .Some(AG_FIVE_HOURS_MS)) }
+    if wl == "7d" || wl == "weekly" { return ("7d", .Some(AG_SEVEN_DAYS_MS)) }
+    let combined = core.types.ascii_lower("$bucket_id $display_name")
+    if combined.contains("weekly") || combined.contains("week") || combined.contains("7d") {
+        return ("7d", .Some(AG_SEVEN_DAYS_MS))
+    }
+    if combined.contains("five hour") || combined.contains("five-hour") || combined.contains("5h") || combined.contains("session") {
+        return ("5h", .Some(AG_FIVE_HOURS_MS))
+    }
+    ("", .None)
+}
+
+/// Mask an email address for UI display (e.g. `al***@gmail.com`).
+pub fn mask_ag_email(email: str) -> str {
+    let trimmed = email.trim()
+    if trimmed.is_empty() { return "" }
+    let at: u64 = try {
+        trimmed.find("@")?
+    } catch {
+        NotFound { .. } => return trimmed
+    }
+    if at <= 1u64 { return "***" }
+    let prefix: view str = trimmed[0..if at >= 2u64 { 2u64 } else { 1u64 }]
+    let domain: view str = trimmed[at..trimmed.len()]
+    "${prefix.to_owned()}***${domain.to_owned()}"
+}
+
+/// Parse `RetrieveUserQuotaSummary` JSON (handles both `response.groups` and top-level `groups`).
+pub fn parse_antigravity_quota_summary(body: str) -> Vec<AntigravityBucket> {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return [] }
+    if kind != .Object { return [] }
+    let groups_opt: Option<std.json.Cursor> = match ag_opt_obj(root, "response") {
+        .Some(resp) => match ag_opt_arr(resp, "groups") {
+            .Some(g) => .Some(g)
+            .None => ag_opt_arr(root, "groups")
+        }
+        .None => ag_opt_arr(root, "groups")
+    }
+    let .Some(groups_arr) = groups_opt else { return [] }
+    let out: Vec<AntigravityBucket> = []
+    let gc: std.json.Cursor = groups_arr
+    let gi: u64 = 0u64
+    while gi < 32u64 {
+        let g_opt: Option<std.json.Cursor> = try { gc.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(g) = g_opt else { break }
+        gi += 1u64
+        let g_label_raw = ag_opt_str(g, "displayName").trim()
+        let g_label = if !g_label_raw.is_empty() { g_label_raw } else { "Group $gi" }
+        let .Some(buckets_arr) = ag_opt_arr(g, "buckets") else { continue }
+        let bc: std.json.Cursor = buckets_arr
+        let bi: u64 = 0u64
+        while bi < 32u64 {
+            let b_opt: Option<std.json.Cursor> = try { bc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(b) = b_opt else { break }
+            bi += 1u64
+            let frac_opt: Option<f64> = match ag_opt_f64(b, "remainingFraction") {
+                .Some(f) => .Some(f)
+                .None => ag_opt_f64(b, "remaining_fraction")
+            }
+            let .Some(frac) = frac_opt else { continue }
+            if !std.f64.is_finite(frac) { continue }
+            let clamped_frac = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+            let rem_pct = ag_clamp_pct(clamped_frac * 100.0)
+            let b_id = ag_opt_str(b, "bucketId").trim()
+            let b_disp = ag_opt_str(b, "displayName").trim()
+            let win_raw = ag_opt_str(b, "window").trim()
+            let (win_label, dur_ms) = ag_bucket_window_info(win_raw, b_id, b_disp)
+            let reset_ms: Option<i64> = match ag_parse_reset_ms(b, "resetTime") {
+                .Some(ms) => .Some(ms)
+                .None => ag_parse_reset_ms(b, "reset_time")
+            }
+            let (pool_key, is_3p) = ag_pool_and_third_party(g_label, b_id)
+            out.push(AntigravityBucket {
+                group_label: g_label.clone(),
+                bucket_label: if !b_disp.is_empty() { b_disp } else if !win_label.is_empty() { win_label.clone() } else { b_id },
+                window_label: win_label,
+                pool_key,
+                is_third_party: is_3p,
+                remaining_pct: rem_pct,
+                used_pct: ag_clamp_pct(100.0 - rem_pct),
+                resets_at_ms: reset_ms,
+                duration_ms: dur_ms,
+                used_usd: .None,
+                est_full_usd: .None,
+                remaining_usd: .None,
+                usd_sample_count: 0u64,
+            })
+        }
+    }
+    out
+}
+
+/// Parse `GetUserStatus` JSON into `(plan, raw_email, masked_email, fallback_buckets)`.
+/// Prioritizes `userStatus.userTier` over legacy `planStatus.planInfo.planName` (`Pro` even for Ultra).
+pub fn parse_antigravity_user_status_full(body: str, now_ms: i64) -> (str, str, str, Vec<AntigravityBucket>) {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return ("", "", "", []) }
+    if kind != .Object { return ("", "", "", []) }
+    let .Some(us) = ag_opt_obj(root, "userStatus") else { return ("", "", "", []) }
+    let raw_email = ag_opt_str(us, "email").trim()
+    let masked_email = mask_ag_email(raw_email)
+    let user_tier_label = match ag_opt_obj(us, "userTier") {
+        .Some(ut) => ag_parse_tier_obj(ut)
+        .None => ""
+    }
+    let fallback_plan = match ag_opt_obj(us, "planStatus") {
+        .Some(ps) => match ag_opt_obj(ps, "planInfo") {
+            .Some(pi) => ag_opt_str(pi, "planName").trim()
+            .None => ""
+        }
+        .None => ""
+    }
+    let plan = if !user_tier_label.is_empty() { user_tier_label } else { fallback_plan }
+    let buckets: Vec<AntigravityBucket> = []
+    if ag_opt_obj(us, "cascadeModelConfigData") is .Some(cd) {
+        if ag_opt_arr(cd, "clientModelConfigs") is .Some(arr) {
+            let cur: std.json.Cursor = arr
+            let idx: u64 = 0u64
+            while idx < 24u64 {
+                let item_opt: Option<std.json.Cursor> = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(item) = item_opt else { break }
+                idx += 1u64
+                let .Some(qi) = ag_opt_obj(item, "quotaInfo") else { continue }
+                let .Some(frac) = ag_opt_f64(qi, "remainingFraction") else { continue }
+                if !std.f64.is_finite(frac) { continue }
+                let clamped = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+                let rem_pct = ag_clamp_pct(clamped * 100.0)
+                let label = ag_opt_str(item, "label").trim()
+                let g_label = if !label.is_empty() { label } else { "Model $idx" }
+                let reset_ms = ag_parse_reset_ms(qi, "resetTime")
+                let (wl, dur): (str, Option<i64>) = match reset_ms {
+                    .Some(r) => if r > now_ms && r - now_ms <= AG_FIVE_HOURS_MS {
+                        ("5h", .Some(AG_FIVE_HOURS_MS))
+                    } else if r > now_ms {
+                        ("7d", .Some(AG_SEVEN_DAYS_MS))
+                    } else {
+                        ("", .None)
+                    }
+                    .None => ("", .None)
+                }
+                let (pool_key, is_3p) = ag_pool_and_third_party(g_label, wl)
+                buckets.push(AntigravityBucket {
+                    group_label: g_label,
+                    bucket_label: wl.clone(),
+                    window_label: wl,
+                    pool_key,
+                    is_third_party: is_3p,
+                    remaining_pct: rem_pct,
+                    used_pct: ag_clamp_pct(100.0 - rem_pct),
+                    resets_at_ms: reset_ms,
+                    duration_ms: dur,
+                    used_usd: .None,
+                    est_full_usd: .None,
+                    remaining_usd: .None,
+                    usd_sample_count: 0u64,
+                })
+            }
+        }
+    }
+    (plan, raw_email, masked_email, buckets)
+}
+
+/// Directory containing Antigravity daemon `hub_<port>.json` descriptors.
+pub fn antigravity_daemon_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("GEMINI_CLI_HOME") {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else {
+            std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+        }
+        .None => std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+    }
+    std.path.join(std.path.join(base, "antigravity"), "daemon")
+}
+
+/// Directory containing `agy-powertools` account snapshots and USD quota billing history.
+pub fn agy_powertools_data_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("GEMINI_CLI_HOME") {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else {
+            std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+        }
+        .None => std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", ".gemini")
+    }
+    std.path.join(std.path.join(std.path.join(base, "antigravity"), "plugin_data"), "agy-powertools")
+}
+
+/// Parse active account email and resolved tier label from `agy-powertools/accounts.json`.
+pub fn parse_agy_accounts_json(body: str) -> (str, str) {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return ("", "") }
+    if kind != .Object { return ("", "") }
+    let active_id = ag_opt_str(root, "activeId").trim()
+    let .Some(accts) = ag_opt_arr(root, "accounts") else { return ("", "") }
+    let cur: std.json.Cursor = accts
+    let first_email: str = ""
+    let first_tier: str = ""
+    let idx: u64 = 0u64
+    while idx < 64u64 {
+        let item_opt: Option<std.json.Cursor> = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(item) = item_opt else { break }
+        idx += 1u64
+        let id = ag_opt_str(item, "id").trim()
+        let email = core.types.ascii_lower(ag_opt_str(item, "email").trim())
+        let tier = match ag_opt_obj(item, "tier") {
+            .Some(t) => ag_parse_tier_obj(t)
+            .None => ""
+        }
+        if first_email.is_empty() && (!email.is_empty() || !tier.is_empty()) {
+            first_email = email.clone()
+            first_tier = tier.clone()
+        }
+        if !active_id.is_empty() && id == active_id {
+            return (email, tier)
+        }
+    }
+    (first_email, first_tier)
+}
+
+/// Parse cached quota groups and tier from `agy-powertools/quota-snapshots.json`.
+pub fn parse_agy_snapshots_json(body: str, target_email: str) -> (str, str, Vec<AntigravityBucket>) {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return ("", "", []) }
+    if kind != .Object { return ("", "", []) }
+    let target = core.types.ascii_lower(target_email.trim())
+    let cur: std.json.Cursor = root
+    let best_email: str = ""
+    let best_tier: str = ""
+    let best_obs: i64 = -1i64
+    let best_buckets: Vec<AntigravityBucket> = []
+    let matched_target = false
+
+    let fi: u64 = 0u64
+    while fi < 32u64 {
+        let f_opt: Option<std.json.Field> = try { cur.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(f) = f_opt else { break }
+        fi += 1u64
+        let f_key = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let obj = f.value
+        let okind: std.json.Kind = try { obj.kind()? } catch { std.json.Bad { .. } => continue }
+        if okind != .Object { continue }
+        let raw_email = ag_opt_str(obj, "email").trim()
+        let email = core.types.ascii_lower(if !raw_email.is_empty() { raw_email } else { f_key })
+        let obs_ms = ag_opt_i64(obj, "observedAt") ?? 0i64
+        let is_target = !target.is_empty() && email == target
+        if matched_target && !is_target { continue }
+        if !is_target && obs_ms < best_obs { continue }
+
+        let tier = match ag_opt_obj(obj, "tier") {
+            .Some(t) => ag_parse_tier_obj(t)
+            .None => ""
+        }
+        let buckets: Vec<AntigravityBucket> = []
+        if ag_opt_arr(obj, "groups") is .Some(groups_arr) {
+            let gc: std.json.Cursor = groups_arr
+            let gi: u64 = 0u64
+            while gi < 32u64 {
+                let g_opt: Option<std.json.Cursor> = try { gc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(g) = g_opt else { break }
+                gi += 1u64
+                let g_label_raw = ag_opt_str(g, "displayName").trim()
+                let g_label = if !g_label_raw.is_empty() { g_label_raw } else { "Group $gi" }
+                let .Some(b_arr) = ag_opt_arr(g, "buckets") else { continue }
+                let bc: std.json.Cursor = b_arr
+                let bi: u64 = 0u64
+                while bi < 32u64 {
+                    let b_opt: Option<std.json.Cursor> = try { bc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(b) = b_opt else { break }
+                    bi += 1u64
+                    let frac_opt = ag_opt_f64(b, "remainingFraction")
+                    let .Some(frac) = frac_opt else { continue }
+                    if !std.f64.is_finite(frac) { continue }
+                    let clamped = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+                    let rem_pct = ag_clamp_pct(clamped * 100.0)
+                    let b_id = ag_opt_str(b, "bucketId").trim()
+                    let b_disp = ag_opt_str(b, "displayName").trim()
+                    let win_raw = ag_opt_str(b, "window").trim()
+                    let (win_label, dur_ms) = ag_bucket_window_info(win_raw, b_id, b_disp)
+                    let reset_ms: Option<i64> = match ag_parse_reset_ms(b, "resetTimeMs") {
+                        .Some(ms) => .Some(ms)
+                        .None => ag_parse_reset_ms(b, "resetAt")
+                    }
+                    let (pool_key, is_3p) = ag_pool_and_third_party(g_label, b_id)
+                    buckets.push(AntigravityBucket {
+                        group_label: g_label.clone(),
+                        bucket_label: if !b_disp.is_empty() { b_disp } else if !win_label.is_empty() { win_label.clone() } else { b_id },
+                        window_label: win_label,
+                        pool_key,
+                        is_third_party: is_3p,
+                        remaining_pct: rem_pct,
+                        used_pct: ag_clamp_pct(100.0 - rem_pct),
+                        resets_at_ms: reset_ms,
+                        duration_ms: dur_ms,
+                        used_usd: .None,
+                        est_full_usd: .None,
+                        remaining_usd: .None,
+                        usd_sample_count: 0u64,
+                    })
+                }
+            }
+        }
+        best_email = email
+        best_tier = tier
+        best_obs = obs_ms
+        best_buckets = buckets
+        if is_target { matched_target = true }
+    }
+    (best_email, best_tier, best_buckets)
+}
+
+priv fn ag_norm_win(raw: str) -> str {
+    let wl = core.types.ascii_lower(raw.trim())
+    if wl == "weekly" || wl == "7d" { "7d" } else if wl == "5h" { "5h" } else { wl }
+}
+
+priv fn ag_find_or_add_calib(mut calibs: Vec<AgyUsdCalib>, pool_key: str, win_label: str) -> u64 {
+    for i in 0u64..calibs.len() {
+        if calibs[i].pool_key == pool_key && calibs[i].window_label == win_label {
+            return i
+        }
+    }
+    calibs.push(AgyUsdCalib {
+        pool_key: pool_key.clone(),
+        window_label: win_label.clone(),
+        ..AgyUsdCalib {}
+    })
+    calibs.len() - 1u64
+}
+
+priv fn ag_push_est_dedup(mut list: Vec<(i64, f64)>, reset_ms: i64, est_usd: f64) {
+    if !std.f64.is_finite(est_usd) || est_usd <= 0.0 { return }
+    for i in 0u64..list.len() {
+        let diff = if list[i].0 >= reset_ms { list[i].0 - reset_ms } else { reset_ms - list[i].0 }
+        if diff <= 60_000i64 {
+            list[i] = (reset_ms, est_usd)
+            return
+        }
+    }
+    list.push((reset_ms, est_usd))
+}
+
+priv fn ag_ingest_cycle_summary(
+    mut calibs: Vec<AgyUsdCalib>,
+    cs: std.json.Cursor,
+    acct_key: str,
+    is_active: bool,
+    force_match: bool,
+) {
+    let cs_acct = ag_opt_str(cs, "accountKey").trim()
+    if !force_match && !acct_key.is_empty() && cs_acct != acct_key { return }
+    let pool = core.types.ascii_lower(ag_opt_str(cs, "poolKey").trim())
+    let win = ag_norm_win(ag_opt_str(cs, "window"))
+    if pool.is_empty() || win.is_empty() { return }
+    let reset_ms = ag_opt_i64(cs, "resetTimeMs") ?? 0i64
+    let obs_usd = ag_opt_f64(cs, "observedUsd")
+    let est_usd = ag_opt_f64(cs, "estimate100Usd")
+    let q_usd = match ag_opt_obj(cs, "quality") {
+        .Some(q) => core.types.ascii_lower(ag_opt_str(q, "usd").trim())
+        .None => ""
+    }
+    let idx = ag_find_or_add_calib(mut calibs, pool, win)
+    if is_active && reset_ms >= calibs[idx].active_reset_ms {
+        calibs[idx].active_reset_ms = reset_ms
+        calibs[idx].active_obs_usd = obs_usd
+        calibs[idx].active_est_usd = est_usd
+        calibs[idx].active_quality_ok = q_usd == "ok"
+    }
+    if est_usd is .Some(ev) && ev > 0.0 {
+        if q_usd == "ok" {
+            ag_push_est_dedup(mut calibs[idx].ok_ests, reset_ms, ev)
+        } else if q_usd == "reference" {
+            ag_push_est_dedup(mut calibs[idx].ref_ests, reset_ms, ev)
+        }
+    }
+}
+
+/// Parse USD billing calibrations from `agy-powertools/{quota-samples.json, quota-cycle-history.json}`.
+pub fn parse_agy_usd_calibrations(samples_body: str, history_body: str, email: str) -> Vec<AgyUsdCalib> {
+    let calibs: Vec<AgyUsdCalib> = []
+    let acct_key = ag_hash_account_key(email)
+    let email_lower = core.types.ascii_lower(email.trim())
+    let email_prefix = if !email_lower.is_empty() { "${email_lower}::" } else { "" }
+
+    if !samples_body.is_empty() {
+        let sroot = std.json.Cursor.new(std.bytes.of_str(samples_body).view_of())
+        let skind: std.json.Kind = try { sroot.kind()? } catch { std.json.Bad { .. } => .Null }
+        if skind == .Array {
+            let sc: std.json.Cursor = sroot
+            let si: u64 = 0u64
+            while si < 512u64 {
+                let item_opt: Option<std.json.Cursor> = try { sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(item) = item_opt else { break }
+                si += 1u64
+                let id_str = core.types.ascii_lower(ag_opt_str(item, "id").trim())
+                let id_matches = !email_prefix.is_empty() && id_str.starts_with(email_prefix)
+                let is_active = ag_opt_bool(item, "active") ?? false
+                let .Some(cs) = ag_opt_obj(item, "cycleSummary") else { continue }
+                ag_ingest_cycle_summary(mut calibs, cs, acct_key, is_active, id_matches)
+            }
+        }
+    }
+
+    if !history_body.is_empty() {
+        let hroot = std.json.Cursor.new(std.bytes.of_str(history_body).view_of())
+        let hkind: std.json.Kind = try { hroot.kind()? } catch { std.json.Bad { .. } => .Null }
+        if hkind == .Object {
+            if ag_opt_arr(hroot, "cycles") is .Some(cycles) {
+                let hc: std.json.Cursor = cycles
+                let hi: u64 = 0u64
+                while hi < 512u64 {
+                    let row_opt: Option<std.json.Cursor> = try { hc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(row) = row_opt else { break }
+                    hi += 1u64
+                    ag_ingest_cycle_summary(mut calibs, row, acct_key, false, false)
+                }
+            }
+        }
+    }
+    calibs
+}
+
+priv fn ag_mean_top6(mut list: Vec<(i64, f64)>) -> Option<f64> {
+    if list.is_empty() { return .None }
+    list.sort_by { a, b =>
+        if b.0 < a.0 { Ordering.Less }
+        else if b.0 > a.0 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let take_n: u64 = if list.len() > 6u64 { 6u64 } else { list.len() }
+    let sum: f64 = 0.0
+    for i in 0u64..take_n {
+        sum += list[i].1
+    }
+    .Some(sum / take_n.to_f64())
+}
+
+/// Apply `agy-powertools` USD cycle estimates (`est_full_usd`, `used_usd`, `remaining_usd`) to buckets.
+pub fn apply_agy_usd_estimates(mut buckets: Vec<AntigravityBucket>, calibs: [AgyUsdCalib]) {
+    for bi in 0u64..buckets.len() {
+        let pk = buckets[bi].pool_key.clone()
+        let wl = buckets[bi].window_label.clone()
+        if pk.is_empty() || wl.is_empty() { continue }
+        for ci in 0u64..calibs.len() {
+            if calibs[ci].pool_key != pk || calibs[ci].window_label != wl { continue }
+            let cal = calibs[ci]
+            let ok_list = cal.ok_ests.clone()
+            let ref_list = cal.ref_ests.clone()
+            let est_opt: Option<f64> = if cal.active_quality_ok && cal.active_est_usd is .Some(av) && av > 0.0 {
+                .Some(av)
+            } else {
+                match ag_mean_top6(mut ok_list) {
+                    .Some(m) => .Some(m)
+                    .None => match cal.active_est_usd {
+                        .Some(av) if av > 0.0 => .Some(av)
+                        _ => ag_mean_top6(mut ref_list)
+                    }
+                }
+            }
+            if est_opt is .Some(full_usd) && std.f64.is_finite(full_usd) && full_usd > 0.0 {
+                let rem_usd = full_usd * (buckets[bi].remaining_pct / 100.0)
+                let drift: i64 = if wl == "7d" { 21_600_000i64 } else { 900_000i64 }
+                let reset_match = match buckets[bi].resets_at_ms {
+                    .Some(rm) if cal.active_reset_ms > 0i64 => {
+                        let d = if rm >= cal.active_reset_ms { rm - cal.active_reset_ms } else { cal.active_reset_ms - rm }
+                        d <= drift
+                    }
+                    _ => false
+                }
+                let used_usd = if reset_match && cal.active_obs_usd is .Some(obs) && obs > 0.0 {
+                    obs
+                } else {
+                    full_usd * (buckets[bi].used_pct / 100.0)
+                }
+                buckets[bi].est_full_usd = .Some(full_usd)
+                buckets[bi].remaining_usd = .Some(rem_usd)
+                buckets[bi].used_usd = .Some(used_usd)
+                buckets[bi].usd_sample_count = cal.ok_ests.len() + cal.ref_ests.len()
+            }
+            break
+        }
+    }
+}
+
+priv fn ag_read_capped_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else { return .None }
+    if st.len == 0u64 || st.len > AG_DATA_MAX_BYTES { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn pick_best_ag_tier(rpc_plan: str, acct_tier: str, snap_tier: str) -> str {
+    if rpc_plan.starts_with("Ultra ") { return rpc_plan.clone() }
+    if acct_tier.starts_with("Ultra ") { return acct_tier.clone() }
+    if snap_tier.starts_with("Ultra ") { return snap_tier.clone() }
+    if rpc_plan.starts_with("Ultra") { return rpc_plan.clone() }
+    if acct_tier.starts_with("Ultra") { return acct_tier.clone() }
+    if snap_tier.starts_with("Ultra") { return snap_tier.clone() }
+    if !acct_tier.is_empty() { return acct_tier.clone() }
+    if !rpc_plan.is_empty() { return rpc_plan.clone() }
+    snap_tier.clone()
+}
+
+/// Parse and validate one `hub_<port>.json` file (verifies filename matches `httpPort` and PID is live).
+pub fn parse_antigravity_hub_json(file_name: str, body: str, modified_ns: i64) -> Option<AntigravityHub> {
+    if !file_name.starts_with("hub_") || !file_name.ends_with(".json") { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Object { return .None }
+    let pid_u64 = ag_opt_u64(root, "pid")?
+    let http_port_u64 = ag_opt_u64(root, "httpPort") ?? 0u64
+    let https_port_u64 = ag_opt_u64(root, "httpsPort") ?? 0u64
+    let csrf = ag_opt_str(root, "csrfToken").trim()
+    if pid_u64 == 0u64 || pid_u64 > 4_294_967_295u64 || csrf.is_empty() { return .None }
+    if http_port_u64 < 1u64 || http_port_u64 > 65535u64 { return .None }
+    if file_name != "hub_${http_port_u64}.json" { return .None }
+    let https_port: u32 = if https_port_u64 >= 1u64 && https_port_u64 <= 65535u64 {
+        https_port_u64.to_u32()
+    } else {
+        0u32
+    }
+    .Some(AntigravityHub {
+        pid: pid_u64.to_u32(),
+        http_port: http_port_u64.to_u32(),
+        https_port,
+        csrf_token: csrf,
+        modified_ns,
+    })
+}
+
+priv fn discover_live_antigravity_hubs() -> Vec<AntigravityHub> needs { std.sys.Env, std.sys.Fs, hemoquota.ffi.HttpClient } {
+    let dir = antigravity_daemon_dir()
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let hubs: Vec<AntigravityHub> = []
+    for e in entries {
+        if e.kind != .File || !e.name.starts_with("hub_") || !e.name.ends_with(".json") { continue }
+        let full = std.path.join(dir, e.name)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = st_opt else { continue }
+        if st.len > 16_384u64 { continue }
+        let body_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let .Some(body) = body_opt else { continue }
+        let .Some(hub) = parse_antigravity_hub_json(e.name, body, st.modified.ns) else { continue }
+        if !hemoquota.ffi.HttpClient.pid_is_alive(hub.pid) { continue }
+        hubs.push(move hub)
+    }
+    hubs.sort_by { a, b =>
+        if b.modified_ns < a.modified_ns { Ordering.Less }
+        else if b.modified_ns > a.modified_ns { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    hubs
+}
+
+priv fn call_ag_rpc(
+    hub: AntigravityHub,
+    method: str,
+) -> Option<str> needs { hemoquota.ffi.HttpClient } {
+    let path = "/exa.language_server_pb.LanguageServerService/$method"
+    // Try HTTP port first (standard daemon hub HTTP port), then HTTPS port if present.
+    let http_res: Option<hemoquota.ffi.HttpResponse> = try {
+        .Some(hemoquota.ffi.HttpClient.post_local(
+            hub.http_port,
+            false,
+            path,
+            hub.csrf_token,
+            AG_META_BODY,
+            AG_RPC_TIMEOUT_MS,
+            AG_RPC_MAX_BYTES,
+        )?)
+    } catch {
+        hemoquota.ffi.HttpError.BadArg
+        | hemoquota.ffi.HttpError.BadUrl
+        | hemoquota.ffi.HttpError.ProxyRequired
+        | hemoquota.ffi.HttpError.OpenFailed { .. }
+        | hemoquota.ffi.HttpError.ConnectFailed { .. }
+        | hemoquota.ffi.HttpError.RequestFailed { .. }
+        | hemoquota.ffi.HttpError.SendFailed { .. }
+        | hemoquota.ffi.HttpError.ResponseFailed { .. }
+        | hemoquota.ffi.HttpError.TooLarge
+        | hemoquota.ffi.HttpError.RedirectBlocked
+        | hemoquota.ffi.HttpError.Timeout
+        | hemoquota.ffi.HttpError.InvalidUtf8 => .None
+    }
+    if http_res is .Some(r) && r.status == 200u32 {
+        return .Some(r.body)
+    }
+    let tls_port: u32 = if hub.https_port > 0u32 { hub.https_port } else { hub.http_port }
+    let https_res: Option<hemoquota.ffi.HttpResponse> = try {
+        .Some(hemoquota.ffi.HttpClient.post_local(
+            tls_port,
+            true,
+            path,
+            hub.csrf_token,
+            AG_META_BODY,
+            AG_RPC_TIMEOUT_MS,
+            AG_RPC_MAX_BYTES,
+        )?)
+    } catch {
+        hemoquota.ffi.HttpError.BadArg
+        | hemoquota.ffi.HttpError.BadUrl
+        | hemoquota.ffi.HttpError.ProxyRequired
+        | hemoquota.ffi.HttpError.OpenFailed { .. }
+        | hemoquota.ffi.HttpError.ConnectFailed { .. }
+        | hemoquota.ffi.HttpError.RequestFailed { .. }
+        | hemoquota.ffi.HttpError.SendFailed { .. }
+        | hemoquota.ffi.HttpError.ResponseFailed { .. }
+        | hemoquota.ffi.HttpError.TooLarge
+        | hemoquota.ffi.HttpError.RedirectBlocked
+        | hemoquota.ffi.HttpError.Timeout
+        | hemoquota.ffi.HttpError.InvalidUtf8 => .None
+    }
+    if https_res is .Some(r) && r.status == 200u32 {
+        return .Some(r.body)
+    }
+    .None
+}
+
+/// Read Antigravity account data (`agy-powertools` account store + USD cycle billing) merged with
+/// live local LanguageServer RPC when the IDE is running.
+pub fn fetch_antigravity_usage(now_ms: i64) -> AntigravityUsageSnapshot needs {
+    std.sys.Env,
+    std.sys.Fs,
+    hemoquota.ffi.HttpClient,
+} {
+    let pt_dir = agy_powertools_data_dir()
+    let accts_raw = ag_read_capped_text(std.path.join(pt_dir, "accounts.json")) ?? ""
+    let snaps_raw = ag_read_capped_text(std.path.join(pt_dir, "quota-snapshots.json")) ?? ""
+    let samples_raw = ag_read_capped_text(std.path.join(pt_dir, "quota-samples.json")) ?? ""
+    let history_raw = ag_read_capped_text(std.path.join(pt_dir, "quota-cycle-history.json")) ?? ""
+
+    let (acct_email, acct_tier) = if !accts_raw.is_empty() { parse_agy_accounts_json(accts_raw) } else { ("", "") }
+
+    let rpc_status: AntigravityStatus = .NotRunning
+    let rpc_plan: str = ""
+    let rpc_email: str = ""
+    let rpc_buckets: Vec<AntigravityBucket> = []
+
+    let hubs = discover_live_antigravity_hubs()
+    if !hubs.is_empty() {
+        rpc_status = .Unavailable
+        for hub in hubs {
+            let sum_opt = call_ag_rpc(hub, "RetrieveUserQuotaSummary")
+            let usr_opt = call_ag_rpc(hub, "GetUserStatus")
+            let sum_buckets: Vec<AntigravityBucket> = match sum_opt {
+                .Some(b) => parse_antigravity_quota_summary(b)
+                .None => []
+            }
+            let (plan, raw_em, _, fb_buckets): (str, str, str, Vec<AntigravityBucket>) = match usr_opt {
+                .Some(b) => parse_antigravity_user_status_full(b, now_ms)
+                .None => ("", "", "", [])
+            }
+            let chosen_rpc = if !sum_buckets.is_empty() { sum_buckets } else { fb_buckets }
+            if !chosen_rpc.is_empty() || !plan.is_empty() || sum_opt.is_some() || usr_opt.is_some() {
+                rpc_status = .Connected
+                rpc_plan = plan
+                rpc_email = core.types.ascii_lower(raw_em.trim())
+                rpc_buckets = chosen_rpc
+                break
+            }
+        }
+    }
+
+    let target_email = if !rpc_email.is_empty() { rpc_email.clone() } else { acct_email.clone() }
+    let (snap_email, snap_tier, snap_buckets): (str, str, Vec<AntigravityBucket>) = if !snaps_raw.is_empty() {
+        parse_agy_snapshots_json(snaps_raw, target_email)
+    } else {
+        ("", "", [])
+    }
+
+    let active_email = if !rpc_email.is_empty() {
+        rpc_email
+    } else if !acct_email.is_empty() {
+        acct_email
+    } else {
+        snap_email
+    }
+    let final_plan = pick_best_ag_tier(rpc_plan, acct_tier, snap_tier)
+
+    let (final_status, final_buckets): (AntigravityStatus, Vec<AntigravityBucket>) = if !rpc_buckets.is_empty() {
+        (.Connected, rpc_buckets)
+    } else if !snap_buckets.is_empty() {
+        (.AccountCache, snap_buckets)
+    } else {
+        (rpc_status, [])
+    }
+
+    if !final_buckets.is_empty() && (!samples_raw.is_empty() || !history_raw.is_empty()) {
+        let calibs = parse_agy_usd_calibrations(samples_raw, history_raw, active_email)
+        apply_agy_usd_estimates(mut final_buckets, calibs.view_of())
+    }
+
+    AntigravityUsageSnapshot {
+        status: final_status,
+        plan_name: final_plan,
+        account_label: mask_ag_email(active_email),
+        buckets: final_buckets,
+    }
+}

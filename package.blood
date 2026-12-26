@@ -1,0 +1,21 @@
+Package {
+    name: "hemoquota"
+    entry: "hemoquota.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["hq_*"]
+        common: Link { include_dirs: ["ffi"] }
+        windows: Link {
+            c_sources: ["ffi/winhttp_shim.c", "ffi/winsqlite_ro.c", "ffi/tray_shim.c"]
+            include_dirs: ["ffi"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["winhttp", "shell32", "comctl32", "user32", "gdi32", "advapi32"]
+        }
+    } }
+}

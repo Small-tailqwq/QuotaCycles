@@ -1,0 +1,365 @@
+/// Bilingual UI strings (`Zh` / `En`) and shared UI message / view-state types for HemoQuota.
+namespace hemoquota.ui
+
+/// Which primary page is visible inside the Dashboard window.
+@derive(Copy, Eq, Show)
+pub enum ActivePage {
+    Dashboard,
+    Settings,
+}
+
+/// Logical window identifiers for multi-window `ui.app.Runner`.
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Main,
+    Hud,
+}
+
+/// UI interaction and lifecycle messages.
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    Refresh,
+    AutoRefresh,
+    ToggleLang,
+    SetLang(app.state.Lang),
+    ToggleHud,
+    OpenSettings,
+    CloseSettings,
+    SetProxyMode(app.state.ProxyMode),
+    ToggleSkydive,
+    ToggleAgThirdParty,
+    SetAlertPreset(u64, u64),
+    SetBaseline(f64),
+    SelectEstimate(u64),
+    ResetCache,
+    FocusDashboard,
+    HideScroll(u64),
+    TickOdometer,
+    WindowClosed(WinId),
+    Quit,
+}
+
+/// Complete retained UI state driven by `draw` and `on`.
+pub struct UiState {
+    pub scroll_offset: f32 = 0.0
+    pub scroll_thumb: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub scroll_until: u64 = 0
+    pub info: app.state.RuntimeInfo = app.state.RuntimeInfo {}
+    pub snap: app.state.AppSnapshot
+    pub snap_rev: u64 = 1u64
+    pub page: ActivePage = .Dashboard
+    pub hud_open: bool = false
+    pub dashboard_visible: bool = true
+    pub headless_only_hud: bool = false
+    pub pulse_anim: bool = false
+    pub odo_moving: bool = false
+    pub tray_active: bool = false
+    pub cache_reset_notice: bool = false
+    pub config_dirty: bool = false
+    pub refresh_requested: bool = false
+    pub refresh_manual: bool = false
+    pub reset_requested: bool = false
+    pub selected_estimate_idx: u64 = 0u64
+    pub odo_5h: ui.kit.Odometer
+    pub odo_7d: ui.kit.Odometer
+    pub last_frame_ns: u64 = 0u64
+}
+
+pub fn UiState.from_snapshot(move snap: app.state.AppSnapshot, pulse_anim: bool) -> UiState {
+    let rem_5h = remaining_pct_u64(snap.codex_5h.used_pct)
+    let rem_7d = remaining_pct_u64(snap.codex_7d.used_pct)
+    let hud_open = snap.config.mini_hud_enabled
+    let info = app.state.RuntimeInfo {}
+    if snap.is_demo {
+        let now = snap.now_ms
+        let short = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_5h.resets_at_ms, duration_ms: core.types.FIVE_HOURS_MS }
+        let week = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_7d.resets_at_ms, duration_ms: core.types.SEVEN_DAYS_MS }
+        info.short = core.forecast.project(short, now, snap.claude_5h.used_pct, 9.0)
+        info.week = core.forecast.project(week, now, snap.claude_7d.used_pct, 91.5)
+    }
+    UiState {
+        info,
+        snap: move snap,
+        snap_rev: 1u64,
+        page: .Dashboard,
+        hud_open,
+        dashboard_visible: true,
+        headless_only_hud: false,
+        pulse_anim,
+        odo_moving: false,
+        tray_active: false,
+        cache_reset_notice: false,
+        config_dirty: false,
+        refresh_requested: false,
+        refresh_manual: false,
+        reset_requested: false,
+        selected_estimate_idx: 0u64,
+        odo_5h: ui.kit.Odometer.new(rem_5h, 3u64, 0.35),
+        odo_7d: ui.kit.Odometer.new(rem_7d, 3u64, 0.35),
+        last_frame_ns: 0u64,
+    }
+}
+
+pub fn UiState.bump_rev(mut s: UiState) {
+    s.snap_rev = s.snap_rev.wrapping_add(1u64)
+}
+
+pub fn remaining_pct_f64(used_pct: f64) -> f64 {
+    if !std.f64.is_finite(used_pct) { return 100.0 }
+    let r = 100.0 - used_pct
+    if r < 0.0 { 0.0 } else if r > 100.0 { 100.0 } else { r }
+}
+
+pub fn remaining_pct_u64(used_pct: f64) -> u64 {
+    std.f64.round(remaining_pct_f64(used_pct)).to_u64()
+}
+
+pub fn UiState.sync_odometers(mut s: UiState, reduced: bool) {
+    let r5 = remaining_pct_u64(s.snap.codex_5h.used_pct)
+    let r7 = remaining_pct_u64(s.snap.codex_7d.used_pct)
+    let changed = r5 != s.odo_5h.target || r7 != s.odo_7d.target
+    let _ = s.odo_5h.set(r5, reduced)
+    let _ = s.odo_7d.set(r7, reduced)
+    if changed && !reduced {
+        s.odo_moving = true
+    } else if reduced {
+        s.odo_moving = false
+    }
+}
+
+pub fn UiState.advance_odometers(mut s: UiState, dt_s: f32) -> bool {
+    let a = s.odo_5h.advance(dt_s)
+    let b = s.odo_7d.advance(dt_s)
+    let moving = a || b
+    s.odo_moving = moving
+    moving
+}
+
+/// Whether GPU-driven arterial drift animation should run on this frame.
+/// Disabled when hidden or steady-idle so idle CPU stays near 0% and GPU sleeps.
+@budget(max_heap_allocs: 0)
+pub fn UiState.active_pulse(s: UiState) -> bool {
+    if !s.pulse_anim || !s.dashboard_visible { return false }
+    s.snap.refreshing || remaining_pct_f64(s.snap.codex_5h.used_pct) < 20.0
+}
+
+pub fn is_zh(lang: app.state.Lang) -> bool {
+    lang is .Zh
+}
+
+pub fn t(lang: app.state.Lang, zh: str, en: str) -> str {
+    match lang {
+        .Zh => zh.clone(),
+        .En => en.clone(),
+    }
+}
+
+pub fn label_source(lang: app.state.Lang, src: app.state.QuotaSourceKind) -> str {
+    match src {
+        .LiveApi => t(lang, "实时 API", "Live API"),
+        .LocalBridge => t(lang, "本地桥接", "Bridge"),
+        .LocalLog => t(lang, "本地日志", "Local Log"),
+        .Cached => t(lang, "已缓存", "Cached"),
+        .Offline => t(lang, "离线", "Offline"),
+        .ProxyBlocked => t(lang, "代理拦截", "Proxy Blocked"),
+        .AuthRequired => t(lang, "需登录", "Auth Needed"),
+    }
+}
+
+pub fn color_source(src: app.state.QuotaSourceKind) -> ui.Color {
+    match src {
+        .LiveApi | .LocalBridge => c_ok(),
+        .LocalLog | .Cached => c_link(),
+        .ProxyBlocked => c_warn(),
+        .Offline | .AuthRequired => c_danger(),
+    }
+}
+
+pub fn label_speed(lang: app.state.Lang, tier: app.state.CodexSpeedTier) -> str {
+    match tier {
+        .Standard => t(lang, "标准 1×", "Standard 1×"),
+        .Fast => t(lang, "极速 2×", "Fast 2×"),
+        .Ultrafast => t(lang, "超速", "Ultrafast"),
+        .Unknown => t(lang, "速度未知", "Speed ?"),
+    }
+}
+
+pub fn label_proxy_mode(lang: app.state.Lang, mode: app.state.ProxyMode) -> str {
+    match mode {
+        .StrictLocalProxy => t(lang, "仅本地代理", "Strict Local Proxy"),
+        .AutoDirect => t(lang, "自动 / 直连", "Auto / Direct"),
+    }
+}
+
+pub fn label_alert(lang: app.state.Lang, lvl: app.state.AlertLevel) -> str {
+    match lvl {
+        .Healthy => t(lang, "充沛", "Healthy"),
+        .Elevated => t(lang, "偏高", "Elevated"),
+        .Warning => t(lang, "预警", "Warning"),
+        .Critical => t(lang, "告急", "Critical"),
+    }
+}
+
+pub fn color_alert(lvl: app.state.AlertLevel) -> ui.Color {
+    match lvl {
+        .Healthy => c_ok(),
+        .Elevated => c_accent_soft(),
+        .Warning => c_warn(),
+        .Critical => c_pulse(),
+    }
+}
+
+/// Shared UI state transition handler used by both `main.blood` and headless `ui_tests.blood`.
+pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
+    match msg {
+        .Refresh => {
+            s.snap.refreshing = !s.snap.is_demo
+            s.cache_reset_notice = false
+            s.refresh_requested = !s.snap.is_demo
+            s.refresh_manual = true
+            s.sync_odometers(true)
+            s.bump_rev()
+        }
+        .AutoRefresh => {
+            if !s.snap.is_demo && !s.snap.refreshing {
+                s.refresh_requested = true
+                s.refresh_manual = false
+            }
+        }
+        .ToggleLang => {
+            let next: app.state.Lang = match s.snap.config.lang {
+                .Zh => .En
+                .En => .Zh
+            }
+            s.snap.config.lang = next
+            s.config_dirty = !s.snap.is_demo
+            if s.snap.is_demo {
+                let hud = s.hud_open
+                let proxy = s.snap.config.proxy_mode
+                let sky = s.snap.config.skydive_enabled
+                let ag3p = s.snap.config.antigravity_show_third_party
+                let warn = s.snap.config.alert_warn_pct
+                let crit = s.snap.config.alert_crit_pct
+                s.snap = app.state.demo_snapshot(next)
+                s.snap.config.mini_hud_enabled = hud
+                s.snap.config.proxy_mode = proxy
+                s.snap.config.skydive_enabled = sky
+                s.snap.config.antigravity_show_third_party = ag3p
+                s.snap.config.alert_warn_pct = warn
+                s.snap.config.alert_crit_pct = crit
+            }
+            s.bump_rev()
+        }
+        .SetLang(next) => {
+            s.snap.config.lang = next
+            s.config_dirty = !s.snap.is_demo
+            if s.snap.is_demo {
+                let hud = s.hud_open
+                let proxy = s.snap.config.proxy_mode
+                let sky = s.snap.config.skydive_enabled
+                let ag3p = s.snap.config.antigravity_show_third_party
+                let warn = s.snap.config.alert_warn_pct
+                let crit = s.snap.config.alert_crit_pct
+                s.snap = app.state.demo_snapshot(next)
+                s.snap.config.mini_hud_enabled = hud
+                s.snap.config.proxy_mode = proxy
+                s.snap.config.skydive_enabled = sky
+                s.snap.config.antigravity_show_third_party = ag3p
+                s.snap.config.alert_warn_pct = warn
+                s.snap.config.alert_crit_pct = crit
+            }
+            s.bump_rev()
+        }
+        .ToggleHud => {
+            s.hud_open = !s.hud_open
+            s.snap.config.mini_hud_enabled = s.hud_open
+            s.config_dirty = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .OpenSettings => {
+            s.page = .Settings
+            s.bump_rev()
+        }
+        .CloseSettings => {
+            s.page = .Dashboard
+            s.cache_reset_notice = false
+            s.bump_rev()
+        }
+        .SetProxyMode(mode) => {
+            s.snap.config.proxy_mode = mode
+            s.config_dirty = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .ToggleSkydive => {
+            s.snap.config.skydive_enabled = !s.snap.config.skydive_enabled
+            s.config_dirty = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .ToggleAgThirdParty => {
+            s.snap.config.antigravity_show_third_party = !s.snap.config.antigravity_show_third_party
+            s.config_dirty = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .SetAlertPreset(warn_pct, crit_pct) => {
+            s.snap.config.alert_warn_pct = warn_pct
+            s.snap.config.alert_crit_pct = crit_pct
+            s.config_dirty = !s.snap.is_demo
+            s.snap.codex_5h.alert = app.state.alert_for_pct(s.snap.codex_5h.used_pct, warn_pct, crit_pct)
+            s.snap.codex_7d.alert = app.state.alert_for_pct(s.snap.codex_7d.used_pct, warn_pct, crit_pct)
+            s.snap.claude_5h.alert = app.state.alert_for_pct(s.snap.claude_5h.used_pct, warn_pct, crit_pct)
+            s.snap.claude_7d.alert = app.state.alert_for_pct(s.snap.claude_7d.used_pct, warn_pct, crit_pct)
+            s.bump_rev()
+        }
+        .SetBaseline(base_c) => {
+            if base_c > 0.0 {
+                s.snap.config.pro100_baseline_c = base_c
+                s.config_dirty = !s.snap.is_demo
+                if s.snap.codex_estimate.plan_key == "pro100" {
+                    if s.snap.codex_estimate.mean_c is .Some(mc) {
+                        s.snap.codex_estimate.baseline_diff_pct = .Some(((mc / base_c) - 1.0) * 100.0)
+                    }
+                }
+                s.bump_rev()
+            }
+        }
+        .SelectEstimate(idx) => {
+            s.selected_estimate_idx = idx
+            s.bump_rev()
+        }
+        .ResetCache => {
+            s.cache_reset_notice = true
+            s.reset_requested = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .FocusDashboard => {
+            s.dashboard_visible = true
+            s.page = .Dashboard
+            s.bump_rev()
+        }
+        .HideScroll(deadline) => {
+            if s.scroll_until == deadline { s.scroll_until = 0 }
+        }
+        .TickOdometer => {
+            let _ = s.advance_odometers(0.033)
+        }
+        .WindowClosed(win) => {
+            match win {
+                .Main => {
+                    if s.tray_active && !s.snap.is_demo {
+                        s.dashboard_visible = false
+                        s.bump_rev()
+                    } else {
+                        cmds.quit()
+                    }
+                }
+                .Hud => {
+                    s.hud_open = false
+                    s.snap.config.mini_hud_enabled = false
+                }
+            }
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}

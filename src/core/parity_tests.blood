@@ -1,0 +1,157 @@
+namespace core.parity_tests
+
+priv fn assert_close(actual: f64, expected: f64, eps: f64) {
+    let diff: f64 = if actual >= expected { actual - expected } else { expected - actual }
+    assert diff <= eps
+}
+
+priv fn make_astra_week(start: i64, end: i64, reset: i64, pct: f64, used_c: f64, partial: bool) -> core.types.CycleReport {
+    let out_tok: u64 = (used_c * 1000.0 + 0.5).to_u64()
+    let m: core.types.CycleModel = core.types.CycleModel {
+        model: "gpt-6.3-astra",
+        speed: .Standard,
+        business: false,
+        has_counts: true,
+        input: 0,
+        cached: 0,
+        output: out_tok,
+        tokens: out_tok,
+        cost_usd: used_c / 25.0,
+    }
+    core.types.CycleReport {
+        key: core.cycles.CODEX_7D_KEY,
+        label: "Codex",
+        start_ms: start,
+        reset_ms: reset,
+        end_ms: end,
+        pct,
+        plan: "prolite",
+        original_full_usd: .None,
+        sky: .None,
+        as_of_ms: end - 1000,
+        models: [m],
+        source: .Replay,
+        full_usd: .Some(100.0),
+        partial,
+    }
+}
+
+/// Golden parity vector derived directly from QuotaCycles v1.2.0 (`outputs/QuotaCycles-Pro100-estimate.html`
+/// and `work/public/src/shared/accountEstimate.ts` + `codexCredits.ts`):
+/// 3 closed eligible Pro 100 cycles -> 27,742 C, 28,370 C, 8,000 C + 1 active cycle (11,368 C at 43% -> 26,437.21 C).
+test "golden parity: Pro100 accountEstimate mean, median, P75 optimistic, volatile, and no-leakage index" {
+    let day: i64 = core.types.DAY_MS
+    let week: i64 = core.cycles.WEEK_MS
+    let now: i64 = 1_797_860_000_000
+
+    let r1: core.types.CycleReport = make_astra_week(now - 20 * day, now - 13 * day, now - 13 * day, 100.0, 8000.0, false)
+    let r2: core.types.CycleReport = make_astra_week(now - 12 * day, now - 8 * day, now - 5 * day, 38.0, 10780.6, false)
+    let r3: core.types.CycleReport = make_astra_week(now - 7 * day, now - 1 * day, now, 88.0, 24412.96, false)
+    // Active week (should NOT enter learned samples!)
+    let r_active: core.types.CycleReport = make_astra_week(now - 1 * day, now + 6 * day, now + 6 * day, 43.0, 11368.0, false)
+    // Partial week (excluded as "记录不全")
+    let r_partial: core.types.CycleReport = make_astra_week(now - 14 * day, now - 13 * day + 1000, now - 7 * day, 99.0, 27550.0, true)
+    // Low usage week (< 30%, excluded as "消耗不足")
+    let r_low: core.types.CycleReport = make_astra_week(now - 25 * day, now - 21 * day, now - 18 * day, 9.0, 663.0, false)
+
+    let reports: Vec<core.types.CycleReport> = [r_active, r3, r2, r_partial, r1, r_low]
+    let est: core.account_estimate.PlanEstimate = core.account_estimate.estimate_plan(
+        reports.view_of(),
+        now,
+        Set.new(),
+        core.types.ASTRA_MODEL,
+    )
+
+    assert core.account_estimate.normalize_plan("Pro Lite") == "pro100"
+    assert est.count == 3
+
+    // Exact closed estimates:
+    // r1 = 8000.0
+    // r2 = 10780.6 * 100 / 38 = 28370.0
+    // r3 = 24412.96 * 100 / 88 = 27742.0
+    // Sorted: [8000.0, 27742.0, 28370.0]
+    // mean = (8000 + 27742 + 28370) / 3 = 21370.666666666668
+    // median (P50) = 27742.0
+    // optimistic (P75 at x = 0.75 * 2 = 1.5) = 27742 + (28370 - 27742) * 0.5 = 28056.0
+    let .Some(avg) = est.average else { assert false; return }
+    let .Some(med) = est.median else { assert false; return }
+    let .Some(opt) = est.optimistic else { assert false; return }
+    assert_close(avg, 21370.666666666668, 1e-6)
+    assert_close(med, 27742.0, 1e-6)
+    assert_close(opt, 28056.0, 1e-6)
+    assert est.volatile
+
+    // Newest entry is active week: prior = avg of 3 closed weeks, estimate = 11368 * 100 / 43 = 26437.2093023...
+    assert est.weeks[0].active
+    assert est.weeks[0].reason == "进行中"
+    let .Some(act_est) = est.weeks[0].estimate_c else { assert false; return }
+    assert_close(act_est, 11368.0 * 100.0 / 43.0, 1e-6)
+    let .Some(act_idx) = est.weeks[0].index else { assert false; return }
+    assert_close(act_idx, 100.0 * act_est / avg, 1e-6)
+    let _ = week
+}
+
+/// Golden parity test for `cycleHistory.ts`: reset drift clustering (10 min), mode vote,
+/// `firstPct==0` 60s snap, early-reset truncation, and 1-second boundary attribution.
+test "golden parity: cycleHistory 10m drift cluster, early reset truncation, and 1s bucketing" {
+    let week: i64 = core.cycles.WEEK_MS
+    let r1: i64 = 1_795_000_000_000
+    // Early reset 2 days early (next start = r2 - week = r1 - 2 days).
+    let r2: i64 = r1 + 5 * core.types.DAY_MS
+
+    let h: core.cycles.CodexHistory = core.cycles.CodexHistory {}
+    // 3 samples at r1, 1 drifted sample at r1 + 120s (within 10m drift), earliest at firstPct=0 at r1 - 30s (within 60s snap!)
+    core.cycles.observe_week(mut h, "codex", 10_080, (r1 - 30_000) / 1000, 0.0, "pro100", r1 - week + 60_000)
+    core.cycles.observe_week(mut h, "codex", 10_080, r1 / 1000, 40.0, "pro100", r1 - 4 * core.types.DAY_MS)
+    core.cycles.observe_week(mut h, "codex", 10_080, r1 / 1000, 60.0, "pro100", r1 - 3 * core.types.DAY_MS)
+    core.cycles.observe_week(mut h, "codex", 10_080, (r1 + 120_000) / 1000, 80.0, "pro100", r1 - 2 * core.types.DAY_MS - 10_000)
+
+    // Second cycle samples at r2.
+    core.cycles.observe_week(mut h, "codex", 10_080, r2 / 1000, 0.0, "pro100", r2 - week + 5_000)
+    core.cycles.observe_week(mut h, "codex", 10_080, r2 / 1000, 50.0, "pro100", r2 - 10_000)
+
+    // Usage 2 seconds BEFORE early reset belongs to cycle 1; 2 seconds AFTER belongs to cycle 2!
+    let split_boundary: i64 = r2 - week
+    core.cycles.add_history_usage(mut h, split_boundary - 2_000, "gpt-6.3-astra", .Standard, 1_000_000, 0, 0, 8.0)
+    core.cycles.add_history_usage(mut h, split_boundary + 2_000, "gpt-6.3-astra", .Fast, 1_000_000, 0, 0, 8.0)
+
+    let now: i64 = r2 + core.types.DAY_MS
+    let reports: Vec<core.types.CycleReport> = core.cycles.replay_weeks([], [h], now, .None, false)
+    assert reports.len() == 2
+
+    // reports is newest-first: reports[0] is cycle 2, reports[1] is cycle 1 (early reset truncated!).
+    let c2: core.types.CycleReport = reports[0].clone()
+    let c1: core.types.CycleReport = reports[1].clone()
+    assert c1.reset_ms == r1 - 30_000
+    assert c1.end_ms == split_boundary
+    assert c1.models.len() == 1
+    assert c1.models[0].speed == .Standard
+    assert c1.models[0].input == 1_000_000
+
+    assert c2.reset_ms == r2
+    assert c2.start_ms == split_boundary
+    assert c2.models.len() == 1
+    assert c2.models[0].speed == .Fast
+    let .Some(c2_sum) = core.credits.credit_summary(c2.models.view_of(), c2.pct, true) else { assert false; return }
+    // Fast 2x on 1M gpt-6.3-astra input = 400 C; at 50% -> full = 800 C!
+    assert_close(c2_sum.used, 400.0, 1e-6)
+    let .Some(c2_full) = c2_sum.full else { assert false; return }
+    assert_close(c2_full, 800.0, 1e-6)
+}
+
+/// Golden parity test for Claude `sample_claude` (drop >= 5% early reset, due reset, delta extrapolation).
+test "golden parity: Claude sample_claude due/drop/moved breaks and delta extrapolation" {
+    let rows: Vec<core.cycles.LiveCycleRow> = []
+    let r1: i64 = 1_797_000_000_000
+    core.cycles.sample_claude(mut rows, core.cycles.CyclePoint { t_ms: r1 - 10_000_000, reset_ms: r1, pct: 10.0, cost_usd: 5.0 })
+    core.cycles.sample_claude(mut rows, core.cycles.CyclePoint { t_ms: r1 - 5_000_000, reset_ms: r1, pct: 30.0, cost_usd: 15.0 })
+    assert rows.len() == 1
+    let .Some(f1) = rows[0].full_usd else { assert false; return }
+    // dp = 20, dc = 10 -> 50.0 USD
+    assert_close(f1, 50.0, 1e-6)
+
+    // Drop >= 5% triggers early reset row!
+    core.cycles.sample_claude(mut rows, core.cycles.CyclePoint { t_ms: r1 - 4_000_000, reset_ms: r1, pct: 2.0, cost_usd: 1.0 })
+    assert rows.len() == 2
+    assert rows[0].kind == "疑似提前重置"
+}

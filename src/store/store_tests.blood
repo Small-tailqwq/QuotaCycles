@@ -1,0 +1,63 @@
+namespace store.tests
+
+test "store: config.json atomic roundtrip, defaults, and sanitization" {
+    provide { std.sys.MemFs } {
+        let path: str = "/appdata/HemoQuota/config.json"
+        // Missing file returns default StrictLocalProxy + Zh.
+        let def: app.state.AppConfig = store.config.load_config(path)
+        assert def.proxy_mode == .StrictLocalProxy
+        assert def.lang == .Zh
+
+        let custom: app.state.AppConfig = app.state.AppConfig {
+            proxy_mode: .AutoDirect,
+            lang: .En,
+            mini_hud_enabled: true,
+            skydive_enabled: false,
+            alert_warn_pct: 75,
+            alert_crit_pct: 92,
+            pro100_baseline_c: 28000.0,
+            codex_enabled: true,
+            claude_enabled: true,
+            antigravity_enabled: true,
+            antigravity_show_third_party: true,
+        }
+        store.config.save_config(path, custom)?
+        let loaded: app.state.AppConfig = store.config.load_config(path)
+        assert loaded == custom
+
+        // Older config.json missing `antigravity_show_third_party` preserves existing fields.
+        let legacy_path: str = "/appdata/HemoQuota/legacy_config.json"
+        let legacy_json: str = r#"{"proxy_mode":"AutoDirect","lang":"En","mini_hud_enabled":true,"skydive_enabled":false,"alert_warn_pct":70,"alert_crit_pct":85,"pro100_baseline_c":28000.0,"codex_enabled":true,"claude_enabled":true,"antigravity_enabled":true}"#
+        std.sys.Fs.write_atomic(legacy_path, std.bytes.of_str(legacy_json).view_of())?
+        let migrated: app.state.AppConfig = store.config.load_config(legacy_path)
+        assert migrated.proxy_mode == .AutoDirect && migrated.lang == .En && migrated.mini_hud_enabled
+        assert !migrated.skydive_enabled && migrated.alert_warn_pct == 70u64 && !migrated.antigravity_show_third_party
+    }
+}
+
+test "store: ledger.bin bind.Pack roundtrip, magic/version checks, and tiny footprint" {
+    provide { std.sys.MemFs } {
+        let path: str = "/appdata/HemoQuota/ledger.bin"
+        let demo: app.state.AppSnapshot = app.state.demo_snapshot(.Zh)
+        let ledger: store.snapshot.PersistedLedger = store.snapshot.PersistedLedger {
+            saved_at_ms: 1_797_835_200_000,
+            last_snapshot: .Some(demo.clone()),
+            ..store.snapshot.PersistedLedger {}
+        }
+
+        assert store.snapshot.save_ledger(path, ledger.clone())? == .Saved
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        assert raw.len() > 5 && raw.len() < 16_384
+        assert raw[0] == 'H' && raw[1] == 'Q' && raw[2] == 'L' && raw[3] == '1' && raw[4] == 4u8
+
+        let reloaded: store.snapshot.PersistedLedger = store.snapshot.load_ledger(path)
+        assert reloaded == ledger
+
+        // Corrupt magic is rejected cleanly and falls back to empty ledger.
+        let bad: Vec<u8> = ['B', 'A', 'D', '!', 1u8]
+        assert store.snapshot.decode_ledger(bad.view_of()).is_none()
+
+        assert store.snapshot.reset_ledger(path)
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}

@@ -1,0 +1,662 @@
+namespace ingest.claude_scanner
+
+/// Claude Code `statusLine` bridge freshness threshold (5 minutes).
+pub const CLAUDE_STATUS_LINE_FRESH_MS: i64 = 300_000
+
+/// Claude Code `statusLine` maximum cache TTL (30 minutes).
+pub const CLAUDE_STATUS_LINE_CACHE_MAX_MS: i64 = 1_800_000
+
+/// Maximum accepted `live-session.json` file size (256 KiB).
+pub const MAX_CLAUDE_STATUS_LINE_BYTES: u64 = 262_144
+
+/// Normalized 5h or 7d rate-limit window from Claude `live-session.json`.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct ClaudeRateWindow {
+    pub used_pct: f64 = 0.0
+    pub resets_at_ms: Option<i64> = .None
+}
+
+/// Normalized model-scoped rate-limit window (e.g. Fable) from Claude `live-session.json`.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeScopedWindow {
+    pub label: str = ""
+    pub used_pct: f64 = 0.0
+    pub resets_at_ms: Option<i64> = .None
+}
+
+/// Normalized snapshot read from `%APPDATA%\WhereMyTokens\live-session.json`.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeStatusLineSnapshot {
+    pub captured_at_ms: i64 = 0
+    pub five_hour: Option<ClaudeRateWindow> = .None
+    pub seven_day: Option<ClaudeRateWindow> = .None
+    pub model_scoped: Vec<ClaudeScopedWindow> = []
+}
+
+/// One extracted assistant usage event from Claude Code local JSONL logs.
+@derive(Eq, Show)
+pub struct ClaudeUsageEvent {
+    pub request_id: str
+    pub timestamp_ms: i64
+    pub model: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_creation_tokens: u64
+    pub cache_read_tokens: u64
+    pub cost_usd: f64
+}
+
+priv fn opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    v ?? ""
+}
+
+priv fn opt_obj(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let ch_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(ch) = ch_opt else { return .None }
+    let k: std.json.Kind = try { ch.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Object { .Some(ch) } else { .None }
+}
+
+priv fn opt_arr(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let ch_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(ch) = ch_opt else { return .None }
+    let k: std.json.Kind = try { ch.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k == .Array { .Some(ch) } else { .None }
+}
+
+priv fn clamp_pct(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
+}
+
+priv fn normalize_reset_ms(val: Option<f64>) -> Option<i64> {
+    let .Some(n) = val else { return .None }
+    if n <= 0.0 { return .None }
+    if n < 1_000_000_000_000.0 {
+        .Some((n * 1000.0).to_i64())
+    } else {
+        .Some(n.to_i64())
+    }
+}
+
+priv fn parse_rate_window(obj: std.json.Cursor, canonical: bool) -> Option<ClaudeRateWindow> {
+    let pct_key: str = if canonical { "usedPct" } else { "used_percentage" }
+    let rst_key: str = if canonical { "resetsAtMs" } else { "resets_at" }
+    let .Some(pct) = opt_f64(obj, pct_key) else { return .None }
+    let resets_at_ms: Option<i64> = match opt_f64(obj, rst_key) {
+        .Some(n) => normalize_reset_ms(.Some(n)),
+        .None => ingest.codex_scanner.parse_rfc3339_ms(opt_str(obj, rst_key)),
+    }
+    .Some(ClaudeRateWindow { used_pct: clamp_pct(pct), resets_at_ms })
+}
+
+/// Normalize a Claude `live-session.json` payload (canonical schema v1 or raw snake_case).
+/// Exact port of `normalizeClaudeStatusLineSnapshot` in `src/shared/claudeStatusLine.ts`.
+priv fn parse_claude_statusline_bytes(
+    bytes: [u8],
+    now_ms: i64,
+    fallback_captured_at_ms: Option<i64>,
+) -> Option<ClaudeStatusLineSnapshot> {
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let k: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Object { return .None }
+
+    let canonical: bool = (opt_i64(root, "schemaVersion") ?? 0) == 1
+    let ts_key: str = if canonical { "capturedAt" } else { "_ts" }
+    let captured_opt: Option<i64> = match opt_f64(root, ts_key) {
+        .Some(n) => .Some(n.to_i64()),
+        .None => fallback_captured_at_ms,
+    }
+    let .Some(captured_at_ms) = captured_opt else { return .None }
+    if captured_at_ms <= 0 || captured_at_ms > now_ms + 60_000 { return .None }
+    if now_ms >= captured_at_ms + CLAUDE_STATUS_LINE_CACHE_MAX_MS { return .None }
+
+    let limits_key: str = if canonical { "rateLimits" } else { "rate_limits" }
+    let .Some(limits) = opt_obj(root, limits_key) else { return .None }
+
+    let fh_key: str = if canonical { "fiveHour" } else { "five_hour" }
+    let sd_key: str = if canonical { "sevenDay" } else { "seven_day" }
+    let ms_key: str = if canonical { "modelScoped" } else { "model_scoped" }
+
+    let five_hour: Option<ClaudeRateWindow> = match opt_obj(limits, fh_key) {
+        .Some(w) => parse_rate_window(w, canonical),
+        .None => .None,
+    }
+    let seven_day: Option<ClaudeRateWindow> = match opt_obj(limits, sd_key) {
+        .Some(w) => parse_rate_window(w, canonical),
+        .None => .None,
+    }
+
+    let model_scoped: Vec<ClaudeScopedWindow> = []
+    if opt_arr(limits, ms_key) is .Some(arr) {
+        let cur: std.json.Cursor = arr
+        while model_scoped.len() < 8 {
+            let elem_opt: Option<std.json.Cursor> = try {
+                cur.next_elem()?
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            let .Some(elem) = elem_opt else { break }
+            let label_key: str = if canonical { "label" } else { "display_name" }
+            let pct_key: str = if canonical { "usedPct" } else { "utilization" }
+            let rst_key: str = if canonical { "resetsAtMs" } else { "resets_at" }
+            let label: str = opt_str(elem, label_key).trim()
+            let .Some(pct) = opt_f64(elem, pct_key) else { continue }
+            if label.is_empty() { continue }
+            let resets_at_ms: Option<i64> = match opt_f64(elem, rst_key) {
+                .Some(n) => normalize_reset_ms(.Some(n)),
+                .None => ingest.codex_scanner.parse_rfc3339_ms(opt_str(elem, rst_key)),
+            }
+            model_scoped.push(ClaudeScopedWindow {
+                label,
+                used_pct: clamp_pct(pct),
+                resets_at_ms,
+            })
+        }
+    }
+
+    if five_hour.is_none() && seven_day.is_none() && model_scoped.is_empty() {
+        return .None
+    }
+
+    .Some(ClaudeStatusLineSnapshot {
+        captured_at_ms,
+        five_hour,
+        seven_day,
+        model_scoped,
+    })
+}
+
+/// Resolve default Claude `statusLine` bridge file path (`%APPDATA%\WhereMyTokens\live-session.json`).
+pub fn default_claude_bridge_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.trim().is_empty() {
+        let p1: str = std.path.join(appdata.trim(), "WhereMyTokens")
+        return std.path.join(p1, "live-session.json")
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(home) && !home.trim().is_empty() {
+        let p1: str = std.path.join(home.trim(), "AppData")
+        let p2: str = std.path.join(p1, "Roaming")
+        let p3: str = std.path.join(p2, "WhereMyTokens")
+        return std.path.join(p3, "live-session.json")
+    }
+    "live-session.json"
+}
+
+/// Read and validate `%APPDATA%\WhereMyTokens\live-session.json` if present and under 256 KiB.
+pub fn read_claude_statusline_file(path: str, now_ms: i64) -> Option<ClaudeStatusLineSnapshot> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if st.kind != .File || st.len == 0 || st.len > MAX_CLAUDE_STATUS_LINE_BYTES {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let mtime_ms: Option<i64> = if st.modified.ns > 0 { .Some(st.modified.ns / 1_000_000) } else { .None }
+    parse_claude_statusline_bytes(bytes.view_of(), now_ms, mtime_ms)
+}
+
+/// Parse one Claude Code local JSONL assistant line via zero-copy `std.json.Cursor`.
+/// Exact port of `extractClaudeUsageLine` in `src/main/jsonlUsageExtractor.ts`.
+priv fn parse_claude_jsonl_line(line: [u8], fallback_ts_ms: i64, observation_id: str) -> Option<ClaudeUsageEvent> {
+    let root: std.json.Cursor = std.json.Cursor.new(line)
+    let k: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Object { return .None }
+    if opt_str(root, "type") != "assistant" { return .None }
+
+    let msg_opt: Option<std.json.Cursor> = opt_obj(root, "message")
+    let usage_opt: Option<std.json.Cursor> = match msg_opt {
+        .Some(msg) => match opt_obj(msg, "usage") {
+            .Some(u) => .Some(u),
+            .None => opt_obj(root, "usage"),
+        },
+        .None => opt_obj(root, "usage"),
+    }
+    let .Some(usage) = usage_opt else { return .None }
+
+    let req_id_msg: str = match msg_opt {
+        .Some(msg) => opt_str(msg, "id").trim(),
+        .None => "",
+    }
+    let request_id: str = if !req_id_msg.is_empty() { req_id_msg } else { observation_id.clone() }
+    if request_id.is_empty() { return .None }
+
+    let msg_model: str = match msg_opt {
+        .Some(msg) => opt_str(msg, "model").trim(),
+        .None => "",
+    }
+    let top_model: str = opt_str(root, "model").trim()
+    let model: str = if !msg_model.is_empty() {
+        msg_model
+    } else if !top_model.is_empty() {
+        top_model
+    } else {
+        "claude"
+    }
+
+    let inp: u64 = opt_u64(usage, "input_tokens") ?? 0
+    let out: u64 = opt_u64(usage, "output_tokens") ?? 0
+    let cw: u64 = opt_u64(usage, "cache_creation_input_tokens") ?? 0
+    let cr: u64 = opt_u64(usage, "cache_read_input_tokens") ?? (opt_u64(usage, "cached_prompt_tokens") ?? 0)
+    if inp + out + cw + cr == 0 { return .None }
+
+    let ts_raw: str = opt_str(root, "timestamp")
+    let timestamp_ms: i64 = ingest.codex_scanner.parse_rfc3339_ms(ts_raw) ?? fallback_ts_ms
+    let cost_usd: f64 = core.credits.estimate_api_cost_usd(model, timestamp_ms, inp, cr, out, cw)
+
+    .Some(ClaudeUsageEvent {
+        request_id,
+        timestamp_ms,
+        model,
+        input_tokens: inp,
+        output_tokens: out,
+        cache_creation_tokens: cw,
+        cache_read_tokens: cr,
+        cost_usd,
+    })
+}
+
+/// Compact deduped Claude request record persisted inside `ClaudeFileCheckpoint` (8-day window only).
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeRequestRecord {
+    pub request_id: str = ""
+    pub timestamp_ms: i64 = 0
+    pub model: str = ""
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+/// O(1) 8 KB anchor checkpoint for one Claude Code project JSONL file.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct ClaudeFileCheckpoint {
+    pub file_path: str = ""
+    pub file_size: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub head_hash_4k: str = ""
+    pub tail_hash_4k: str = ""
+    pub parsed_offset: u64 = 0
+    pub records: Vec<ClaudeRequestRecord> = []
+}
+
+/// Aggregated local model usage row inside a Claude rolling window.
+@derive(Eq, Show, Default)
+pub struct ClaudeLocalModelStats {
+    pub model: str = ""
+    pub total_tokens: u64 = 0
+    pub cost_usd: f64 = 0.0
+    pub request_count: u64 = 0
+}
+
+/// Aggregated rolling local usage stats (5h or 7d) derived from `~/.claude/projects/**/*.jsonl`.
+@derive(Eq, Show, Default)
+pub struct ClaudeLocalWindowStats {
+    pub total_tokens: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
+    pub cache_hit_pct: f64 = 0.0
+    pub cost_usd: f64 = 0.0
+    pub request_count: u64 = 0
+    pub models: Vec<ClaudeLocalModelStats> = []
+}
+
+/// Combined local Claude Code 5h + 7d telemetry summary.
+@derive(Eq, Show, Default)
+pub struct ClaudeLocalSummary {
+    pub cycle_5h_usd: f64 = 0.0
+    pub cycle_7d_usd: f64 = 0.0
+    pub active_5h: ClaudeLocalWindowStats = ClaudeLocalWindowStats {}
+    pub active_7d: ClaudeLocalWindowStats = ClaudeLocalWindowStats {}
+    pub files_total: u64 = 0
+    pub files_cached: u64 = 0
+    pub last_activity_ms: i64 = 0
+}
+
+/// Resolve default Claude Code projects directory (`%CLAUDE_CONFIG_DIR%\projects` or `%USERPROFILE%\.claude\projects`).
+pub fn default_claude_projects_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(d) && !d.trim().is_empty() {
+        return std.path.join(d.trim(), "projects")
+    }
+    let home: str = std.sys.Env.var("USERPROFILE") ?? "."
+    std.path.join(std.path.join(home, ".claude"), "projects")
+}
+
+priv fn walk_claude_dir(dir: str, mut out: Vec<(str, u64, i64)>, min_mtime_ns: i64, depth: u64) needs { std.sys.Fs } {
+    if depth > 6u64 { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let full: str = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            walk_claude_dir(full, mut out, min_mtime_ns, depth + 1u64)
+        } else if e.kind == .File && e.name.ends_with(".jsonl") {
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(st) = st_opt else { continue }
+            // Prune historical files older than 8 days immediately to keep scans ultra-fast.
+            if st.modified.ns > 0i64 && st.modified.ns < min_mtime_ns { continue }
+            out.push((full, st.len, st.modified.ns))
+        }
+    }
+}
+
+priv fn upsert_claude_record(mut recs: Vec<ClaudeRequestRecord>, mut index: Map<str, u64>, move ev: ClaudeUsageEvent, min_ts_ms: i64) {
+    if ev.timestamp_ms < min_ts_ms { return }
+    if index.get_view(ev.request_id) is .Some(i) {
+        if ev.output_tokens >= recs[i].output_tokens {
+            recs[i].model = ev.model
+            recs[i].input_tokens = ev.input_tokens
+            recs[i].output_tokens = ev.output_tokens
+            recs[i].cache_creation_tokens = ev.cache_creation_tokens
+            recs[i].cache_read_tokens = ev.cache_read_tokens
+            recs[i].cost_usd = ev.cost_usd
+        }
+        return
+    }
+    index.insert(ev.request_id.clone(), recs.len())
+    recs.push(ClaudeRequestRecord {
+        request_id: ev.request_id,
+        timestamp_ms: ev.timestamp_ms,
+        model: ev.model,
+        input_tokens: ev.input_tokens,
+        output_tokens: ev.output_tokens,
+        cache_creation_tokens: ev.cache_creation_tokens,
+        cache_read_tokens: ev.cache_read_tokens,
+        cost_usd: ev.cost_usd,
+    })
+}
+
+priv fn scan_claude_file_incremental(
+    file_path: str,
+    file_size: u64,
+    mtime_ns: i64,
+    prev_opt: Option<ClaudeFileCheckpoint>,
+    min_ts_ms: i64,
+    fallback_ts_ms: i64,
+) -> (ClaudeFileCheckpoint, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if prev_opt is .Some(prev) {
+        if prev.file_size == file_size && prev.mtime_ns == mtime_ns && prev.parsed_offset <= file_size {
+            let kept: Vec<ClaudeRequestRecord> = []
+            for r in prev.records {
+                if r.timestamp_ms >= min_ts_ms { kept.push(r.clone()) }
+            }
+            return (ClaudeFileCheckpoint { records: kept, ..prev.clone() }, true)
+        }
+    }
+
+    let fd: std.os.Fd = std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+
+    let start_offset: u64 = 0u64
+    let recs: Vec<ClaudeRequestRecord> = []
+    if prev_opt is .Some(prev) && prev.parsed_offset > 0u64 && prev.parsed_offset <= file_size {
+        let anchors: (str, str) = ingest.checkpoint.compute_anchor_hashes_fd(fd, prev.parsed_offset)?
+        if anchors.0 == prev.head_hash_4k && anchors.1 == prev.tail_hash_4k {
+            start_offset = prev.parsed_offset
+            for r in prev.records {
+                if r.timestamp_ms >= min_ts_ms { recs.push(r.clone()) }
+            }
+        }
+    }
+
+    let index: Map<str, u64> = Map.new()
+    for i in 0..recs.len() { index.insert(recs[i].request_id.clone(), i) }
+    let chunk_sz: u64 = 262_144u64
+    let cursor: u64 = start_offset
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_base_offset: u64 = start_offset
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk_sz)
+
+    while cursor < file_size {
+        chunk.clear()
+        let to_read: u64 = if file_size - cursor < chunk_sz { file_size - cursor } else { chunk_sz }
+        let n: u64 = std.sys.Fs.read_at(fd, cursor, to_read, mut chunk)?
+        if n == 0u64 { break }
+        cursor += n
+        pending.push_bytes(chunk.view_of())
+
+        let buf_view: [u8] = pending.view_of()
+        let split: ingest.zstd_stream.LineSplitResult = ingest.zstd_stream.split_jsonl_ranges(buf_view, false)
+        for r in split.ranges {
+            let line_off: u64 = pending_base_offset + r.1 + 1u64
+            if parse_claude_jsonl_line(buf_view[r.0..r.1], fallback_ts_ms, "claude:$file_path:$line_off") is .Some(ev) {
+                upsert_claude_record(mut recs, mut index, move ev, min_ts_ms)
+            }
+        }
+        if split.consumed_bytes > 0u64 {
+            let rem_len: u64 = buf_view.len - split.consumed_bytes
+            let next_pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem_len)
+            if rem_len > 0u64 {
+                next_pending.push_bytes(buf_view[split.consumed_bytes..buf_view.len])
+            }
+            pending = next_pending
+            pending_base_offset += split.consumed_bytes
+        }
+        if pending.len() > ingest.zstd_stream.MAX_JSONL_LINE_BYTES {
+            pending_base_offset += pending.len()
+            pending.clear()
+        }
+    }
+
+    let final_offset: u64 = pending_base_offset
+    if !pending.is_empty() {
+        let tv: [u8] = pending.view_of()
+        if parse_claude_jsonl_line(tv, fallback_ts_ms, "claude:$file_path:${pending_base_offset + tv.len}") is .Some(ev) {
+            upsert_claude_record(mut recs, mut index, move ev, min_ts_ms)
+            final_offset = pending_base_offset + tv.len
+        }
+    }
+
+    let anchors: (str, str) = ingest.checkpoint.compute_anchor_hashes_fd(fd, final_offset)?
+    (
+        ClaudeFileCheckpoint {
+            file_path: file_path.clone(),
+            file_size,
+            mtime_ns,
+            head_hash_4k: anchors.0,
+            tail_hash_4k: anchors.1,
+            parsed_offset: final_offset,
+            records: recs,
+        },
+        false,
+    )
+}
+
+priv fn add_to_window_stats(mut ws: ClaudeLocalWindowStats, rec: ClaudeRequestRecord) {
+    ws.input_tokens += rec.input_tokens
+    ws.output_tokens += rec.output_tokens
+    ws.cache_read_tokens += rec.cache_read_tokens
+    ws.cache_creation_tokens += rec.cache_creation_tokens
+    ws.total_tokens += rec.input_tokens + rec.output_tokens + rec.cache_read_tokens + rec.cache_creation_tokens
+    ws.cost_usd += rec.cost_usd
+    ws.request_count += 1u64
+    let m_tok: u64 = rec.input_tokens + rec.output_tokens + rec.cache_read_tokens + rec.cache_creation_tokens
+    let matched: bool = for i in 0..ws.models.len() {
+        if ws.models[i].model == rec.model {
+            ws.models[i].total_tokens += m_tok
+            ws.models[i].cost_usd += rec.cost_usd
+            ws.models[i].request_count += 1u64
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched {
+        ws.models.push(ClaudeLocalModelStats {
+            model: rec.model.clone(),
+            total_tokens: m_tok,
+            cost_usd: rec.cost_usd,
+            request_count: 1u64,
+        })
+    }
+}
+
+priv fn finalize_window_stats(mut ws: ClaudeLocalWindowStats) {
+    let prompt_total: u64 = ws.input_tokens + ws.cache_read_tokens + ws.cache_creation_tokens
+    ws.cache_hit_pct = if prompt_total > 0u64 {
+        (ws.cache_read_tokens.to_f64() * 100.0) / prompt_total.to_f64()
+    } else {
+        0.0
+    }
+    ws.models.sort_by { a, b =>
+        if b.cost_usd < a.cost_usd { Ordering.Less }
+        else if b.cost_usd > a.cost_usd { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+/// Incrementally scan recent Claude Code local JSONL files (8-day mtime prune, O(1) 8 KB anchors)
+/// and produce rolling 5h & 7d local token/USD/cache-hit/top-model statistics.
+pub fn scan_claude_local_usage(
+    projects_dir: str,
+    mut prev_cps: Vec<ClaudeFileCheckpoint>,
+    short: core.forecast.Period,
+    week: core.forecast.Period,
+    now_ms: i64,
+) -> (Vec<ClaudeFileCheckpoint>, ClaudeLocalSummary) needs { std.sys.Fs } {
+    let min_ts_ms: i64 = now_ms - 8i64 * core.types.DAY_MS
+    let min_mtime_ns: i64 = min_ts_ms * 1_000_000i64
+    let discovered: Vec<(str, u64, i64)> = []
+    walk_claude_dir(projects_dir, mut discovered, min_mtime_ns, 0u64)
+
+    let prev_idx: Map<str, u64> = Map.new()
+    for i in 0..prev_cps.len() {
+        prev_idx.insert(prev_cps[i].file_path.clone(), i)
+    }
+
+    let next_cps: Vec<ClaudeFileCheckpoint> = Vec.with_capacity(discovered.len())
+    let cached_count: u64 = 0u64
+    for item in discovered {
+        let fp: str = item.0
+        let fsz: u64 = item.1
+        let f_mt: i64 = item.2
+        let prev_opt: Option<ClaudeFileCheckpoint> = match prev_idx.get_view(fp) {
+            .Some(idx) => .Some(prev_cps[idx].clone())
+            .None => .None
+        }
+        let fb_ts: i64 = if f_mt > 0i64 { f_mt / 1_000_000i64 } else { now_ms }
+        let res_opt: Option<(ClaudeFileCheckpoint, bool)> = try {
+            .Some(scan_claude_file_incremental(fp, fsz, f_mt, prev_opt, min_ts_ms, fb_ts)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if res_opt is .Some((cp, skipped)) {
+            if skipped { cached_count += 1u64 }
+            next_cps.push(cp)
+        } else if prev_opt is .Some(prev) {
+            next_cps.push(prev)
+        }
+    }
+
+    let cutoff_5h: i64 = now_ms - core.types.FIVE_HOURS_MS
+    let cutoff_7d: i64 = now_ms - core.types.SEVEN_DAYS_MS
+    let ws_5h: ClaudeLocalWindowStats = ClaudeLocalWindowStats {}
+    let ws_7d: ClaudeLocalWindowStats = ClaudeLocalWindowStats {}
+    let last_ms: i64 = 0i64
+    let seen_req: Map<str, ClaudeRequestRecord> = Map.new()
+
+    for cp in next_cps {
+        for r in cp.records {
+            if r.timestamp_ms > last_ms { last_ms = r.timestamp_ms }
+            let replace: bool = match seen_req.get_view(r.request_id) {
+                .Some(existing) => r.output_tokens >= existing.output_tokens
+                .None => true
+            }
+            if replace {
+                seen_req.insert(r.request_id.clone(), r.clone())
+            }
+        }
+    }
+
+    let cost5: f64 = 0.0
+    let cost7: f64 = 0.0
+    let dedup_keys: [str] = seen_req.keys_view()
+    for k in dedup_keys {
+        if seen_req.get_view(k) is .Some(r) {
+            if r.timestamp_ms > now_ms { continue }
+            if short.contains(r.timestamp_ms) { cost5 += r.cost_usd }
+            if week.contains(r.timestamp_ms) { cost7 += r.cost_usd }
+            if r.timestamp_ms >= cutoff_7d {
+                add_to_window_stats(mut ws_7d, r)
+                if r.timestamp_ms >= cutoff_5h {
+                    add_to_window_stats(mut ws_5h, r)
+                }
+            }
+        }
+    }
+    finalize_window_stats(mut ws_5h)
+    finalize_window_stats(mut ws_7d)
+
+    let summary = ClaudeLocalSummary {
+        cycle_5h_usd: cost5,
+        cycle_7d_usd: cost7,
+        active_5h: ws_5h,
+        active_7d: ws_7d,
+        files_total: next_cps.len(),
+        files_cached: cached_count,
+        last_activity_ms: last_ms,
+    }
+    (next_cps, summary)
+}
+
+test "ingest: Claude statusLine bridge v1 & snake_case plus JSONL usage line parsing" {
+    let now_ms: i64 = 1_797_800_000_000
+    let bridge_raw: str = "{\"schemaVersion\":1,\"capturedAt\":1797799900000,\"rateLimits\":{\"fiveHour\":{\"usedPct\":42.5,\"resetsAtMs\":1797810000000},\"sevenDay\":{\"usedPct\":68.0,\"resetsAtMs\":1798200000000},\"modelScoped\":[{\"label\":\"Fable\",\"usedPct\":19.0,\"resetsAtMs\":1798200000000}]}}"
+    let parsed_opt: Option<ClaudeStatusLineSnapshot> = parse_claude_statusline_bytes(
+        std.bytes.of_str(bridge_raw).view_of(),
+        now_ms,
+        .None,
+    )
+    let .Some(snap) = parsed_opt else { assert false; return }
+    assert snap.five_hour is .Some(fh) && fh.used_pct == 42.5
+    assert snap.seven_day is .Some(sd) && sd.used_pct == 68.0
+    assert snap.model_scoped.len() == 1 && snap.model_scoped[0].label == "Fable"
+
+    let claude_line: str = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-20T12:00:00Z\",\"message\":{\"id\":\"msg_01\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":500,\"cache_creation_input_tokens\":2000,\"cache_read_input_tokens\":50000}}}"
+    let ev_opt: Option<ClaudeUsageEvent> = parse_claude_jsonl_line(
+        std.bytes.of_str(claude_line).view_of(),
+        now_ms,
+        "",
+    )
+    let .Some(ev) = ev_opt else { assert false; return }
+    assert ev.request_id == "msg_01"
+    assert ev.input_tokens == 1000
+    assert ev.output_tokens == 500
+    assert ev.cache_creation_tokens == 2000
+    assert ev.cache_read_tokens == 50000
+    assert ev.cost_usd > 0.0
+}
+
+test "Claude: indexed updates keep highest output per request" {
+    let recs: Vec<ClaudeRequestRecord> = []
+    let index: Map<str, u64> = Map.new()
+    for count in [1u64, 8u64, 2u64] {
+        let ev = ClaudeUsageEvent {
+            request_id: "same", timestamp_ms: 50, model: "claude", input_tokens: 10,
+            output_tokens: count, cache_creation_tokens: 0, cache_read_tokens: 0, cost_usd: count.to_f64(),
+        }
+        upsert_claude_record(mut recs, mut index, move ev, 20)
+    }
+    assert recs.len() == 1 && recs[0].output_tokens == 8 && recs[0].cost_usd == 8.0
+}

@@ -1,0 +1,545 @@
+/// Claude Code quota client: priority 1 local `live-session.json` bridge (<5m fresh),
+/// priority 2 read-only OAuth `/api/oauth/usage` with pause-on-auth-failure until credential hash changes.
+namespace hemoquota.net
+
+pub const CLAUDE_BRIDGE_MAX_AGE_MS: i64 = 300_000i64
+
+@derive(Copy, Eq)
+pub enum ClaudeApiStatusCode {
+    OkBridge
+    OkOauth
+    NoCredentials
+    CredentialsExpired
+    ProxyRequired
+    Timeout
+    Network
+    Unauthorized
+    Forbidden
+    RateLimited
+    SchemaChanged
+    HttpError
+}
+
+@derive(Eq)
+pub struct ClaudeQuotaWindow {
+    pub label: str
+    pub is_model_scoped: bool
+    pub used_pct: f64
+    pub resets_at_ms: Option<i64>
+}
+
+@derive(Copy, Eq)
+pub struct ClaudeExtraUsage {
+    pub is_enabled: bool
+    pub monthly_limit: f64
+    pub used_credits: f64
+    pub utilization: f64
+}
+
+@derive(Eq)
+pub struct ClaudeUsagePayload {
+    pub five_hour: Option<ClaudeQuotaWindow>
+    pub seven_day: Option<ClaudeQuotaWindow>
+    pub model_scoped: Vec<ClaudeQuotaWindow>
+    pub plan_name: str
+    pub extra_usage: Option<ClaudeExtraUsage>
+    pub captured_at_ms: i64
+    pub from_bridge: bool
+}
+
+@derive(Eq)
+pub struct ClaudeUsageResult {
+    pub usage: Option<ClaudeUsagePayload>
+    pub status: ClaudeApiStatusCode
+    pub http_status: u32
+    pub retry_after_ms: i64
+    pub credential_marker: Option<str>
+    pub detail: str
+}
+
+pub fn format_claude_headers(access_token: str) -> str {
+    let out: str = "Authorization: Bearer "
+    out.push(access_token)
+    out.push("\r\nAccept: application/json\r\nanthropic-beta: oauth-2025-04-20\r\nanthropic-version: 2023-06-01\r\nUser-Agent: HemoQuota/1.0\r\n")
+    out
+}
+
+priv fn parse_digits(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() { return .None }
+    let v: i64 = 0i64
+    for i in 0u64..count {
+        let b = s.byte(start + i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10i64 + (b - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Parse RFC 3339 / ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM|-HH:MM]`) to epoch ms.
+pub fn parse_iso8601_utc_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() < 19u64 { return .None }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' { return .None }
+    let sep = s.byte(10u64)
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    if s.byte(13u64) != ':' || s.byte(16u64) != ':' { return .None }
+
+    let .Some(yr) = parse_digits(s, 0u64, 4u64) else { return .None }
+    let .Some(mo) = parse_digits(s, 5u64, 2u64) else { return .None }
+    let .Some(dy) = parse_digits(s, 8u64, 2u64) else { return .None }
+    let .Some(hr) = parse_digits(s, 11u64, 2u64) else { return .None }
+    let .Some(mn) = parse_digits(s, 14u64, 2u64) else { return .None }
+    let .Some(sc) = parse_digits(s, 17u64, 2u64) else { return .None }
+
+    if mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > 31i64 { return .None }
+    if hr > 23i64 || mn > 59i64 || sc > 60i64 { return .None }
+
+    let pos: u64 = 19u64
+    let ms_part: i64 = 0i64
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1u64
+        let mult: i64 = 100i64
+        let digits: u64 = 0u64
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b < '0' || b > '9' { break }
+            if mult >= 1i64 {
+                ms_part += (b - '0').to_i64() * mult
+                mult = mult / 10i64
+            }
+            pos += 1u64
+            digits += 1u64
+        }
+        if digits == 0u64 { return .None }
+    }
+
+    let tz_offset_sec: i64 = 0i64
+    if pos < s.len() {
+        let tz = s.byte(pos)
+        if tz == 'Z' || tz == 'z' {
+            pos += 1u64
+        } else if tz == '+' || tz == '-' {
+            let sign: i64 = if tz == '+' { 1i64 } else { -1i64 }
+            let .Some(oh) = parse_digits(s, pos + 1u64, 2u64) else { return .None }
+            let om_start = if pos + 3u64 < s.len() && s.byte(pos + 3u64) == ':' { pos + 4u64 } else { pos + 3u64 }
+            let .Some(om) = parse_digits(s, om_start, 2u64) else { return .None }
+            if oh > 23i64 || om > 59i64 { return .None }
+            tz_offset_sec = sign * (oh * 3600i64 + om * 60i64)
+            pos = om_start + 2u64
+        } else {
+            return .None
+        }
+    }
+    if pos != s.len() { return .None }
+
+    let days = days_from_civil(yr, mo, dy)
+    let total_sec = days * 86400i64 + hr * 3600i64 + mn * 60i64 + sc - tz_offset_sec
+    .Some(total_sec * 1000i64 + ms_part)
+}
+
+priv fn claude_clamp_pct(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }
+}
+
+priv fn claude_cur_num(c: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        if c.opt_field(key)? is .Some(f) {
+            if f.kind()? is .Number {
+                return .Some(f.as_f64()?)
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_reset_field(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        if c.opt_field(key)? is .Some(f) {
+            match f.kind()? {
+                .Number => {
+                    let v = f.as_f64()?
+                    if v > 0.0 {
+                        return .Some(if v < 1_000_000_000_000.0 { (v * 1000.0).to_i64() } else { v.to_i64() })
+                    }
+                }
+                .Str => {
+                    return parse_iso8601_utc_ms(f.as_str()?)
+                }
+                _ => ()
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_claude_oauth_window(c: std.json.Cursor, label: str) -> Option<ClaudeQuotaWindow> {
+    try {
+        if !(c.kind()? is .Object) { return .None }
+        let .Some(util) = claude_cur_num(c, "utilization") else { return .None }
+        let reset_ms = parse_reset_field(c, "resets_at")
+        .Some(ClaudeQuotaWindow {
+            label: label.clone(),
+            is_model_scoped: false,
+            used_pct: claude_clamp_pct(util),
+            resets_at_ms: reset_ms,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_claude_extra(c: std.json.Cursor) -> Option<ClaudeExtraUsage> {
+    try {
+        if !(c.kind()? is .Object) { return .None }
+        let enabled = (c.opt_bool("is_enabled")? ?? false) || (c.opt_bool("isEnabled")? ?? false)
+        let lim = claude_cur_num(c, "monthly_limit") ?? (claude_cur_num(c, "monthlyLimit") ?? 0.0)
+        let used = claude_cur_num(c, "used_credits") ?? (claude_cur_num(c, "usedCredits") ?? 0.0)
+        let util = claude_cur_num(c, "utilization") ?? 0.0
+        .Some(ClaudeExtraUsage {
+            is_enabled: enabled,
+            monthly_limit: if lim < 0.0 { 0.0 } else { lim },
+            used_credits: if used < 0.0 { 0.0 } else { used },
+            utilization: claude_clamp_pct(util),
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn parse_claude_oauth_usage_json(body: str, plan_name: str, now_ms: i64) -> Option<ClaudeUsagePayload> {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        if !(root.kind()? is .Object) { return .None }
+        let five_hour: Option<ClaudeQuotaWindow> = match root.opt_field("five_hour")? {
+            .Some(f) => parse_claude_oauth_window(f, "5h")
+            .None => .None
+        }
+        let seven_day: Option<ClaudeQuotaWindow> = match root.opt_field("seven_day")? {
+            .Some(f) => parse_claude_oauth_window(f, "7d")
+            .None => .None
+        }
+        let scoped: Vec<ClaudeQuotaWindow> = []
+        if root.opt_field("limits")? is .Some(arr) {
+            if arr.kind()? is .Array {
+                let it = arr
+                while it.next_elem()? is .Some(item) {
+                    if scoped.len() >= 8u64 { break }
+                    if !(item.kind()? is .Object) { continue }
+                    let kind_s = item.opt_str("kind")? ?? ""
+                    let grp_s = item.opt_str("group")? ?? ""
+                    if kind_s != "weekly_scoped" || grp_s != "weekly" { continue }
+                    let label = match item.opt_field("scope")? {
+                        .Some(sc) => match sc.opt_field("model")? {
+                            .Some(m) => (m.opt_str("display_name")? ?? "").trim()
+                            .None => ""
+                        }
+                        .None => ""
+                    }
+                    if label.is_empty() { continue }
+                    let .Some(pct) = claude_cur_num(item, "percent") else { continue }
+                    let reset_ms = parse_reset_field(item, "resets_at")
+                    scoped.push(ClaudeQuotaWindow {
+                        label,
+                        is_model_scoped: true,
+                        used_pct: claude_clamp_pct(pct),
+                        resets_at_ms: reset_ms,
+                    })
+                }
+            }
+        }
+        if five_hour is .None && seven_day is .None && scoped.is_empty() {
+            return .None
+        }
+        let extra: Option<ClaudeExtraUsage> = match root.opt_field("extra_usage")? {
+            .Some(ef) => parse_claude_extra(ef)
+            .None => .None
+        }
+        .Some(ClaudeUsagePayload {
+            five_hour,
+            seven_day,
+            model_scoped: scoped,
+            plan_name: plan_name.clone(),
+            extra_usage: extra,
+            captured_at_ms: now_ms,
+            from_bridge: false,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Priority 1: parse `%APPDATA%\WhereMyTokens\live-session.json` if fresh (< 5 min old).
+pub fn parse_claude_live_session_json(raw: str, now_ms: i64) -> Option<ClaudeUsagePayload> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        if !(root.kind()? is .Object) { return .None }
+        let captured_ms: i64 = if claude_cur_num(root, "capturedAt") is .Some(v) {
+            v.to_i64()
+        } else if claude_cur_num(root, "timestamp") is .Some(v) {
+            if v < 1_000_000_000_000.0 { (v * 1000.0).to_i64() } else { v.to_i64() }
+        } else {
+            return .None
+        }
+        if captured_ms <= 0i64 || (now_ms - captured_ms) > CLAUDE_BRIDGE_MAX_AGE_MS || (captured_ms - now_ms) > 60_000i64 {
+            return .None
+        }
+        let rl: std.json.Cursor = match root.opt_field("rateLimits")? {
+            .Some(v) => v
+            .None => root.opt_field("rate_limits")? ?? root
+        }
+        let five_field: Option<std.json.Cursor> = match rl.opt_field("fiveHour")? {
+            .Some(v) => .Some(v)
+            .None => rl.opt_field("five_hour")?
+        }
+        let five_hour: Option<ClaudeQuotaWindow> = match five_field {
+            .Some(w) => {
+                let pct_opt: Option<f64> = match claude_cur_num(w, "usedPct") {
+                    .Some(v) => .Some(v)
+                    .None => match claude_cur_num(w, "used_percentage") {
+                        .Some(v) => .Some(v)
+                        .None => claude_cur_num(w, "utilization")
+                    }
+                }
+                let rst_opt: Option<i64> = match parse_reset_field(w, "resetsAtMs") {
+                    .Some(v) => .Some(v)
+                    .None => parse_reset_field(w, "resets_at")
+                }
+                match pct_opt {
+                    .Some(p) => .Some(ClaudeQuotaWindow {
+                        label: "5h",
+                        is_model_scoped: false,
+                        used_pct: claude_clamp_pct(p),
+                        resets_at_ms: rst_opt,
+                    })
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+        let seven_field: Option<std.json.Cursor> = match rl.opt_field("sevenDay")? {
+            .Some(v) => .Some(v)
+            .None => rl.opt_field("seven_day")?
+        }
+        let seven_day: Option<ClaudeQuotaWindow> = match seven_field {
+            .Some(w) => {
+                let pct_opt: Option<f64> = match claude_cur_num(w, "usedPct") {
+                    .Some(v) => .Some(v)
+                    .None => match claude_cur_num(w, "used_percentage") {
+                        .Some(v) => .Some(v)
+                        .None => claude_cur_num(w, "utilization")
+                    }
+                }
+                let rst_opt: Option<i64> = match parse_reset_field(w, "resetsAtMs") {
+                    .Some(v) => .Some(v)
+                    .None => parse_reset_field(w, "resets_at")
+                }
+                match pct_opt {
+                    .Some(p) => .Some(ClaudeQuotaWindow {
+                        label: "7d",
+                        is_model_scoped: false,
+                        used_pct: claude_clamp_pct(p),
+                        resets_at_ms: rst_opt,
+                    })
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+        if five_hour is .None && seven_day is .None { return .None }
+        let plan = root.opt_str("planName")? ?? (root.opt_str("plan")? ?? "")
+        .Some(ClaudeUsagePayload {
+            five_hour,
+            seven_day,
+            model_scoped: [],
+            plan_name: plan,
+            extra_usage: .None,
+            captured_at_ms: captured_ms,
+            from_bridge: true,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn read_claude_live_session_file() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = claude_live_session_path()
+    try {
+        if std.sys.Fs.stat(path)?.len > 1_048_576 { return .None }
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn fetch_claude_usage(
+    creds_opt: Option<ClaudeCredentials>,
+    bridge_json_opt: Option<str>,
+    paused_marker: Option<str>,
+    proxy_mode: u32,
+    now_ms: i64,
+) -> ClaudeUsageResult needs { hemoquota.ffi.HttpClient } {
+    // Priority 1: fresh local live-session.json bridge (< 5 min) — zero network!
+    if bridge_json_opt is .Some(bridge_raw) {
+        if parse_claude_live_session_json(bridge_raw, now_ms) is .Some(payload) {
+            return ClaudeUsageResult {
+                usage: .Some(payload),
+                status: .OkBridge,
+                http_status: 0u32,
+                retry_after_ms: 0i64,
+                credential_marker: .None,
+                detail: "Local live-session bridge",
+            }
+        }
+    }
+
+    // Priority 2: read-only OAuth `/api/oauth/usage`
+    let .Some(creds) = creds_opt else {
+        return ClaudeUsageResult {
+            usage: .None,
+            status: .NoCredentials,
+            http_status: 0u32,
+            retry_after_ms: 0i64,
+            credential_marker: .None,
+            detail: "Claude Code credentials not found.",
+        }
+    }
+
+    if creds.expires_at_ms is .Some(exp) {
+        if exp <= now_ms {
+            return ClaudeUsageResult {
+                usage: .None,
+                status: .CredentialsExpired,
+                http_status: 0u32,
+                retry_after_ms: 0i64,
+                credential_marker: .Some(creds.marker.clone()),
+                detail: "Claude Code access token expired; paused until re-login.",
+            }
+        }
+    }
+
+    // Pause on prior expired/401/403 until credential marker hash changes.
+    if paused_marker is .Some(pm) {
+        if pm == creds.marker {
+            return ClaudeUsageResult {
+                usage: .None,
+                status: .Unauthorized,
+                http_status: 401u32,
+                retry_after_ms: 0i64,
+                credential_marker: .Some(creds.marker.clone()),
+                detail: "Claude OAuth paused until credentials change.",
+            }
+        }
+    }
+
+    let headers = format_claude_headers(creds.access_token)
+    let resp = try {
+        hemoquota.ffi.HttpClient.get(
+            CLAUDE_USAGE_URL,
+            headers,
+            proxy_mode,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_TIMEOUT_MS,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_MAX_BYTES,
+        )?
+    } catch {
+        e => {
+            let (st, msg) = match e {
+                .ProxyRequired => (ClaudeApiStatusCode.ProxyRequired, "System local proxy unavailable; Claude requests paused.")
+                .Timeout => (ClaudeApiStatusCode.Timeout, "Claude OAuth usage request timed out.")
+                .TooLarge => (ClaudeApiStatusCode.HttpError, "Claude OAuth response exceeded 128 KB limit.")
+                .RedirectBlocked => (ClaudeApiStatusCode.HttpError, "Claude OAuth redirect blocked.")
+                _ => (ClaudeApiStatusCode.Network, "Claude OAuth network error.")
+            }
+            return ClaudeUsageResult {
+                usage: .None,
+                status: st,
+                http_status: 0u32,
+                retry_after_ms: 0i64,
+                credential_marker: .Some(creds.marker.clone()),
+                detail: msg,
+            }
+        }
+    }
+
+    if resp.status == 401u32 {
+        return ClaudeUsageResult {
+            usage: .None, status: .Unauthorized, http_status: 401u32, retry_after_ms: 0i64,
+            credential_marker: .Some(creds.marker.clone()),
+            detail: "Claude OAuth token rejected (HTTP 401).",
+        }
+    }
+    if resp.status == 403u32 {
+        return ClaudeUsageResult {
+            usage: .None, status: .Forbidden, http_status: 403u32, retry_after_ms: 0i64,
+            credential_marker: .Some(creds.marker.clone()),
+            detail: "Claude OAuth access denied (HTTP 403).",
+        }
+    }
+    if resp.status == 429u32 {
+        let ra_ms: i64 = resp.retry_after_sec.to_i64() * 1000i64
+        return ClaudeUsageResult {
+            usage: .None, status: .RateLimited, http_status: 429u32, retry_after_ms: ra_ms,
+            credential_marker: .Some(creds.marker.clone()),
+            detail: "Claude OAuth rate limited (HTTP 429).",
+        }
+    }
+    if resp.status < 200u32 || resp.status >= 300u32 {
+        return ClaudeUsageResult {
+            usage: .None, status: .HttpError, http_status: resp.status, retry_after_ms: 0i64,
+            credential_marker: .Some(creds.marker.clone()),
+            detail: "Claude OAuth returned HTTP ${resp.status}.",
+        }
+    }
+
+    match parse_claude_oauth_usage_json(resp.body, creds.plan_name, now_ms) {
+        .Some(payload) => ClaudeUsageResult {
+            usage: .Some(payload),
+            status: .OkOauth,
+            http_status: resp.status,
+            retry_after_ms: 0i64,
+            credential_marker: .Some(creds.marker.clone()),
+            detail: "",
+        }
+        .None => ClaudeUsageResult {
+            usage: .None,
+            status: .SchemaChanged,
+            http_status: resp.status,
+            retry_after_ms: 0i64,
+            credential_marker: .Some(creds.marker.clone()),
+            detail: "Claude OAuth JSON schema unrecognized.",
+        }
+    }
+}
+
+/// Only a parsed local observation can bypass the OAuth scheduler.
+pub fn has_fresh_bridge(raw: Option<str>, now_ms: i64) -> bool {
+    raw is .Some(body) && parse_claude_live_session_json(body, now_ms).is_some()
+}
+
+test "expired and malformed bridge data cannot override rate limits" {
+    let now: i64 = 1_798_099_100_000
+    let schedule = ClaudePollSchedule {}
+    schedule.record_result(now, .RateLimited, 2_400_000, .Some("a"))
+    let bridge = r#"{"capturedAt":1798099100000,"rateLimits":{"fiveHour":{"usedPct":33}}}"#
+    assert has_fresh_bridge(.Some(bridge.clone()), now)
+    assert !has_fresh_bridge(.Some(bridge), now + 301_000)
+    assert !has_fresh_bridge(.Some("{"), now)
+    assert !schedule.can_poll(now + 301_000, .Some("a"))
+}
