@@ -364,8 +364,32 @@ pub fn cluster_weeks(samples_in: [LimitSample], active_reset: Option<i64>) -> Ve
     result
 }
 
+/// Early resets are inferred from the next weekly deadline. An old session can
+/// report its final percentage just after that inferred cut. Never move the
+/// accounting boundary or accept a new percentage after the next zero sample.
+priv fn confirmed_early_close(old: ResetCluster, next: ResetCluster, cut: i64, last: LimitSample) -> bool {
+    let grace: i64 = 60_000
+    if next.group.is_empty() || last.last_ms - cut > grace { return false }
+    let first = 0u64
+    for i in 1..next.group.len() {
+        if next.group[i].first_ms < next.group[first].first_ms { first = i }
+    }
+    let zero_at = next.group[first].first_ms
+    if next.group[first].first_pct != 0.0 || zero_at < cut || zero_at - cut > RESET_DRIFT_MS {
+        return false
+    }
+    if last.last_ms < zero_at { return true }
+    // Overlapping sessions need independent confirmation on the old side.
+    for sample in old.group {
+        if sample.last_ms >= cut - grace && sample.last_ms < cut && sample.pct == last.pct {
+            return true
+        }
+    }
+    false
+}
+
 /// Replay weekly Codex cycles from historical per-session limit samples & 1-second usage buckets.
-/// Exact port of `replayWeeks` in `src/main/providers/codex/cycleHistory.ts`.
+/// Preserve half-open usage windows while checking late observations separately.
 pub fn replay_weeks(
     previous: [core.types.CycleReport],
     histories: [CodexHistory],
@@ -457,10 +481,13 @@ pub fn replay_weeks(
         } else {
             false
         }
+        let late = last_s.last_ms >= end_ms
+        let confirmed = late && end_ms < reset_ms && idx + 1 < weeks.len()
+            && confirmed_early_close(weeks[idx], weeks[idx + 1], end_ms, last_s)
         let partial: bool = dropped
             || first_s.first_pct > 0.0
             || first_s.first_ms < start_ms
-            || last_s.last_ms >= end_ms
+            || (late && !confirmed)
             || first_s.first_ms > start_ms + core.types.DAY_MS
 
         let plan: str = if !last_s.plan.is_empty() { last_s.plan.clone() } else { first_s.plan.clone() }

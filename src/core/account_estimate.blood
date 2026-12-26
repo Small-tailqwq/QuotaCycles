@@ -123,6 +123,8 @@ priv fn history_window(samples: [LearnedSample], at_ms: i64) -> Vec<LearnedSampl
 /// One week observation returned by `estimate_plan`.
 @derive(Eq, Show)
 pub struct EstimatedWeek {
+    pub used_usd: f64 = 0.0
+    pub full_usd: Option<f64> = .None
     pub start_ms: i64
     pub end_ms: i64
     pub pct: f64
@@ -262,7 +264,11 @@ pub fn estimate_plan(
 
         if r.end_ms < now_ms - HORIZON_MS { continue }
 
+        let usd = 0.0
+        for m in r.models { usd += m.cost_usd }
         weeks_chrono.push(EstimatedWeek {
+            used_usd: usd,
+            full_usd: if comparable && net_pct >= 5.0 && usd > 0.0 { .Some(usd * 100.0 / net_pct) } else { .None },
             start_ms: r.start_ms,
             end_ms: r.end_ms,
             pct: r.pct,

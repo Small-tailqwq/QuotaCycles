@@ -244,3 +244,49 @@ test "long history still shows six rows and scroll thumb expires once" {
     update_ui_state(mut s, .HideScroll(next), mut cmds)
     assert s.scroll_until == 0
 }
+
+test "Codex weekly calibration uses only matching history without affecting measured data" {
+    let snap = app.state.demo_snapshot(.Zh)
+    snap.is_demo = false
+    snap.codex_7d.used_c = 797.0
+    snap.codex_7d.cost_usd = 31.90
+    snap.codex_7d.net_pct = 3.0
+    snap.codex_7d.used_pct = 3.0
+    snap.codex_7d.est_full_c = .None
+    snap.codex_7d.remaining_c = .None
+    snap.codex_estimate.valid_cycle_count = 4
+    snap.codex_estimate.mean_c = .Some(27997.708)
+    let last = snap.codex_estimate.points.len() - 1
+    snap.codex_estimate.points[last].exclude_reason = "消耗不足"
+    snap.codex_estimate.points[last].estimate_c = .None
+    snap.codex_estimates = [snap.codex_estimate.clone()]
+    let s = UiState.from_snapshot(move snap, false)
+    let c = codex_amounts(s, s.snap.codex_7d, true)
+    assert c.reference == .Some(0u64)
+    assert fmt_cpoints_full(c.full ?? 0.0) == "27,998 C"
+    assert fmt_cpoints_full(c.left ?? 0.0) == "27,201 C"
+    assert codex_amounts(s, s.snap.codex_7d, false).full.is_none()
+    let scene = ui.Scene.open<UiMsg>(512, 540.0, 960.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+    let button = ui.key("root").child("header").child("toolbar").child("btn_usd")
+    s.api.groups.push(app.state.ApiHistory { mean: .Some(1255.18), ..app.state.ApiHistory {} })
+    scene.input_with(mut s, .Activate { id: button }, draw_dashboard_window, on_scene)
+    assert s.usd
+    let usd = codex_amounts(s, s.snap.codex_7d, true)
+    assert usd.full == .Some(1255.18) && fmt_usd(usd.left ?? 0.0) == "$1223.28"
+    assert s.snap.codex_7d.est_full_c.is_none() && s.snap.codex_estimates[0].points[last].estimate_c.is_none()
+    s.usd = false
+    s.snap.codex_accounts[0].is_current = false
+    assert codex_amounts(s, s.snap.codex_7d, true).full.is_none()
+    s.snap.codex_accounts[0].is_current = true
+    s.snap.codex_accounts[0].primary_model = "other"
+    assert codex_amounts(s, s.snap.codex_7d, true).full.is_none()
+    s.snap.codex_accounts[0].primary_model = s.snap.codex_estimates[0].primary_model.clone()
+    s.snap.codex_7d.net_pct = 5.0
+    s.snap.codex_7d.est_full_c = .Some(15940.0)
+    let current = codex_amounts(s, s.snap.codex_7d, true)
+    assert current.full == .Some(15940.0) && current.reference.is_none()
+    s.usd = true
+    assert std.f64.round(codex_amounts(s, s.snap.codex_7d, true).full ?? 0.0) == 638.0
+}

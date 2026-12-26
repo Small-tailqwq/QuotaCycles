@@ -1,0 +1,64 @@
+namespace hemoquota.ui
+
+@derive(Copy, Default)
+pub struct CodexAmounts {
+    pub used: f64 = 0.0
+    pub full: Option<f64> = .None
+    pub left: Option<f64> = .None
+    pub reference: Option<u64> = .None
+}
+
+/// The selected history tab may refer to another account, plan or model.
+/// Match the current weekly observation, never the selected tab.
+priv fn history_group(s: UiState) -> Option<u64> {
+    let win = s.snap.codex_7d
+    if !win.active || win.remaining_ms <= 0 || win.blocked || win.net_pct < 0.0 || win.net_pct >= 5.0 { return .None }
+    for i in 0..s.snap.codex_estimates.len() {
+        if i >= s.snap.codex_accounts.len() { break }
+        let acct = s.snap.codex_accounts[i]
+        let est = s.snap.codex_estimates[i]
+        if !acct.is_current || acct.account_label != est.account_label || acct.plan_key != est.plan_key ||
+            est.plan_key != s.snap.codex_plan_key || acct.primary_model != est.primary_model ||
+            est.primary_model == "mixed" || est.primary_model == "unpriced" || est.valid_cycle_count < 2 { continue }
+        for pt in est.points {
+            if pt.is_active && core.types.abs_diff_i64(pt.end_ms, win.resets_at_ms) <= core.cycles.RESET_DRIFT_MS &&
+                (pt.exclude_reason.is_empty() || pt.exclude_reason == "消耗不足" || pt.exclude_reason == "进行中") {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub fn codex_amounts(s: UiState, win: app.state.CodexWindowView, weekly: bool) -> CodexAmounts {
+    let a = CodexAmounts { used: if s.usd { win.cost_usd } else { win.used_c }, ..CodexAmounts {} }
+    if !s.usd {
+        a.full = win.est_full_c
+        a.left = win.remaining_c
+    } else if win.active && win.net_pct >= 5.0 && win.net_pct <= 100.0 && a.used > 0.0 {
+        a.full = .Some(a.used * 100.0 / win.net_pct)
+    }
+    if weekly && a.full.is_none() && history_group(s) is .Some(idx) {
+        let avg: Option<f64> = if !s.usd { s.snap.codex_estimates[idx].mean_c }
+            else if idx < s.api.groups.len() { s.api.groups[idx].mean }
+            else { .None }
+        if avg is .Some(x) && std.f64.is_finite(x) && x > a.used {
+            a.full = .Some(x)
+            a.reference = .Some(idx)
+        }
+    }
+    if a.full is .Some(x) { a.left = .Some(std.num.max<f64>(0.0, x - a.used)) }
+    a
+}
+
+pub fn codex_amount(x: f64, usd: bool) -> str {
+    if usd { fmt_usd_compact(x) } else { fmt_cpoints_compact(x) }
+}
+
+pub fn codex_total(x: f64, usd: bool) -> str {
+    if usd { fmt_usd(x) } else { fmt_cpoints_full(x) }
+}
+
+pub fn codex_short(x: f64, usd: bool) -> str {
+    if usd { fmt_usd_compact(x) } else { "${fmt_cpoints_compact(x)} C" }
+}

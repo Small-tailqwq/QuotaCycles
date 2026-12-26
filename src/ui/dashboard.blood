@@ -96,6 +96,8 @@ priv fn draw_header(s: UiState, mut v: ui.View<UiMsg>) {
                 t(lang, "悬浮条", "Mini HUD")
             }
             v.button_styled("btn_hud", hud_lbl, btn_hud, .ToggleHud)
+            let unit_st = v.style(style_ghost_btn(s.usd))
+            v.button_styled("btn_usd", t(lang, "API 等价美元", "API USD"), unit_st, .ToggleUsd)
             v.button_styled("btn_lang", t(lang, "EN", "中文"), btn_lang, .ToggleLang)
             v.space()
             let cfg_lbl = if s.page is .Settings {
@@ -152,32 +154,36 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
     let pcol = pace_color(win.net_pct, win.elapsed_pct)
     let pace_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(pcol) })
 
-    let approx_mark = if win.approximate { "~" } else { "" }
-    let rem_c_str = match win.remaining_c {
-        .Some(rc) => "${approx_mark}${fmt_cpoints_compact(rc)} C"
+    let amounts = codex_amounts(s, win, true)
+    let history = amounts.reference.is_some()
+    let approx_mark = if history || win.approximate { "≈" } else { "" }
+    let rem_c_str = match amounts.left {
+        .Some(rc) => "${approx_mark}${codex_total(rc, s.usd)}"
         .None => t(lang, "校准中", "Learning")
     }
-    let full_c_str = match win.est_full_c {
-        .Some(fc) => "${fmt_cpoints_compact(fc)} C"
-        .None => "--"
+    let full_c_str = match amounts.full {
+        .Some(fc) => codex_total(fc, s.usd)
+        .None => t(lang, "样本不足", "No data")
     }
-    let cache_line = match win.cache_share_pct {
-        .Some(cs) => "${fmt_cpoints_compact(win.cache_c)} C · ${fmt_pct_1dp(cs)}"
-        .None => "${fmt_cpoints_compact(win.cache_c)} C"
+    let used_str = if s.usd { fmt_usd(amounts.used) } else { fmt_cpoints_compact(amounts.used) }
+    let cache_line = if s.usd { fmt_usd(s.api.saved) } else {
+        match win.cache_share_pct {
+            .Some(cs) => "${fmt_cpoints_compact(win.cache_c)} C · ${fmt_pct_1dp(cs)}"
+            .None => "${fmt_cpoints_compact(win.cache_c)} C"
+        }
     }
     let elapsed_days = (win.elapsed_pct * 7.0) / 100.0
-    let daily_pace_str = if elapsed_days >= 0.08 && win.used_c > 0.0 {
-        let per_day = win.used_c / elapsed_days
-        match win.remaining_c {
+    let daily_pace_str = if elapsed_days >= 0.08 && amounts.used > 0.0 {
+        let per_day = amounts.used / elapsed_days
+        let rate = codex_short(per_day, s.usd)
+        match amounts.left {
             .Some(rc) => {
-                let eta_days = if per_day > 0.0 { rc / per_day } else { 0.0 }
-                t(lang, "${fmt_cpoints_compact(per_day)} C/天 · 约${fmt_f64_1dp(eta_days)}天", "${fmt_cpoints_compact(per_day)}/d · ~${fmt_f64_1dp(eta_days)}d")
+                let eta_days = rc / per_day
+                t(lang, "$rate/天 · 约${fmt_f64_1dp(eta_days)}天", "$rate/d · ~${fmt_f64_1dp(eta_days)}d")
             }
-            .None => t(lang, "${fmt_cpoints_compact(per_day)} C/天", "${fmt_cpoints_compact(per_day)} C/day")
+            .None => t(lang, "$rate/天", "$rate/day")
         }
-    } else {
-        "--"
-    }
+    } else { t(lang, "采样中", "Sampling") }
     let net_label = if win.sky_share_pct is .Some(sp) {
         "${fmt_pct_int(win.elapsed_pct)} · ${fmt_pct_1dp(win.net_pct)} (-${fmt_pct_1dp(sp)})"
     } else {
@@ -203,17 +209,17 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
 
             v.col("telemetry", ui.Box { w: .Fill, gap: 3.5 }) { mut v =>
                 v.row("r_rem", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", t(lang, "剩余 C 点", "Remaining"), quiet_st)
+                    v.text("k", if s.usd { t(lang, "剩余 API 等值", "API USD left") } else { t(lang, "剩余 C 点", "Remaining") }, quiet_st)
                     v.space()
                     v.text("v", rem_c_str, mono_lg_st)
                 }
                 v.row("r_used", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", t(lang, "已用 / 估算满额", "Used / Est. Full"), quiet_st)
+                    v.text("k", if history { t(lang, "已用 / 历史参考", "Used / History") } else { t(lang, "已用 / 估算满额", "Used / Est. Full") }, quiet_st)
                     v.space()
-                    v.text("v", "${fmt_cpoints_compact(win.used_c)} / ${full_c_str}", mono_sm_st)
+                    v.text("v", "$used_str / $full_c_str", mono_sm_st)
                 }
                 v.row("r_cache", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", t(lang, "缓存 C 节省", "Cache Saved"), quiet_st)
+                    v.text("k", if s.usd { t(lang, "缓存节省", "Cache saved") } else { t(lang, "缓存 C 节省", "Cache Saved") }, quiet_st)
                     v.space()
                     v.text("v", cache_line, mono_sm_st)
                 }
@@ -228,9 +234,9 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
                     v.text("v", daily_pace_str, mono_sm_st)
                 }
                 v.row("r_rst", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", t(lang, "重置 / API 参考", "Reset / Ref USD"), quiet_st)
+                    v.text("k", if s.usd { t(lang, "重置倒计时", "Resets in") } else { t(lang, "重置 / API 参考", "Reset / Ref USD") }, quiet_st)
                     v.space()
-                    v.text("v", reset_usd_str, accent_sm_st)
+                    v.text("v", if s.usd { fmt_duration_ms(win.remaining_ms, is_zh(lang)) } else { reset_usd_str }, accent_sm_st)
                 }
             }
         }
@@ -238,6 +244,8 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
 }
 
 priv fn draw_codex_ring_card(
+    s: UiState,
+    weekly: bool,
     mut v: ui.View<UiMsg>,
     key: str,
     title: str,
@@ -263,26 +271,27 @@ priv fn draw_codex_ring_card(
         v.row("ring_wrap", ui.Box { justify: .Center, align: .Center }) { mut v =>
             draw_ring_center_pct(mut v, "ring_st", 96.0, rem_pct, win.elapsed_pct, col, pulse_anim, lang)
         }
-        let rem_c_str = match win.remaining_c {
-            .Some(rc) => "${fmt_cpoints_compact(rc)} C"
+        let amounts = codex_amounts(s, win, weekly)
+        let rem_c_str = match amounts.left {
+            .Some(rc) => codex_short(rc, s.usd)
             .None => t(lang, "校准中", "Learning")
         }
-        let full_c_str = match win.est_full_c {
-            .Some(fc) => fmt_cpoints_compact(fc)
+        let full_c_str = match amounts.full {
+            .Some(fc) => codex_amount(fc, s.usd)
             .None => "--"
         }
-        let approx_mark = if win.approximate { "~" } else { "" }
+        let approx_mark = if amounts.reference.is_some() || win.approximate { "≈" } else { "" }
 
         v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
             v.row("c_rem_row", ui.Box { align: .Center }) { mut v =>
-                v.text("k", t(lang, "剩余 C 点", "Left"), quiet_st)
+                v.text("k", if s.usd { t(lang, "剩余美元", "USD left") } else { t(lang, "剩余 C 点", "Left") }, quiet_st)
                 v.space()
                 v.text("v", "${approx_mark}${rem_c_str}", mono_md_st)
             }
             v.row("c_used_row", ui.Box { align: .Center }) { mut v =>
-                v.text("k", t(lang, "已用 / 估算", "Used / Est"), quiet_st)
+                v.text("k", if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est") }, quiet_st)
                 v.space()
-                v.text("v", "${fmt_cpoints_compact(win.used_c)} / ${full_c_str}", mono_sm_st)
+                v.text("v", "${codex_amount(amounts.used, s.usd)} / ${full_c_str}", mono_sm_st)
             }
             v.row("pace_row", ui.Box { align: .Center }) { mut v =>
                 v.text("k", t(lang, "进度 / 消耗", "Time / Burn"), quiet_st)
@@ -324,8 +333,8 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             }
             let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
             v.grid("ring_grid", ui.Box { gap: 9.0 }, cols) { mut v =>
-                draw_codex_ring_card(mut v, "card_5h", t(lang, "Codex 5h 短期窗口", "Codex 5h Window"), s.snap.codex_5h, lang, pulse_on)
-                draw_codex_ring_card(mut v, "card_7d", t(lang, "Codex 7d 周期额度", "Codex 7d Cycle"), s.snap.codex_7d, lang, pulse_on)
+                draw_codex_ring_card(s, false, mut v, "card_5h", t(lang, "Codex 5h 短期窗口", "Codex 5h Window"), s.snap.codex_5h, lang, pulse_on)
+                draw_codex_ring_card(s, true, mut v, "card_7d", t(lang, "Codex 7d 周期额度", "Codex 7d Cycle"), s.snap.codex_7d, lang, pulse_on)
             }
         } else {
             draw_codex_single_hero_7d(s, mut v, pulse_on)
@@ -336,7 +345,7 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             v.row("pulse_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 v.text("lbl", t(lang, "24h 消耗脉动", "24h Burn Pulse"), quiet_st)
                 draw_pill(mut v, "spd", label_speed(lang, s.snap.codex_speed_tier), c_accent_soft())
-                if s.snap.codex_7d.cache_share_pct is .Some(cs) {
+                if !s.usd && s.snap.codex_7d.cache_share_pct is .Some(cs) {
                     draw_pill(mut v, "cache", t(lang, "缓存 ${fmt_pct_1dp(cs)}", "Cache ${fmt_pct_1dp(cs)}"), c_link())
                 }
                 v.space()
@@ -351,7 +360,8 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             }
 
             let samples: Vec<f32> = Vec.with_capacity<f32>(s.snap.burn_curve.len())
-            for x in s.snap.burn_curve {
+            let burn = if s.usd && !s.api.burn.is_empty() { s.api.burn } else { s.snap.burn_curve }
+            for x in burn {
                 samples.push(x.to_f32())
             }
             let burn_col = vitality_color(remaining_pct_f64(if show_5h { s.snap.codex_5h.used_pct } else { s.snap.codex_7d.used_pct }))
@@ -372,11 +382,35 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
     let lang = s.snap.config.lang
     let est_count = s.snap.codex_estimates.len()
     let sel_idx = if s.selected_estimate_idx < est_count { s.selected_estimate_idx } else { 0u64 }
-    let est = if est_count > 0u64 {
+    let base_est = if est_count > 0u64 {
         s.snap.codex_estimates[sel_idx]
     } else {
         s.snap.codex_estimate
     }
+    // Project only a display copy. The learner and packed ledger stay in credits.
+    let est = base_est.clone()
+    if s.usd {
+        est.baseline_diff_pct = .None
+        est.current_index = .None
+        est.mean_c = .None
+        est.median_c = .None
+        est.optimistic_p75_c = .None
+        est.volatile = false
+        if sel_idx < s.api.groups.len() && s.api.groups[sel_idx].weeks.len() == est.points.len() {
+            let series = s.api.groups[sel_idx]
+            est.mean_c = series.mean
+            est.median_c = series.median
+            est.optimistic_p75_c = series.p75
+            est.volatile = series.volatile
+            for i in 0..est.points.len() {
+                est.points[i].used_c = series.weeks[i].used
+                est.points[i].estimate_c = series.weeks[i].full
+                est.points[i].allowance_index = series.weeks[i].index
+                if est.points[i].is_active { est.current_index = series.weeks[i].index }
+            }
+        } else { est.points = [] }
+    }
+    let amount = codex_amounts(s, s.snap.codex_7d, true)
     let card_st = v.style(style_card())
     let sec_st = v.style(ui.Style { font: font_section(), color: .Some(c_text()) })
     let quiet_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
@@ -393,7 +427,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
 
     v.col_rev("learning_card", layout_rev, ui.Box { gap: 7.0, style: card_st }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            v.text("title", t(lang, "账号周期 C 点学习", "Account C-Point Learning"), sec_st)
+            v.text("title", if s.usd { t(lang, "周期 API 等价美元", "API USD history") } else { t(lang, "账号周期 C 点学习", "Account C-Point Learning") }, sec_st)
             v.text("model_sub", est.primary_model_display, quiet_st)
             v.space()
             if est.current_index is .Some(idx) {
@@ -419,9 +453,9 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         }
 
         // 3-column learned statistics
-        let mean_str = match est.mean_c { .Some(x) => fmt_cpoints_full(x), .None => "--" }
-        let med_str = match est.median_c { .Some(x) => fmt_cpoints_full(x), .None => "--" }
-        let p75_str = match est.optimistic_p75_c { .Some(x) => fmt_cpoints_full(x), .None => "--" }
+        let mean_str = match est.mean_c { .Some(x) => codex_total(x, s.usd), .None => "--" }
+        let med_str = match est.median_c { .Some(x) => codex_total(x, s.usd), .None => "--" }
+        let p75_str = match est.optimistic_p75_c { .Some(x) => codex_total(x, s.usd), .None => "--" }
 
         let kpi_cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
         v.grid("kpi_grid", ui.Box { gap: 8.0 }, kpi_cols) { mut v =>
@@ -455,7 +489,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 }
             }
             let est_lbl = match pt.estimate_c {
-                .Some(ec) => fmt_cpoints_compact(ec)
+                .Some(ec) => codex_amount(ec, s.usd)
                 .None => fmt_f64_1dp(v_idx.to_f64())
             }
             if pt.is_active {
@@ -558,7 +592,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 v.grid("tbl_hdr", ui.Box { gap: 4.0, style: tbl_hdr_st }, tbl_cols) { mut v =>
                     v.text("h0", t(lang, "起始日", "Start"), faint_st)
                     v.text("h1", t(lang, "净已用", "Net %"), faint_st)
-                    v.text("h2", t(lang, "已用 C", "Used C"), faint_st)
+                    v.text("h2", if s.usd { t(lang, "已用美元", "USD") } else { t(lang, "已用 C", "Used C") }, faint_st)
                     v.text("h3", t(lang, "推算满额", "Est Full"), faint_st)
                     v.text("h4", t(lang, "状态", "Status"), faint_st)
                 }
@@ -567,11 +601,17 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 let show_n: u64 = if total_pts > 6u64 { 6u64 } else { total_pts }
                 for ri in 0u64..show_n {
                     let pt = est.points[total_pts - 1u64 - ri]
-                    let est_str = match pt.estimate_c {
-                        .Some(ec) => fmt_cpoints_compact(ec)
+                    let historical = pt.is_active && amount.reference == .Some(sel_idx)
+                    let current = sel_idx < s.snap.codex_accounts.len() && s.snap.codex_accounts[sel_idx].is_current &&
+                        est.plan_key == s.snap.codex_plan_key && pt.end_ms == s.snap.codex_7d.resets_at_ms
+                    let show_full = if pt.is_active && (historical || current && amount.reference.is_none()) { amount.full } else { pt.estimate_c }
+                    let est_str = match show_full {
+                        .Some(ec) => codex_amount(ec, s.usd)
                         .None => "—"
                     }
-                    let status_txt = if pt.is_active {
+                    let status_txt = if historical {
+                        t(lang, "历史参考", "History")
+                    } else if pt.is_active {
                         t(lang, "● 进行中", "● Active")
                     } else if pt.exclude_reason.is_empty() {
                         t(lang, "计入", "Counted")
@@ -590,7 +630,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                     v.grid("tr_${ri}", ui.Box { gap: 4.0, style: row_st }, tbl_cols) { mut v =>
                         v.text("c0", pt.date_label, mono_q_st)
                         v.text("c1", fmt_pct_1dp(pt.net_pct), mono_q_st)
-                        v.text("c2", fmt_cpoints_compact(pt.used_c), mono_sm_st)
+                        v.text("c2", codex_amount(pt.used_c, s.usd), mono_sm_st)
                         v.text("c3", est_str, mono_sm_st)
                         v.text("c4", status_txt, st_style)
                     }
@@ -601,29 +641,30 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         // Merged per-model C-point breakdown (7d window)
         if s.snap.codex_7d.models.len() > 0u64 {
             v.rect("div_models", ui.Box { h: .Fixed(1.0), style: div_st })
-            v.text("models_hdr", t(lang, "本周期模型 C 点分布 (7d)", "Model C-Point Breakdown (7d)"), quiet_st)
-            let total_c = if s.snap.codex_7d.used_c > 0.0 { s.snap.codex_7d.used_c } else { 1.0 }
+            v.text("models_hdr", if s.usd { t(lang, "本周期模型 API 费用 (7d)", "Model API costs (7d)") } else { t(lang, "本周期模型 C 点分布 (7d)", "Model C-Point Breakdown (7d)") }, quiet_st)
+            let total_c = if amount.used > 0.0 { amount.used } else { 1.0 }
             let cap_n: u64 = if s.snap.codex_7d.models.len() > 4u64 { 4u64 } else { s.snap.codex_7d.models.len() }
 
             v.col("model_rows", ui.Box { gap: 5.0 }) { mut v =>
                 for i in 0u64..cap_n {
                     let m = s.snap.codex_7d.models[i]
-                    let frac = ui.clamp01((m.used_c / total_c).to_f32())
+                    let model_amount = if s.usd { m.cost_usd } else { m.used_c }
+                    let frac = ui.clamp01((model_amount / total_c).to_f32())
                     let bar_col = if i == 0u64 { c_crimson() } else if i == 1u64 { c_accent_soft() } else { c_link() }
-                    let cache_pct = if m.used_c > 0.0 { (m.cache_c * 100.0) / m.used_c } else { 0.0 }
+                    let cache_pct = if s.usd && m.input_tokens + m.cached_tokens > 0 { m.cached_tokens.to_f64() * 100.0 / (m.input_tokens + m.cached_tokens).to_f64() } else if m.used_c > 0.0 { (m.cache_c * 100.0) / m.used_c } else { 0.0 }
 
                     v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
                         v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                             let name_st = v.style(ui.Style { font: font_label(), color: .Some(c_text()) })
                             let name = if m.display_name.is_empty() { m.model } else { m.display_name }
                             v.text("name", name, name_st)
-                            if m.multiplier > 1u64 {
+                            if !s.usd && m.multiplier > 1u64 {
                                 draw_pill(mut v, "mult", "${m.multiplier}×", c_warn())
                             }
                             v.space()
                             v.text("tok", fmt_tokens_compact(m.total_tokens), faint_st)
                             v.text("cache", t(lang, "缓存 ${fmt_pct_int(cache_pct)}", "cache ${fmt_pct_int(cache_pct)}"), quiet_st)
-                            v.text("cval", "${fmt_cpoints_compact(m.used_c)} C", mono_sm_st)
+                            v.text("cval", if s.usd { fmt_usd(model_amount) } else { codex_short(model_amount, false) }, mono_sm_st)
                         }
                         draw_ratio_bar(mut v, "bar", frac, 5.0, bar_col)
                     }
@@ -631,7 +672,9 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             }
         }
 
-        if s.snap.codex_7d.unknown_speed || est.unknown_speed {
+        if s.usd {
+            v.text("api_note", t(lang, "按模型与 Token 的 API 价格折算，仅供参考。", "Estimated from API token prices."), faint_st)
+        } else if s.snap.codex_7d.unknown_speed || est.unknown_speed {
             v.text(
                 "speed_note",
                 t(
@@ -1161,7 +1204,7 @@ pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
         draw_header(s, mut v)
         let lang = s.snap.config.lang
         let warning = v.style(ui.Style { font: font_caption(), color: .Some(c_warn()) })
-        if s.info.config_error {
+        if s.info.config_error || s.unit_error {
             v.text("config_error", t(lang, "设置保存失败，本次更改仅在当前进程生效。", "Settings not saved. Changes apply to this session only."), warning)
         }
         if s.info.ledger_error {

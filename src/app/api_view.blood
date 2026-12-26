@@ -1,0 +1,59 @@
+namespace app.state
+
+/// Parallel to the displayed cycle points, outside the packed v4 ledger.
+@derive(Copy, Default)
+pub struct ApiWeek {
+    pub used: f64 = 0.0
+    pub full: Option<f64> = .None
+    pub index: Option<f64> = .None
+}
+
+@derive(Default)
+pub struct ApiHistory {
+    pub weeks: Vec<ApiWeek> = []
+    pub mean: Option<f64> = .None
+    pub median: Option<f64> = .None
+    pub p75: Option<f64> = .None
+    pub volatile: bool = false
+}
+
+@derive(Default)
+pub struct ApiView {
+    pub groups: Vec<ApiHistory> = []
+    pub burn: Vec<f64> = []
+    pub saved: f64 = 0.0
+}
+
+/// Compute percentiles from costs of the same eligible closed weeks as the C series.
+/// Input is newest first. Keep display rows chronological.
+pub fn api_history(weeks: [core.account_estimate.EstimatedWeek], take_n: u64) -> ApiHistory {
+    let out = ApiHistory {}
+    let values: Vec<f64> = []
+    let total = 0.0
+    for w in weeks {
+        if !w.active && w.reason.is_empty() && w.full_usd is .Some(full) {
+            values.push(full)
+            total += full
+            if values.len() == core.account_estimate.WINDOW { break }
+        }
+    }
+    values.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    if values.len() >= 2 { out.mean = .Some(total / values.len().to_f64()) }
+    if !values.is_empty() {
+        let mid = core.account_estimate.percentile(values.view_of(), 0.5)
+        out.median = .Some(mid)
+        out.volatile = values[values.len() - 1] - values[0] > mid * 0.25
+    }
+    if values.len() >= 3 { out.p75 = .Some(core.account_estimate.percentile(values.view_of(), 0.75)) }
+    let n = std.num.min<u64>(weeks.len, take_n)
+    for i in 0..n {
+        let w = weeks[n - 1 - i]
+        let idx: Option<f64> = if w.full_usd is .Some(full) && out.mean is .Some(avg) && avg > 0.0 {
+            .Some(full * 100.0 / avg)
+        } else { .None }
+        out.weeks.push(ApiWeek { used: w.used_usd, full: w.full_usd, index: idx })
+    }
+    out
+}

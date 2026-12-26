@@ -22,6 +22,7 @@ pub enum UiMsg {
     AutoRefresh,
     ToggleLang,
     SetLang(app.state.Lang),
+    ToggleUsd,
     ToggleHud,
     OpenSettings,
     CloseSettings,
@@ -41,6 +42,9 @@ pub enum UiMsg {
 
 /// Complete retained UI state driven by `draw` and `on`.
 pub struct UiState {
+    pub usd: bool = false
+    pub unit_error: bool = false
+    pub api: app.state.ApiView = app.state.ApiView {}
     pub scroll_offset: f32 = 0.0
     pub scroll_thumb: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     pub scroll_until: u64 = 0
@@ -70,7 +74,22 @@ pub fn UiState.from_snapshot(move snap: app.state.AppSnapshot, pulse_anim: bool)
     let rem_7d = remaining_pct_u64(snap.codex_7d.used_pct)
     let hud_open = snap.config.mini_hud_enabled
     let info = app.state.RuntimeInfo {}
+    let api = app.state.ApiView {}
     if snap.is_demo {
+        // Demo prices are synthetic and independent of the credit series.
+        let full: [f64; 6] = [1110.0, 1170.0, 1150.0, 1190.0, 1270.0, 1310.0]
+        let demo_group = app.state.ApiHistory { mean: .Some(1200.0), median: .Some(1180.0), p75: .Some(1250.0), ..app.state.ApiHistory {} }
+        for i in 0..snap.codex_estimate.points.len() {
+            let pt = snap.codex_estimate.points[i]
+            let total = if i < 6 { full[i] } else { snap.codex_7d.cost_usd * 100.0 / pt.net_pct }
+            demo_group.weeks.push(app.state.ApiWeek {
+                used: total * pt.net_pct / 100.0,
+                full: .Some(total),
+                index: .Some(total / 12.0),
+            })
+        }
+        api.groups.push(move demo_group)
+        api.saved = 904.20
         let now = snap.now_ms
         let short = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_5h.resets_at_ms, duration_ms: core.types.FIVE_HOURS_MS }
         let week = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_7d.resets_at_ms, duration_ms: core.types.SEVEN_DAYS_MS }
@@ -78,6 +97,7 @@ pub fn UiState.from_snapshot(move snap: app.state.AppSnapshot, pulse_anim: bool)
         info.week = core.forecast.project(week, now, snap.claude_7d.used_pct, 91.5)
     }
     UiState {
+        api,
         info,
         snap: move snap,
         snap_rev: 1u64,
@@ -270,6 +290,7 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             }
             s.bump_rev()
         }
+        .ToggleUsd => { s.usd = !s.usd; s.bump_rev() }
         .ToggleHud => {
             s.hud_open = !s.hud_open
             s.snap.config.mini_hud_enabled = s.hud_open

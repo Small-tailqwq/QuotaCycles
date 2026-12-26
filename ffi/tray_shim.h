@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 enum {
+    HQ_TRAY_ACT_USD = 5,
     HQ_TRAY_ACT_NONE             = 0,
     HQ_TRAY_ACT_TOGGLE_DASHBOARD = 1,
     HQ_TRAY_ACT_TOGGLE_HUD       = 2,
@@ -17,7 +18,7 @@ enum {
 // and handles left-click (toggle dashboard) + right-click context menu.
 // Returns 0 on success, negative on error.
 void hq_wake_ui(void);
-void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud);
+void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud, uint32_t usd);
 int32_t hq_tray_init(const uint8_t *tooltip_ptr, size_t tooltip_len, uint64_t wake_hwnd);
 
 // Updates the tray icon tooltip (UTF-8, truncated safely to 127 WCHARs).

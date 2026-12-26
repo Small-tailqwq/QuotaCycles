@@ -5,6 +5,7 @@ namespace hemoquota.ffi
 pub enum TrayAction {
     None
     ToggleDashboard
+    ToggleUsd
     ToggleHud
     Refresh
     Quit
@@ -14,7 +15,7 @@ pub extern service TraySys {
     priv fn init(tooltip: [u8], wake_hwnd: u64) -> i32 = "hq_tray_init"
     priv fn set_tooltip(tooltip: [u8]) -> i32 = "hq_tray_set_tooltip"
     priv fn set_vitality(pct_remaining: u32) -> i32 = "hq_tray_set_vitality"
-    priv fn set_menu(english: u32, dashboard: u32, hud: u32) = "hq_tray_set_menu"
+    priv fn set_menu(english: u32, dashboard: u32, hud: u32, usd: u32) = "hq_tray_set_menu"
     priv fn poll_action() -> u32 = "hq_tray_poll_action"
     priv fn shutdown() = "hq_tray_shutdown"
 }
@@ -33,6 +34,7 @@ pub fn tray_set_vitality(pct_remaining: u32) needs { TraySys } {
 
 pub fn tray_poll_action() -> TrayAction needs { TraySys } {
     let code: u32 = TraySys.poll_action()
+    if code == 5u32 { return .ToggleUsd }
     if code == 1u32 {
         .ToggleDashboard
     } else if code == 2u32 {
@@ -57,6 +59,6 @@ pub shareable extern service UiWake {
 
 pub fn wake_ui() needs { UiWake } { UiWake.wake() }
 
-pub fn tray_set_menu(english: bool, dashboard: bool, hud: bool) needs { TraySys } {
-    TraySys.set_menu(if english { 1u32 } else { 0u32 }, if dashboard { 1u32 } else { 0u32 }, if hud { 1u32 } else { 0u32 })
+pub fn tray_set_menu(english: bool, dashboard: bool, hud: bool, usd: bool) needs { TraySys } {
+    TraySys.set_menu(if english { 1u32 } else { 0u32 }, if dashboard { 1u32 } else { 0u32 }, if hud { 1u32 } else { 0u32 }, if usd { 1u32 } else { 0u32 })
 }

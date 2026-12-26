@@ -23,8 +23,9 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
     let val_sec_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO), color: .Some(c_text()) })
     let time_st = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_quiet()) })
 
-    let rem_7d_c_str = match s.snap.codex_7d.remaining_c {
-        .Some(rc) => "${fmt_cpoints_compact(rc)} C"
+    let amounts = codex_amounts(s, s.snap.codex_7d, true)
+    let rem_7d_c_str = match amounts.left {
+        .Some(rc) => if amounts.reference.is_some() { "≈${codex_short(rc, s.usd)}" } else { codex_short(rc, s.usd) }
         .None => fmt_pct_int(rem_7d)
     }
     let reset_str = if has_5h {

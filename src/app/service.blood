@@ -2,6 +2,7 @@ namespace app.service
 
 /// Stateful runtime service uniting local log ingestion, binary ledger storage, and quota polling.
 pub struct AppService {
+    pub api: app.state.ApiView = app.state.ApiView {}
     pub info: app.state.RuntimeInfo = app.state.RuntimeInfo {}
     pub config_path: str
     pub ledger_path: str
@@ -208,12 +209,15 @@ priv fn collect_window_models(
 /// Build a 16-bucket normalized burn-rate curve (`0.0..=1.0`) over the last 24 hours,
 /// scoped to `active_account` when known.
 priv fn build_burn_curve(
+    mut api: app.state.ApiView,
+    cycle_start: i64,
+    cycle_end: i64,
     checkpoints: [ingest.checkpoint.FileCheckpoint],
     active_account: Option<str>,
     now_ms: i64,
 ) -> Vec<f64> {
     let buckets: Vec<f64> = Vec.with_capacity(16)
-    for _ in 0..16 { buckets.push(0.0) }
+    for _ in 0..16 { buckets.push(0.0); api.burn.push(0.0) }
     let span_ms: i64 = core.types.DAY_MS
     let start_ms: i64 = now_ms - span_ms
     let step_ms: i64 = span_ms / 16
@@ -221,6 +225,11 @@ priv fn build_burn_curve(
     for cp in checkpoints {
         if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
         for b in cp.history.usage {
+            if b.cached > 0 && b.timestamp_ms >= cycle_start && b.timestamp_ms < cycle_end {
+                let uncached = core.credits.estimate_api_cost_usd(b.model, b.timestamp_ms, b.input + b.cached, 0, b.output, 0)
+                let actual = core.credits.estimate_api_cost_usd(b.model, b.timestamp_ms, b.input, b.cached, b.output, 0)
+                api.saved += std.num.max<f64>(0.0, uncached - actual)
+            }
             if b.timestamp_ms < start_ms || b.timestamp_ms >= now_ms { continue }
             let idx_i64: i64 = (b.timestamp_ms - start_ms) / step_ms
             if idx_i64 >= 0 && idx_i64 < 16 {
@@ -240,10 +249,14 @@ priv fn build_burn_curve(
                     .None => b.cost_usd * 25.0,
                 }
                 buckets[idx_i64.to_u64()] += c_used
+                api.burn[idx_i64.to_u64()] += b.cost_usd
             }
         }
     }
 
+    let peak = 0.0
+    for v in api.burn { if v > peak { peak = v } }
+    if peak > 0.0 { for i in 0..16 { api.burn[i] = api.burn[i] / peak } }
     let max_v: f64 = 0.0
     for v in buckets {
         if v > max_v { max_v = v }
@@ -876,6 +889,7 @@ pub fn AppService.refresh(
         sky_by_acct,
     )
 
+    let api = app.state.ApiView {}
     let all_estimates: Vec<app.state.AccountEstimateView> = []
     let est_take: u64 = if account_summaries.len() < 8u64 { account_summaries.len() } else { 8u64 }
     for ai in 0u64..est_take {
@@ -885,6 +899,7 @@ pub fn AppService.refresh(
         let nw: u64 = est.weeks.len()
         // Reverse from newest-first to oldest-first for charting, capping at 12 points.
         let take_n: u64 = if nw < 12 { nw } else { 12 }
+        api.groups.push(app.state.api_history(est.weeks.view_of(), take_n))
         for i in 0..take_n {
             let w: core.account_estimate.EstimatedWeek = est.weeks[take_n - 1 - i].clone()
             pts_chrono.push(app.state.CycleTrendPoint {
@@ -1097,7 +1112,8 @@ pub fn AppService.refresh(
         })
     }
     let norm_plan: str = core.account_estimate.normalize_plan(codex_plan_raw)
-    let burn_curve: Vec<f64> = build_burn_curve(svc.ledger.checkpoints.view_of(), active_acct_hash, now_ms)
+    let burn_curve: Vec<f64> = build_burn_curve(mut api, codex_7d_view.start_ms, codex_7d_view.resets_at_ms, svc.ledger.checkpoints.view_of(), active_acct_hash, now_ms)
+    svc.api = move api
     let scan_elapsed: u64 = timer.elapsed_ms()
 
     let snap: app.state.AppSnapshot = app.state.AppSnapshot {

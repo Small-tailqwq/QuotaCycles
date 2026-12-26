@@ -125,14 +125,16 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
                     .SetAlertPreset(85u64, 95u64),
                 )
             }
-            v.rect("div_base", ui.Box { h: .Fixed(1.0), style: div_st })
-            v.row("base_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                v.text("b_lbl", t(lang, "Pro 100 参考", "Pro 100 Ref"), quiet_st)
-                v.space()
-                draw_choice_btn(mut v, "b_25k", "25k C", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
-                draw_choice_btn(mut v, "b_27k", "27k C", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
-                draw_choice_btn(mut v, "b_28k", "28k C", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
-                draw_choice_btn(mut v, "b_30k", "30k C", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
+            if !s.usd {
+                v.rect("div_base", ui.Box { h: .Fixed(1.0), style: div_st })
+                v.row("base_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("b_lbl", t(lang, "Pro 100 参考", "Pro 100 Ref"), quiet_st)
+                    v.space()
+                    draw_choice_btn(mut v, "b_25k", "25k C", cfg.pro100_baseline_c == 25000.0, .SetBaseline(25000.0))
+                    draw_choice_btn(mut v, "b_27k", "27k C", cfg.pro100_baseline_c == 27000.0, .SetBaseline(27000.0))
+                    draw_choice_btn(mut v, "b_28k", "28k C", cfg.pro100_baseline_c == 28000.0, .SetBaseline(28000.0))
+                    draw_choice_btn(mut v, "b_30k", "30k C", cfg.pro100_baseline_c == 30000.0, .SetBaseline(30000.0))
+                }
             }
         }
 

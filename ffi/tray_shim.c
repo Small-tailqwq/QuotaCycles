@@ -16,6 +16,7 @@
 #define HQ_CMD_DASHBOARD     1001u
 #define HQ_CMD_HUD           1002u
 #define HQ_CMD_REFRESH       1003u
+#define HQ_CMD_USD 1005u
 #define HQ_CMD_QUIT          1004u
 
 #define HQ_QUEUE_CAP         32u
@@ -148,8 +149,8 @@ static HICON create_blood_drop_icon(uint32_t pct_remaining) {
 // Publish all menu inputs together so the tray thread sees one UI snapshot.
 static volatile LONG menu_state;
 
-void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud) {
-    LONG state = (english ? 1 : 0) | (dashboard ? 2 : 0) | (hud ? 4 : 0);
+void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud, uint32_t usd) {
+    LONG state = (english ? 1 : 0) | (dashboard ? 2 : 0) | (hud ? 4 : 0) | (usd ? 8 : 0);
     InterlockedExchange(&menu_state, state);
 }
 
@@ -166,6 +167,8 @@ static void show_tray_menu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, HQ_CMD_HUD, en
         ? (hud ? L"Hide Mini HUD" : L"Show Mini HUD")
         : (hud ? L"隐藏悬浮条" : L"显示悬浮条"));
+    AppendMenuW(menu, MF_STRING | ((state & 8) ? MF_CHECKED : 0), HQ_CMD_USD,
+                en ? L"Codex API equivalent (USD)" : L"Codex API 等价美元");
     AppendMenuW(menu, MF_STRING, HQ_CMD_REFRESH, en ? L"Refresh Now" : L"立即刷新");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, HQ_CMD_QUIT, en ? L"Quit" : L"退出");
@@ -181,6 +184,7 @@ static void show_tray_menu(HWND hwnd) {
     PostMessageW(hwnd, WM_NULL, 0, 0);
 
     switch (cmd) {
+        case HQ_CMD_USD: tray_push_action(HQ_TRAY_ACT_USD); break;
         case HQ_CMD_DASHBOARD: tray_push_action(HQ_TRAY_ACT_TOGGLE_DASHBOARD); break;
         case HQ_CMD_HUD:       tray_push_action(HQ_TRAY_ACT_TOGGLE_HUD); break;
         case HQ_CMD_REFRESH:   tray_push_action(HQ_TRAY_ACT_REFRESH); break;

@@ -155,3 +155,48 @@ test "golden parity: Claude sample_claude due/drop/moved breaks and delta extrap
     assert rows.len() == 2
     assert rows[0].kind == "疑似提前重置"
 }
+
+test "early reset tolerates a late quota observation only with boundary evidence" {
+    let cut: i64 = 1_795_000_000_000
+    let old_reset = cut + 2 * core.types.DAY_MS
+    let new_reset = cut + core.cycles.WEEK_MS
+    let cases: [(i64, f64, f64, f64, bool); 6] = [
+        (786i64, 0.0, 0.0, 0.0, false),
+        (51_583i64, 99.0, 0.0, 0.0, false),
+        (51_583i64, 98.0, 0.0, 0.0, true),
+        (60_001i64, 99.0, 0.0, 0.0, true),
+        (786i64, 99.0, 7.0, 0.0, true),
+        (786i64, 99.0, 0.0, 3.0, true),
+    ]
+    for (delay, previous, initial, next_pct, expected) in cases {
+        let h = core.cycles.CodexHistory {}
+        let other = core.cycles.CodexHistory {}
+        core.cycles.observe_week(mut h, "codex", 10_080, old_reset / 1000, initial, "pro100", old_reset - core.cycles.WEEK_MS + 9000)
+        core.cycles.observe_week(mut h, "codex", 10_080, old_reset / 1000, 99.0, "pro100", cut + delay)
+        core.cycles.observe_week(mut other, "codex", 10_080, old_reset / 1000, previous, "pro100", cut - 21_941)
+        core.cycles.observe_week(mut h, "codex", 10_080, new_reset / 1000, next_pct, "pro100", cut + 12_272)
+        core.cycles.add_history_usage(mut h, cut - 1000, "gpt-6.3-astra", .Standard, 100, 0, 0, 1.0)
+        core.cycles.add_history_usage(mut h, cut + 1000, "gpt-6.3-astra", .Standard, 200, 0, 0, 2.0)
+        let rows = core.cycles.replay_weeks([], [h, other], new_reset + 1000, .None, false)
+        assert rows.len() == 2 && rows[1].partial == expected
+        assert rows[1].end_ms == cut && rows[1].models[0].input == 100 && rows[0].models[0].input == 200
+    }
+}
+
+test "API estimates use actual per-cycle token costs, excluding partial and active periods" {
+    let day = core.types.DAY_MS
+    let now: i64 = 1_797_860_000_000
+    let a = make_astra_week(now - 6 * day, now - 5 * day, now - 5 * day, 50.0, 14000.0, false)
+    let b = make_astra_week(now - 5 * day, now - 4 * day, now - 4 * day, 50.0, 14000.0, false)
+    let c = make_astra_week(now - 4 * day, now - 3 * day, now - 3 * day, 50.0, 14000.0, false)
+    let bad = make_astra_week(now - 3 * day, now - 2 * day, now - 2 * day, 99.0, 12000.0, true)
+    let active = make_astra_week(now - day, now + day, now + day, 40.0, 12000.0, false)
+    a.models[0].cost_usd = 400.0
+    b.models[0].cost_usd = 500.0
+    c.models[0].cost_usd = 900.0
+    let plans = core.account_estimate.estimate_plan([a, b, c, bad, active], now, Set.new(), core.types.ASTRA_MODEL)
+    let api = app.state.api_history(plans.weeks.view_of(), 12)
+    assert plans.count == 3 && plans.average == .Some(28000.0)
+    assert api.mean == .Some(1200.0) && api.median == .Some(1000.0) && api.p75 == .Some(1400.0)
+    assert api.weeks[0].full == .Some(800.0) && api.weeks[3].full.is_none()
+}

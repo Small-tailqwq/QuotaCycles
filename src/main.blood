@@ -311,7 +311,7 @@ priv fn bg_worker_loop(
             .ResetCache => { svc.reset_cache(); true }
         }
         let snap = svc.refresh(manual, now_wall_ms())
-        let _ = snap_tx.try_send(app.state.RefreshResult { snapshot: move snap, info: svc.info })
+        let _ = snap_tx.try_send(app.state.RefreshResult { snapshot: move snap, info: svc.info, api: std.mem.replace(mut svc.api, app.state.ApiView {}) })
         hemoquota.ffi.wake_ui()
     }
 }
@@ -334,7 +334,7 @@ priv fn track_scroll(mut r: ui.app.Runner<hemoquota.ui.WinId, hemoquota.ui.UiMsg
 
 priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.TraySys } {
     let st = build_demo_state(opts, false)
-    hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open)
+    hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open, st.usd)
     let tray_ok = hemoquota.ffi.tray_init(tray_tooltip_for(st), 0u64)
     st.tray_active = tray_ok
     defer { if tray_ok { hemoquota.ffi.tray_shutdown() } }
@@ -347,6 +347,7 @@ priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.
             let action = hemoquota.ffi.tray_poll_action()
             if action != .None { r.wake_now(); r.invalidate_all() }
             match action {
+                .ToggleUsd => { st.usd = !st.usd; st.bump_rev() }
                 .ToggleDashboard => {
                     st.dashboard_visible = !st.dashboard_visible
                     if st.dashboard_visible { st.page = .Dashboard }
@@ -361,7 +362,7 @@ priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.
                 .Quit => { break }
                 .None => {}
             }
-            hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open)
+            hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open, st.usd)
         }
     }
     0u8
@@ -388,13 +389,16 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     }
     init_snap.refreshing = true
     let st = hemoquota.ui.UiState.from_snapshot(move init_snap, false)
+    let unit_path = std.path.join(store.config.app_data_dir(), "codex-unit.txt")
+    st.usd = (std.sys.Fs.read_text(unit_path) ?? "").trim() == "usd"
+    let saved_usd = st.usd
     match opts.view {
         .Dashboard => { st.page = .Dashboard }
         .Settings => { st.page = .Settings }
         .Hud => { st.hud_open = true }
     }
 
-    hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open)
+    hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open, st.usd)
     let tray_ok = hemoquota.ffi.tray_init(tray_tooltip_for(st), 0u64)
     st.tray_active = tray_ok
     defer { if tray_ok { hemoquota.ffi.tray_shutdown() } }
@@ -405,7 +409,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
         st.dashboard_visible = false
         st.hud_open = false
     }
-    hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open)
+    hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open, st.usd)
     let cmd_ch = std.sync.Channel.new<BgCmd>(0u64)
     let cmd_tx = cmd_ch.sink()
     let snap_ch = std.sync.Channel.new<app.state.RefreshResult>(0u64)
@@ -438,6 +442,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 let action = hemoquota.ffi.tray_poll_action()
                 if action != .None { r.wake_now(); r.invalidate_all() }
                 match action {
+                    .ToggleUsd => { st.usd = !st.usd; st.bump_rev() }
                     .ToggleDashboard => {
                         st.dashboard_visible = !st.dashboard_visible
                         if st.dashboard_visible { st.page = .Dashboard }
@@ -459,6 +464,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 }
             }
             while snap_ch.try_recv() is .Ok(fresh) {
+                st.api = fresh.api
                 st.info = fresh.info
                 st.snap = fresh.snapshot
                 st.snap.refreshing = false
@@ -468,7 +474,18 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 r.wake_now()
                 sync_tray(tray_ok, st)
             }
-            if tray_ok { hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open) }
+            if saved_usd != st.usd {
+                saved_usd = st.usd
+                st.unit_error = !try {
+                    std.sys.Fs.make_dir_all(store.config.app_data_dir())?
+                    let text = if st.usd { "usd" } else { "credits" }
+                    std.sys.Fs.write_atomic(unit_path, std.bytes.of_str(text).view_of())?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            if tray_ok { hemoquota.ffi.tray_set_menu(st.snap.config.lang == .En, st.dashboard_visible, st.hud_open, st.usd) }
         }
         r.close()
         std.sync.Channel.close(cmd_ch)
