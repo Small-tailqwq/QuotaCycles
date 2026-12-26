@@ -35,6 +35,9 @@ pub struct Readings {
     pub five_ms: i64 = 0
     pub week_ms: i64 = 0
     pub latest_usage_ms: i64 = 0
+    // Reconstructed pre-pin totals using the latest effective speed tags.
+    pub five_base: Option<Mark> = .None
+    pub week_base: Option<Mark> = .None
     pub group: Option<u64> = .None
 }
 

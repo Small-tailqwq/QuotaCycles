@@ -99,9 +99,9 @@ static void check_tags(const char *path) {
     poll(path, 0, 1, sizeof(buf));
     CHECK(rows == 1 && cursor == 2 && len == sizeof(first) - 1);
     poll(path, 0, 10, sizeof(first) - 2);
-    CHECK(!rows && !len && cursor < 2);
+    CHECK(rows == 10 && !len && cursor < 2);
     poll(path, cursor, 10, sizeof(first) - 1);
-    CHECK(rows == 1 && cursor >= 2 && cursor < 4 && len == sizeof(first) - 1);
+    CHECK(rows == 10 && cursor >= 2 && cursor < 4 && len == sizeof(first) - 1);
     poll(path, cursor, 10, sizeof(buf));
     CHECK(rows == 1 && cursor == 9 && len == sizeof(second) - 1);
     CHECK(!memcmp(buf, second, len));
@@ -192,7 +192,9 @@ int main(void) {
     poll(path, 0, 2048, sizeof(buf));
     CHECK(rows == 2048 && cursor == 2147483648LL + 2048);
     poll(path, cursor, 2048, sizeof(buf));
-    CHECK(rows == 3 && cursor == 2147483648LL + 2051);
+    CHECK(rows == 4 && cursor == 2147483648LL + 2051); // One row of overlap at the boundary.
+    poll(path, cursor, 2048, sizeof(buf));
+    CHECK(rows == 1 && cursor == 2147483648LL + 2051);
     check_skydive(path);
     check_unchanged(main_file, path);
     check_unchanged(journal, wal);

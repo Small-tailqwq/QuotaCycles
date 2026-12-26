@@ -113,7 +113,8 @@ int32_t hq_codex_poll_speed_tags(
     if (status != HQ_SQLITE_OK) return status;
     status = HQ_SQLITE_ERR_QUERY;
     sqlite3_stmt *stmt = NULL;
-    // A high-water mark skips unrelated log records on subsequent polls.
+    // Replay the cursor too: after rotation a new row can reuse the last ID.
+    // The Blood speed journal deduplicates the repeated boundary record.
     // A smaller max id tells the Blood journal to restart after DB rotation.
     if (!prepare(db, "SELECT max(id) FROM logs", &stmt) ||
         sqlite3_step(stmt) != SQLITE_ROW)
@@ -123,7 +124,7 @@ int32_t hq_codex_poll_speed_tags(
     stmt = NULL;
     static const char query[] =
         "SELECT id, thread_id, feedback_log_body FROM logs "
-        "WHERE target = 'feedback_tags' AND id > ?1 AND id <= ?2 "
+        "WHERE target = 'feedback_tags' AND id >= ?1 AND id <= ?2 "
         "AND instr(feedback_log_body, ' tags_json=') > 0 "
         "AND instr(feedback_log_body, 'service_tier') > 0 "
         "ORDER BY id ASC";
@@ -134,6 +135,7 @@ int32_t hq_codex_poll_speed_tags(
 
     size_t pos = 0;
     uint32_t count = 0;
+    bool more = false;
     int64_t cursor = after_id;
     if (!max_rows) max_rows = 512;
     while (count < max_rows) {
@@ -162,7 +164,10 @@ int32_t hq_codex_poll_speed_tags(
         size_t needed = (size_t)id_len + thread_len + tag.turn_len + tag.tier_len + 4;
         // Never consume a row we could not deliver. The next call can retry
         // with an empty (or larger) output buffer and the same cursor.
-        if (needed > out_cap - pos) break;
+        if (needed > out_cap - pos) {
+            more = true;
+            break;
+        }
         memcpy(out_buf + pos, id, (size_t)id_len);
         pos += (size_t)id_len;
         out_buf[pos++] = '\t';
@@ -179,7 +184,7 @@ int32_t hq_codex_poll_speed_tags(
         ++count;
     }
     *out_len = pos;
-    *out_row_count = count;
+    *out_row_count = more ? max_rows : count;
     *out_max_id = cursor;
     status = HQ_SQLITE_OK;
 done:

@@ -94,3 +94,51 @@ test "Codex: a notification and its late detailed Fast alias are one charge" {
     assert near(win.used_c, 37.2) && near(win.est_full_c ?? 0.0, 372.0)
     assert near(win.remaining_c ?? 0.0, 334.8) && near(win.cost_usd, 0.744)
 }
+
+test "Codex: delayed Fast prices cancel before a live pin and count during it" {
+    let s = hemoquota.ui.UiState.from_snapshot(app.state.demo_snapshot(.En), false)
+    s.snap.is_demo = false
+    s.snap.codex_7d.used_pct = 20.0
+    s.snap.codex_7d.used_c = 600.0
+    s.snap.codex_7d.cost_usd = 24.0
+    s.pin_action(.Start)
+    s.pins_dirty = false
+    let at = s.snap.now_ms
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    core.cycles.add_history_usage(mut cp.history, at - 30_000, "gpt-6.3-astra", .Fast, 0, 0, 600_000, 24.0, false)
+    core.cycles.add_history_usage(mut cp.history, at + 25_000, "gpt-6.3-astra", .Standard, 0, 0, 500_000, 20.0, false)
+    let prefix = pin_prefix([cp.clone()], .None, s.snap.codex_7d, at, false)
+    assert prefix is .Some(base) && base.credits == 1200.0 && base.usd == 24.0
+    s.api.readings.week_base = prefix
+    s.snap.now_ms += 30_000
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct = 25.0
+    s.snap.codex_7d.used_c = 1700.0
+    s.snap.codex_7d.cost_usd = 44.0
+    s.reconcile_pins()
+    let first = hemoquota.ui.pinned_estimate(s, s.snap.codex_7d, true)
+    assert first is .Some(v) && v.spent == 500.0 && v.full == 10_000.0
+    assert !s.pins_dirty
+    // A correction to a turn after the start belongs in the measured interval,
+    // even if the quota timestamp did not change.
+    s.snap.codex_7d.used_c = 2200.0
+    s.reconcile_pins()
+    let corrected = hemoquota.ui.pinned_estimate(s, s.snap.codex_7d, true)
+    assert corrected is .Some(c) && c.spent == 1000.0 && c.full == 20_000.0
+    s.pin_action(.Finish)
+    s.api.readings.week_base = .Some(core.pins.Mark { observed_ms: at, reset_ms: s.snap.codex_7d.resets_at_ms, credits: 600.0, usd: 24.0 })
+    s.reconcile_pins()
+    assert hemoquota.ui.pinned_estimate(s, s.snap.codex_7d, true) == corrected
+}
+
+test "Codex: a changed pre-pin token cost cannot rebase a live pin" {
+    let s = hemoquota.ui.UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    s.pin_action(.Start)
+    let start = s.pins.week.start
+    let changed = start
+    changed.usd += 1.0
+    changed.credits += 200.0
+    s.api.readings.week_base = .Some(changed)
+    s.reconcile_pins()
+    assert s.pins.week.start == start
+}

@@ -16,7 +16,8 @@ app="$tmp/HemoQuota.app"
 bin="$app/Contents/MacOS/HemoQuota"
 test -x "$bin"
 xcrun lipo -info "$bin"
-xcrun lipo "$bin" -verify_arch arm64 x86_64
+# Some Xcode versions treat a second architecture as another input file.
+for cpu in arm64 x86_64; do xcrun lipo "$bin" -verify_arch "$cpu"; done
 codesign --verify --deep --strict --all-architectures --verbose=2 "$app"
 echo "Testing $arch on macOS $(sw_vers -productVersion)"
 "$bin" --version

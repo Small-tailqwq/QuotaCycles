@@ -39,8 +39,16 @@ priv struct CliOpts {
 priv enum BgCmd {
     Refresh { manual: bool },
     PinUpdate,
+    PinTimes(i64, i64),
     UpdateConfig(app.state.AppConfig),
     ResetCache,
+}
+
+priv fn pin_times(book: core.pins.Book) -> BgCmd {
+    .PinTimes(
+        if book.five.tracking() { book.five.start.observed_ms } else { 0 },
+        if book.week.tracking() { book.week.start.observed_ms } else { 0 },
+    )
 }
 
 priv fn now_wall_ms() -> i64 needs { std.sys.Clock } {
@@ -392,6 +400,11 @@ priv fn bg_worker_loop(
             std.sync.ChannelClosed { .. } => .None
         }
         let .Some(cmd) = move cmd_opt else { break }
+        if cmd is .PinTimes(five, week) {
+            svc.pin_five_at = five
+            svc.pin_week_at = week
+            continue
+        }
         if cmd is .ResetCache {
             store.snapshot.release_map(move parked)
         } else {
@@ -399,6 +412,7 @@ priv fn bg_worker_loop(
         }
         let local_pins = cmd is .PinUpdate
         let manual = match move cmd {
+            .PinTimes(_, _) => false
             .PinUpdate => false
             .Refresh { manual } => manual
             .UpdateConfig(cfg) => { svc.update_config(cfg); false }
@@ -550,6 +564,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     let pin_busy = false
     defer { if watching_pins { let _ = hemoquota.ffi.watch_pins("") } }
 
+    let _ = cmd_tx.try_send(pin_times(st.pins))
     // Trigger immediate first background scan + quota poll without blocking first paint.
     let _ = cmd_tx.try_send(.Refresh { manual: false })
 
@@ -618,6 +633,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 r.wake_now()
                 sync_tray(tray_ok, st)
             }
+            if st.pins_dirty { let _ = cmd_tx.try_send(pin_times(st.pins)) }
             let tracking = st.snap.config.codex_enabled && st.pins.tracking()
             if tracking != watching_pins {
                 watching_pins = tracking

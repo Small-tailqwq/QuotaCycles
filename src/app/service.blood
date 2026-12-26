@@ -19,6 +19,8 @@ pub struct AppService {
     // Non-secret hashes held only until the next full account refresh.
     pin_account: Option<str> = .None
     pin_auth: str = ""
+    pub pin_five_at: i64 = 0
+    pub pin_week_at: i64 = 0
     codex_marker: Option<str> = .None
     claude_marker: Option<str> = .None
 }
@@ -270,6 +272,26 @@ priv fn collect_window_models(
         else { Ordering.Equal }
     }
     models
+}
+
+/// A priority tag can arrive long after its turn. Price the prefix and
+/// the current total on the same basis so corrections to old work cancel.
+priv fn pin_prefix(
+    checkpoints: [ingest.checkpoint.FileCheckpoint], account: Option<str>,
+    win: app.state.CodexWindowView, at_ms: i64, business: bool,
+) -> Option<core.pins.Mark> {
+    if !win.active || at_ms <= 0 || at_ms < win.start_ms || at_ms >= win.resets_at_ms { return .None }
+    let total = core.pins.Mark { observed_ms: at_ms, reset_ms: win.resets_at_ms }
+    let models = collect_window_models(checkpoints, account, win.start_ms, at_ms + 1, business)
+    for model in models {
+        total.usd += model.cost_usd
+        if core.credits.model_credits(model) is .Some(price) {
+            total.credits += price.used
+        } else if !core.credits.is_autoreview_model(model.model) {
+            total.unpriced += model.tokens
+        }
+    }
+    .Some(total)
 }
 
 /// Build a 16-bucket normalized burn-rate curve (`0.0..=1.0`) over the last 24 hours,
@@ -1157,6 +1179,9 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     }
 
     let (pin_key, pin_account) = pin_scope(active_acct_hash, visible_checkpoints, codex_home, codex_plan_raw, now_ms)
+    let business = core.types.is_business_plan(codex_plan_raw)
+    readings.five_base = pin_prefix(visible_checkpoints, active_acct_hash, codex_5h_view, svc.pin_five_at, business)
+    readings.week_base = pin_prefix(visible_checkpoints, active_acct_hash, codex_7d_view, svc.pin_week_at, business)
 
     // 7. Multi-week Codex account C-point learning & trend points.
     let histories: Vec<core.cycles.CodexHistory> = Vec.with_capacity(visible_count)
