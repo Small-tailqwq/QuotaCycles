@@ -3,6 +3,24 @@ namespace ingest.checkpoint
 /// Size of each O(1) anchor slice (4 KB head + 4 KB tail = 8 KB max read regardless of file size).
 pub const ANCHOR_BYTES: u64 = 4096
 
+/// Identity of a counted token_count waiting for its structured detail.
+@derive(Eq, Show, bind.Pack)
+pub struct PendingSpeed {
+    pub observation: str
+    pub request: str
+}
+
+/// Adjacent buckets indexed as [first, end). Only runs with a journal
+/// key may be repriced from SQLite. A pending detail can be resolved once.
+@derive(Eq, Show, Default, bind.Pack)
+pub struct SpeedRun {
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub pending: Option<PendingSpeed> = .None
+}
+
 /// Persistent per-source checkpoint stored in `ledger.bin`.
 /// Replaces QuotaCycles' slow full-prefix SHA-256 re-read with O(1) 8 KB head+tail anchors.
 @derive(Eq, Show, Default, bind.Pack)
@@ -29,6 +47,26 @@ pub struct FileCheckpoint {
     pub live_7d_reset_ms: i64 = 0
     pub live_7d_ts_ms: i64 = 0
     pub live_plan: str = ""
+    pub speed_runs: Vec<SpeedRun> = []
+    pub legacy_untracked: bool = false
+}
+
+/// V4 did not retain the association between a bucket and a turn. Rebuild
+/// only files where the journal can actually change the cost of that prefix.
+pub fn FileCheckpoint.needs_speed_index(cp: FileCheckpoint, idx: ingest.speed_journal.SpeedJournalIndex) -> bool {
+    cp.legacy_untracked && idx.needs_history(cp.accounting.session_id)
+}
+
+/// Reprice previously accepted tokens without replaying the accounting state
+/// machine, even when file size and mtime are unchanged.
+pub fn FileCheckpoint.reconcile_speeds(mut cp: FileCheckpoint, idx: ingest.speed_journal.SpeedJournalIndex) {
+    for run in cp.speed_runs {
+        if run.end > cp.history.usage.len() || run.first >= run.end { continue }
+        let .Some(speed) = idx.observed(run.thread_id, run.turn_id) else { continue }
+        for i in run.first..run.end {
+            cp.history.usage[i].speed = speed
+        }
+    }
 }
 
 /// Outcome of O(1) checkpoint validation before scanning a JSONL file.
@@ -75,6 +113,12 @@ pub fn compute_anchor_hashes_bytes(bytes: [u8], offset: u64) -> (str, str) {
     (head_hash, tail_hash)
 }
 
+/// Same O(1) guard for the worker's ownership transfer and both scan planners.
+/// A compressed file's parsed offset is in uncompressed bytes.
+pub fn FileCheckpoint.unchanged(cp: FileCheckpoint, archive: bool, file_size: u64, mtime_ns: i64) -> bool {
+    cp.is_archive == archive && cp.file_size == file_size && cp.mtime_ns == mtime_ns && (archive || cp.parsed_offset <= file_size)
+}
+
 /// Decide whether to skip, seek-resume, or rebase a plain JSONL file using O(1) 8 KB anchor hashes.
 pub fn plan_jsonl_scan(
     cp: Option<FileCheckpoint>,
@@ -85,7 +129,7 @@ pub fn plan_jsonl_scan(
     let .Some(prev) = cp else {
         return .Rebase { generation: 0 }
     }
-    if prev.file_size == file_size && prev.mtime_ns == mtime_ns && prev.parsed_offset <= file_size {
+    if prev.unchanged(false, file_size, mtime_ns) {
         return .Unchanged
     }
     if prev.parsed_offset == 0 || prev.parsed_offset > file_size {
@@ -108,7 +152,7 @@ pub fn plan_archive_scan(
     let .Some(prev) = cp else {
         return .Rebase { generation: 0 }
     }
-    if prev.is_archive && prev.file_size == file_size && prev.mtime_ns == mtime_ns {
+    if prev.unchanged(true, file_size, mtime_ns) {
         .Unchanged
     } else {
         .Rebase { generation: prev.generation + 1 }

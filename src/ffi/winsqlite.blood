@@ -15,6 +15,7 @@ pub struct SpeedTagRow {
 @derive(Eq)
 pub struct SpeedTagBatch {
     pub rows: Vec<SpeedTagRow>
+    pub more: bool
     pub max_id: i64
     pub available: bool
 }
@@ -36,6 +37,12 @@ pub shareable extern service WinSqliteSys {
         mut out_max_id: i64,
     ) -> i32 = "hq_codex_poll_speed_tags"
 
+    priv fn legacy_speeds(
+        db_path: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "hq_codex_legacy_speeds"
+
     priv fn read_skydive_timestamps(
         db_path: [u8],
         since_ms: i64,
@@ -48,6 +55,7 @@ pub shareable extern service WinSqliteSys {
 pub shareable service SqliteRo {
     fn poll_speed_tags(db_path: str, after_id: i64, max_rows: u32) -> SpeedTagBatch
     fn read_skydive_timestamps(db_path: str, since_ms: i64) -> SkydiveTimestamps
+    fn legacy_speeds(db_path: str) -> Option<str>
 }
 
 priv fn parse_speed_tsv(text: str) -> Vec<SpeedTagRow> {
@@ -73,6 +81,17 @@ priv fn parse_speed_tsv(text: str) -> Vec<SpeedTagRow> {
 }
 
 pub layer WinSqliteRo: SqliteRo needs { WinSqliteSys } {
+    fn legacy_speeds(db_path: str) -> Option<str> {
+        provide { std.mem.Arena } {
+            let cap = 4_194_304u64
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let len = 0u64
+            let rc = WinSqliteSys.legacy_speeds(db_path, mut buf, mut len)
+            if rc != HQ_SQLITE_OK || len > cap { return .None }
+            (try std.text.from_utf8_slice(buf[0..len])).ok()
+        }
+    }
+
     fn poll_speed_tags(db_path: str, after_id: i64, max_rows: u32) -> SpeedTagBatch {
         let cap: u64 = 262144u64
         provide { std.mem.Arena } {
@@ -90,21 +109,22 @@ pub layer WinSqliteRo: SqliteRo needs { WinSqliteSys } {
                 mut max_id,
             )
             if rc == HQ_SQLITE_UNAVAILABLE {
-                return SpeedTagBatch { rows: [], max_id: after_id, available: false }
+                return SpeedTagBatch { rows: [], more: false, max_id: after_id, available: false }
             }
             if rc != HQ_SQLITE_OK || out_len > cap {
-                return SpeedTagBatch { rows: [], max_id: after_id, available: true }
+                return SpeedTagBatch { rows: [], more: false, max_id: after_id, available: true }
             }
             if out_len == 0u64 {
-                return SpeedTagBatch { rows: [], max_id, available: true }
+                return SpeedTagBatch { rows: [], more: row_count >= max_rows, max_id, available: true }
             }
             let text = try {
                 std.text.from_utf8_slice(buf[0u64..out_len])?
             } catch {
-                std.Malformed { .. } => return SpeedTagBatch { rows: [], max_id, available: true }
+                std.Malformed { .. } => return SpeedTagBatch { rows: [], more: row_count >= max_rows, max_id, available: true }
             }
             SpeedTagBatch {
                 rows: parse_speed_tsv(text),
+                more: row_count >= max_rows,
                 max_id,
                 available: true,
             }
@@ -139,10 +159,15 @@ pub layer WinSqliteRo: SqliteRo needs { WinSqliteSys } {
 
 /// Headless no-op stub for pure unit tests without `winsqlite3.dll`.
 pub layer StubSqliteRo: SqliteRo {
+    fn legacy_speeds(db_path: str) -> Option<str> {
+        let _ = db_path
+        .None
+    }
+
     fn poll_speed_tags(db_path: str, after_id: i64, max_rows: u32) -> SpeedTagBatch {
         let _ = db_path
         let _ = max_rows
-        SpeedTagBatch { rows: [], max_id: after_id, available: false }
+        SpeedTagBatch { rows: [], more: false, max_id: after_id, available: false }
     }
 
     fn read_skydive_timestamps(db_path: str, since_ms: i64) -> SkydiveTimestamps {

@@ -156,7 +156,7 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
 
     let amounts = codex_amounts(s, win, true)
     let history = amounts.reference.is_some()
-    let approx_mark = if history || win.approximate { "≈" } else { "" }
+    let approx_mark = if history || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
     let rem_c_str = match amounts.left {
         .Some(rc) => "${approx_mark}${codex_total(rc, s.usd)}"
         .None => t(lang, "校准中", "Learning")
@@ -280,7 +280,7 @@ priv fn draw_codex_ring_card(
             .Some(fc) => codex_amount(fc, s.usd)
             .None => "--"
         }
-        let approx_mark = if amounts.reference.is_some() || win.approximate { "≈" } else { "" }
+        let approx_mark = if amounts.reference.is_some() || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
 
         v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
             v.row("c_rem_row", ui.Box { align: .Center }) { mut v =>
@@ -344,7 +344,7 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         v.col("pulse_strip", ui.Box { gap: 5.0, style: well_st }) { mut v =>
             v.row("pulse_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 v.text("lbl", t(lang, "24h 消耗脉动", "24h Burn Pulse"), quiet_st)
-                draw_pill(mut v, "spd", label_speed(lang, s.snap.codex_speed_tier), c_accent_soft())
+                draw_pill(mut v, "spd", label_speed(lang, s.snap.codex_speed_tier, core.types.is_business_plan(s.snap.codex_plan_key), s.usd), c_accent_soft())
                 if !s.usd && s.snap.codex_7d.cache_share_pct is .Some(cs) {
                     draw_pill(mut v, "cache", t(lang, "缓存 ${fmt_pct_1dp(cs)}", "Cache ${fmt_pct_1dp(cs)}"), c_link())
                 }
@@ -658,8 +658,11 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                             let name_st = v.style(ui.Style { font: font_label(), color: .Some(c_text()) })
                             let name = if m.display_name.is_empty() { m.model } else { m.display_name }
                             v.text("name", name, name_st)
-                            if !s.usd && m.multiplier > 1u64 {
-                                draw_pill(mut v, "mult", "${m.multiplier}×", c_warn())
+                            if m.speed == .Fast {
+                                draw_pill(mut v, "mult", label_speed(lang, .Fast, m.multiplier == 1, s.usd), c_warn())
+                            } else if m.speed == .Ultrafast {
+                                let tier = if s.usd || m.unpriced { label_speed(lang, .Ultrafast, false, s.usd) } else { "${m.multiplier}×" }
+                                draw_pill(mut v, "mult", tier, c_warn())
                             }
                             v.space()
                             v.text("tok", fmt_tokens_compact(m.total_tokens), faint_st)

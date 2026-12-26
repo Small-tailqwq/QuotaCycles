@@ -1,4 +1,4 @@
-# Render the drop and pulse at native Windows icon sizes and embed them in the PE.
+# Embed the icon and opt into the Windows segment heap in the existing Blood manifest.
 param([Parameter(Mandatory)][string]$Path)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
@@ -8,6 +8,26 @@ using System;
 using System.Runtime.InteropServices;
 public static class HqIconResource {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr FindResourceEx(IntPtr module, IntPtr type, IntPtr id, ushort lang);
+    [DllImport("kernel32.dll")] static extern uint SizeofResource(IntPtr module, IntPtr res);
+    [DllImport("kernel32.dll")] static extern IntPtr LoadResource(IntPtr module, IntPtr res);
+    [DllImport("kernel32.dll")] static extern IntPtr LockResource(IntPtr res);
+    [DllImport("kernel32.dll")] static extern bool FreeLibrary(IntPtr module);
+    public static string ReadManifest(string path) {
+        // Load as data only. Blood emits the application manifest as RT_MANIFEST/1/en-US.
+        IntPtr module = LoadLibraryEx(path, IntPtr.Zero, 2);
+        if (module == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        try {
+            IntPtr res = FindResourceEx(module, (IntPtr)24, (IntPtr)1, 1033);
+            if (res == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            IntPtr ptr = LockResource(LoadResource(module, res));
+            if (ptr == IntPtr.Zero) throw new InvalidOperationException("Missing Blood manifest");
+            return Marshal.PtrToStringUTF8(ptr, (int)SizeofResource(module, res));
+        } finally { FreeLibrary(module); }
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     public static extern IntPtr BeginUpdateResource(string file, bool delete);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     public static extern bool UpdateResource(IntPtr handle, IntPtr type, IntPtr id, ushort lang, byte[] data, uint length);
@@ -16,13 +36,22 @@ public static class HqIconResource {
 }
 "@
 }
-function Write-HemoQuotaResource([int]$type, [int]$id, [byte[]]$data) {
-    if (![HqIconResource]::UpdateResource($handle, $type, $id, 0, $data, $data.Length)) {
+function Write-HemoQuotaResource([int]$type, [int]$id, [byte[]]$data, [uint16]$lang = 0) {
+    if (![HqIconResource]::UpdateResource($handle, $type, $id, $lang, $data, $data.Length)) {
         throw [ComponentModel.Win32Exception]::new()
     }
 }
 $sizes = 16,20,24,32,40,48,64,128,256
-$handle = [HqIconResource]::BeginUpdateResource((Resolve-Path $Path).Path, $false)
+$exe = (Resolve-Path -LiteralPath $Path).Path
+[xml]$manifest = [HqIconResource]::ReadManifest($exe)
+$settings = $manifest.SelectSingleNode("//*[local-name()='windowsSettings']")
+if (!$settings) { throw "Expected Blood windowsSettings in the application manifest." }
+if (!$settings.SelectSingleNode("*[local-name()='heapType']")) {
+    $heap = $manifest.CreateElement("heapType", "http://schemas.microsoft.com/SMI/2020/WindowsSettings")
+    $heap.InnerText = "SegmentHeap"
+    [void]$settings.AppendChild($heap)
+}
+$handle = [HqIconResource]::BeginUpdateResource($exe, $false)
 if (!$handle) { throw [ComponentModel.Win32Exception]::new() }
 $discard = $true
 $group = [IO.MemoryStream]::new()
@@ -69,6 +98,7 @@ try {
         }
     }
     Write-HemoQuotaResource 14 101 $group.ToArray()
+    Write-HemoQuotaResource 24 1 ([Text.Encoding]::UTF8.GetBytes($manifest.OuterXml)) 1033
     $discard = $false
 } finally {
     $writer.Dispose()

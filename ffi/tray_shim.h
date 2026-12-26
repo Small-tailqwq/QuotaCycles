@@ -17,7 +17,7 @@ enum {
 // installs Shell_NotifyIconW with the embedded icon or a procedural status drop,
 // and handles left-click (toggle dashboard) + right-click context menu.
 // Returns 0 on success, negative on error.
-void hq_wake_ui(void);
+void hq_refresh_ready(uint64_t mapped_bytes);
 void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud, uint32_t usd);
 int32_t hq_tray_init(const uint8_t *tooltip_ptr, size_t tooltip_len, uint64_t wake_hwnd);
 

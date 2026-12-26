@@ -225,8 +225,8 @@ pub fn observe_week(
     })
 }
 
-/// Add a usage event into the 1-second-precision `CodexHistory.usage` bucket table.
-/// Exact port of `addHistoryUsage` in `src/main/providers/codex/cycleHistory.ts`.
+/// Coalesce adjacent events only within the same speed provenance. Two turns
+/// in one second can acquire different tiers after the file has been scanned.
 pub fn add_history_usage(
     mut history: CodexHistory,
     timestamp_ms: i64,
@@ -236,12 +236,14 @@ pub fn add_history_usage(
     cached: u64,
     output: u64,
     cost_usd: f64,
+    merge_tail: bool,
 ) {
     let sec_ms: i64 = (timestamp_ms / 1000) * 1000
     let added_tokens: u64 = input + cached + output
     if added_tokens == 0 { return }
 
-    for i in 0..history.usage.len() {
+    if merge_tail && !history.usage.is_empty() {
+        let i = history.usage.len() - 1
         if history.usage[i].timestamp_ms == sec_ms
             && history.usage[i].model == model
             && history.usage[i].speed == speed {
@@ -388,25 +390,30 @@ priv fn confirmed_early_close(old: ResetCluster, next: ResetCluster, cut: i64, l
     false
 }
 
-/// Replay weekly Codex cycles from historical per-session limit samples & 1-second usage buckets.
-/// Preserve half-open usage windows while checking late observations separately.
+/// Sort positions rather than copying the entire token and model history for each account.
+@derive(Copy)
+priv struct BucketRef {
+    timestamp_ms: i64
+    history: u64
+    bucket: u64
+}
+
+/// Replay a group's weekly cycles without copying neighboring accounts.
+/// Keep usage windows half-open and check late observations separately.
 pub fn replay_weeks(
     previous: [core.types.CycleReport],
     histories: [CodexHistory],
+    indexes: [u64],
     now_ms: i64,
     active_reset: Option<i64>,
     include_open: bool,
 ) -> Vec<core.types.CycleReport> {
     let all_limits: Vec<LimitSample> = []
-    let all_usage: Vec<HistoryBucket> = []
-    for h in histories {
-        if h.external { continue }
-        for s in h.limits {
-            all_limits.push(s.clone())
-        }
-        for b in h.usage {
-            all_usage.push(b.clone())
-        }
+    let usage_count: u64 = 0
+    for i in indexes {
+        if i >= histories.len || histories[i].external { continue }
+        for s in histories[i].limits { all_limits.push(s.clone()) }
+        usage_count += histories[i].usage.len()
     }
 
     let weeks: Vec<ResetCluster> = cluster_weeks(all_limits.view_of(), active_reset)
@@ -416,6 +423,13 @@ pub fn replay_weeks(
         return unchanged
     }
 
+    let all_usage: Vec<BucketRef> = Vec.with_capacity(usage_count)
+    for i in indexes {
+        if i >= histories.len || histories[i].external { continue }
+        for j in 0..histories[i].usage.len() {
+            all_usage.push(BucketRef { timestamp_ms: histories[i].usage[j].timestamp_ms, history: i, bucket: j })
+        }
+    }
     all_usage.sort_by { a, b =>
         if a.timestamp_ms < b.timestamp_ms { Ordering.Less }
         else if a.timestamp_ms > b.timestamp_ms { Ordering.Greater }
@@ -497,20 +511,15 @@ pub fn replay_weeks(
         while cursor < all_usage.len() && all_usage[cursor].timestamp_ms < end_ms {
             let row_ts: i64 = all_usage[cursor].timestamp_ms
             if row_ts >= start_ms {
-                let b_model: str = all_usage[cursor].model.clone()
-                let b_speed: core.types.CodexSpeed = all_usage[cursor].speed
-                let b_in: u64 = all_usage[cursor].input
-                let b_cached: u64 = all_usage[cursor].cached
-                let b_out: u64 = all_usage[cursor].output
-                let b_tok: u64 = all_usage[cursor].tokens
-                let b_cost: f64 = all_usage[cursor].cost_usd
+                let entry = all_usage[cursor]
+                let bucket = histories[entry.history].usage[entry.bucket]
                 let matched: bool = for mi in 0..models.len() {
-                    if models[mi].model == b_model && models[mi].speed == b_speed {
-                        models[mi].input += b_in
-                        models[mi].cached += b_cached
-                        models[mi].output += b_out
-                        models[mi].tokens += b_tok
-                        models[mi].cost_usd += b_cost
+                    if models[mi].model == bucket.model && models[mi].speed == bucket.speed {
+                        models[mi].input += bucket.input
+                        models[mi].cached += bucket.cached
+                        models[mi].output += bucket.output
+                        models[mi].tokens += bucket.tokens
+                        models[mi].cost_usd += bucket.cost_usd
                         break true
                     }
                 } else {
@@ -518,15 +527,15 @@ pub fn replay_weeks(
                 }
                 if !matched {
                     models.push(core.types.CycleModel {
-                        model: b_model,
-                        speed: b_speed,
+                        model: bucket.model.clone(),
+                        speed: bucket.speed,
                         business,
                         has_counts: true,
-                        input: b_in,
-                        cached: b_cached,
-                        output: b_out,
-                        tokens: b_tok,
-                        cost_usd: b_cost,
+                        input: bucket.input,
+                        cached: bucket.cached,
+                        output: bucket.output,
+                        tokens: bucket.tokens,
+                        cost_usd: bucket.cost_usd,
                     })
                 }
             }

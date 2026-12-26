@@ -1,0 +1,96 @@
+namespace app.service
+
+priv fn speed_window(cp: ingest.checkpoint.FileCheckpoint, pct: f64, plan: str) -> app.state.CodexWindowView {
+    let start = cp.history.usage[0].timestamp_ms
+    build_codex_window_view(
+        core.cycles.CODEX_7D_KEY, "7d", core.types.SEVEN_DAYS_MS,
+        .Some(pct), start + core.types.SEVEN_DAYS_MS, plan, .None,
+        [cp.clone()], .None, app.state.AppConfig {}, start + 120_000,
+    )
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    a < b + 0.000001 && a > b - 0.000001
+}
+
+test "Codex: late priority survives a restart and only reprices its own turn in a shared second" {
+    provide { std.sys.MemFs } {
+        let p = "/turns.jsonl"
+        let meta = r#"{"type":"session_meta","payload":{"id":"thread","model":"gpt-6.3-astra"}}"#
+        let first = r#"{"type":"token_usage_record","timestamp":"2026-12-20T10:01:00.100Z","payload":{"thread_id":"thread","turn_id":"first","response_id":"r1","usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000,"reasoning_output_tokens":2000},"thread_token_usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000}}}"#
+        let second = r#"{"type":"token_usage_record","timestamp":"2026-12-20T10:01:00.900Z","payload":{"thread_id":"thread","turn_id":"second","response_id":"r2","usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000},"thread_token_usage":{"input_tokens":200000,"cached_input_tokens":120000,"output_tokens":20000}}}"#
+        let raw = "$meta\n$first\n$second\n"
+        std.sys.Fs.write(p, std.bytes.of_str(raw))?
+        let ids = core.accounting.IdentityIndex.new(0)
+        let empty = ingest.speed_journal.SpeedJournalIndex.empty()
+        let cold = ingest.codex_scanner.scan_codex_file(p, "codex:thread", .None, mut ids, empty, 0)?
+        assert cold.events_added == 2 && cold.checkpoint.speed_runs.len() == 2
+        let untagged = speed_window(cold.checkpoint, 15.0, "pro100")
+        assert untagged.unknown_speed && near(untagged.used_c, 37.2)
+
+        let ledger = store.snapshot.PersistedLedger {
+            checkpoints: [cold.checkpoint],
+            ..store.snapshot.PersistedLedger {}
+        }
+        let bytes = store.snapshot.encode_ledger(ledger)
+        let .Some(loaded) = store.snapshot.decode_ledger(bytes.view_of()) else { assert false; return }
+        let journal = ingest.speed_journal.SpeedJournal {
+            entries: [
+                ingest.speed_journal.SpeedTurnEntry { thread_id: "thread", turn_id: "first", speed: .Fast, conflicted: false },
+                ingest.speed_journal.SpeedTurnEntry { thread_id: "thread", turn_id: "second", speed: .Standard, conflicted: false },
+            ],
+            cursor_id: 5,
+        }
+        let warm = ingest.codex_scanner.scan_codex_file(p, "codex:thread", .Some(loaded.checkpoints[0].clone()), mut ids, journal.build_index(), 0)?
+        assert warm.skipped_unchanged && warm.bytes_read == 0 && warm.events_added == 0
+        let win = speed_window(warm.checkpoint, 15.0, "pro100")
+        assert !win.unknown_speed && win.models.len() == 2
+        assert win.models[0].speed == .Fast && win.models[0].multiplier == 2
+        assert win.models[0].input_tokens == 40_000 && win.models[0].cached_tokens == 60_000
+        assert win.models[0].output_tokens == 10_000 && win.models[0].total_tokens == 110_000
+        assert win.models[1].speed == .Standard && win.models[1].total_tokens == 110_000
+        assert near(win.used_c, 55.8) && near(win.cache_c, 1.8)
+        assert near(win.est_full_c ?? 0.0, 372.0) && near(win.remaining_c ?? 0.0, 316.2)
+        assert near(win.cost_usd, 1.488) && near(win.cost_usd, untagged.cost_usd)
+
+        let business = speed_window(warm.checkpoint, 10.0, "business")
+        assert business.models.len() == 2 && near(business.used_c, 37.2)
+        assert business.models[0].multiplier == 1 && business.models[1].multiplier == 1
+        let api = app.state.ApiView {}
+        let (_, tier) = build_burn_curve(mut api, win.start_ms, win.resets_at_ms, false, [warm.checkpoint.clone()], .None, win.start_ms + 1000)
+        assert tier == .Mixed
+
+        // An archive takes over after logs_2.sqlite has rotated away the tags.
+        let z = "/turns.jsonl.zst"
+        std.sys.Fs.write(z, std.compress.zstd.compress(std.bytes.of_str(raw).view_of()))?
+        let archived = ingest.codex_scanner.scan_codex_file(z, "codex:thread", .Some(warm.checkpoint), mut ids, empty, 0)?
+        assert archived.events_added == 2
+        assert near(speed_window(archived.checkpoint, 15.0, "pro100").used_c, 55.8)
+        journal.entries[0].conflicted = true
+        archived.checkpoint.reconcile_speeds(journal.build_index())
+        assert archived.checkpoint.history.usage[0].speed == .Unknown
+        assert near(speed_window(archived.checkpoint, 15.0, "pro100").used_c, 37.2)
+    }
+}
+
+test "Codex: a notification and its late detailed Fast alias are one charge" {
+    let cp = ingest.checkpoint.FileCheckpoint { source_id: "codex:th", ..ingest.checkpoint.FileCheckpoint {} }
+    let ids = core.accounting.IdentityIndex.new(0)
+    let empty = ingest.speed_journal.SpeedJournalIndex.empty()
+    let meta = r#"{"type":"session_meta","payload":{"id":"th","model":"gpt-6.3-astra"}}"#
+    let begin = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#
+    let context = r#"{"type":"turn_context","payload":{"turn_id":"t","service_tier":"default"}}"#
+    let notif = r#"{"type":"event_msg","timestamp":"2026-12-20T10:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000},"total_token_usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000}}}}"#
+    let detail = r#"{"type":"token_usage_record","timestamp":"2026-12-20T10:00:00Z","payload":{"thread_id":"th","turn_id":"t","response_id":"r","service_tier":" Priority ","usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000},"thread_token_usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":10000}}}"#
+    for line in [meta, begin, context, notif] {
+        let _ = ingest.codex_scanner.scan_codex_line(mut cp, std.bytes.of_str(line).view_of(), line.len(), mut ids, empty, 0)
+    }
+    assert cp.history.usage.len() == 1 && cp.history.usage[0].speed == .Standard
+    for _ in 0..2 {
+        assert !ingest.codex_scanner.scan_codex_line(mut cp, std.bytes.of_str(detail).view_of(), detail.len(), mut ids, empty, 0)
+    }
+    let win = speed_window(cp, 10.0, "pro100")
+    assert cp.history.usage.len() == 1 && cp.history.usage[0].speed == .Fast
+    assert near(win.used_c, 37.2) && near(win.est_full_c ?? 0.0, 372.0)
+    assert near(win.remaining_c ?? 0.0, 334.8) && near(win.cost_usd, 0.744)
+}

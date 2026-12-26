@@ -1,6 +1,6 @@
 namespace app.state
 
-/// Parallel to the displayed cycle points, outside the packed v4 ledger.
+/// Parallel to the displayed cycle points, outside the packed ledger.
 @derive(Copy, Default)
 pub struct ApiWeek {
     pub used: f64 = 0.0

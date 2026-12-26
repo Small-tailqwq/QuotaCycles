@@ -208,13 +208,52 @@ priv fn observe_rate_limits(
     }
 }
 
+/// A notification can precede the matching structured request. Accept the
+/// latter's speed without billing its tokens a second time. A bare alias to
+/// an older cumulative total is not enough evidence to change the last row.
+priv fn resolve_detail_speed(
+    mut cp: ingest.checkpoint.FileCheckpoint,
+    payload: std.json.Cursor,
+    decision: core.accounting.CodexUsageDecision,
+    idx: ingest.speed_journal.SpeedJournalIndex,
+) {
+    let i = cp.speed_runs.len()
+    let floor = if i > core.accounting.CODEX_RECENT_OBSERVATIONS { i - core.accounting.CODEX_RECENT_OBSERVATIONS } else { 0u64 }
+    while i > floor {
+        i -= 1
+        let .Some(pending) = cp.speed_runs[i].pending else { continue }
+        let same_observation = !pending.observation.is_empty() && decision.observation_key == .Some(pending.observation)
+        if !same_observation {
+            if pending.request != decision.identity_key { continue }
+            let .Some(total) = opt_obj_lenient(payload, "thread_token_usage") else { continue }
+            if cp.accounting.total.is_none() || extract_token_vector(total) != cp.accounting.total { continue }
+        }
+        let pos = cp.speed_runs[i].first
+        if pos >= cp.history.usage.len() || cp.speed_runs[i].end != pos + 1 { return }
+        let speed = core.types.parse_codex_speed(opt_str_lenient(payload, "service_tier"))
+        if speed != .Unknown || (cp.speed_runs[i].thread_id.is_empty() && cp.history.usage[pos].speed != .Unknown) {
+            if speed != .Unknown { cp.history.usage[pos].speed = speed }
+            let _ = (try cp.speed_runs.remove(i)).ok()
+        } else {
+            let turn = opt_str_lenient(payload, "turn_id")
+            let thread = opt_str_lenient(payload, "thread_id")
+            if turn.is_empty() { return }
+            cp.speed_runs[i].turn_id = turn
+            if !thread.is_empty() { cp.speed_runs[i].thread_id = thread }
+            cp.speed_runs[i].pending = .None
+            cp.history.usage[pos].speed = idx.lookup(cp.speed_runs[i].thread_id, cp.speed_runs[i].turn_id)
+        }
+        return
+    }
+}
+
 /// Process a single Codex JSONL line via zero-copy `std.json.Cursor`.
 /// Returns `true` if a new counted usage event was recorded.
 pub fn scan_codex_line(
     mut cp: ingest.checkpoint.FileCheckpoint,
     line_bytes: [u8],
     offset_after_line: u64,
-    mut identities: Map<str, str>,
+    mut identities: core.accounting.IdentityIndex,
     journal_idx: ingest.speed_journal.SpeedJournalIndex,
     fallback_ts_ms: i64,
 ) -> bool {
@@ -393,22 +432,26 @@ pub fn scan_codex_line(
     }
 
     if decision.kind == .Alias {
+        if is_structured && !cp.speed_runs.is_empty() {
+            resolve_detail_speed(mut cp, payload, decision, journal_idx)
+        }
         if decision.observation_key is .Some(ok) {
-            identities.insert(ok, cp.source_id.clone())
+            identities.record(ok, cp.source_id)
         }
         if decision.response_key is .Some(rk) {
-            identities.insert(rk, cp.source_id.clone())
+            identities.record(rk, cp.source_id)
         }
         return false
     }
 
+    let pending_observation = if is_notif { decision.observation_key.clone() ?? "" } else { "" }
     // Register newly accepted identity keys.
-    identities.insert(decision.identity_key.clone(), cp.source_id.clone())
+    identities.record(decision.identity_key.clone(), cp.source_id)
     if decision.observation_key is .Some(ok) {
-        identities.insert(ok, cp.source_id.clone())
+        identities.record(ok, cp.source_id)
     }
     if decision.response_key is .Some(rk) {
-        identities.insert(rk, cp.source_id.clone())
+        identities.record(rk, cp.source_id)
     }
 
     // Resolve model slug.
@@ -429,17 +472,26 @@ pub fn scan_codex_line(
         cp.raw_model = model.clone()
     }
 
-    // Resolve speed tier: payload.service_tier -> turn_tier (same turn) -> SpeedJournal lookup.
-    let p_turn: str = opt_str_lenient(payload, "turn_id")
-    let turn: str = if !p_turn.is_empty() { p_turn } else { cp.speed_turn.clone() }
-    let p_tier: str = opt_str_lenient(payload, "service_tier")
-    let speed: core.types.CodexSpeed = if !p_tier.is_empty() {
-        core.types.parse_codex_speed(p_tier)
-    } else if turn == cp.speed_turn && !cp.turn_tier.is_empty() {
-        core.types.parse_codex_speed(cp.turn_tier)
-    } else {
-        journal_idx.lookup(cp.accounting.session_id, turn)
+    // Never apply the current mode to an entire file. A structured record may
+    // describe a different turn from the most recent context in the stream.
+    let p_turn = opt_str_lenient(payload, "turn_id")
+    let turn = if !p_turn.is_empty() { p_turn } else { cp.speed_turn.clone() }
+    let p_thread = opt_str_lenient(payload, "thread_id")
+    let thread = if !p_thread.is_empty() { p_thread } else { cp.accounting.session_id.clone() }
+    let direct = core.types.parse_codex_speed(opt_str_lenient(payload, "service_tier"))
+    let speed = direct
+    if speed == .Unknown && turn == cp.speed_turn && (thread == cp.accounting.session_id || cp.accounting.session_id.is_empty()) {
+        speed = core.types.parse_codex_speed(cp.turn_tier)
     }
+    let pending: Option<ingest.checkpoint.PendingSpeed> = if is_notif && direct == .Unknown {
+        .Some(ingest.checkpoint.PendingSpeed {
+            observation: pending_observation,
+            request: decision.request_id,
+        })
+    } else { .None }
+    let from_journal = speed == .Unknown && !turn.is_empty() && !thread.is_empty()
+    if from_journal { speed = journal_idx.lookup(thread, turn) }
+    let track = from_journal || pending.is_some()
 
     // Split raw input into non-cached input and cached input; output already includes reasoning.
     let raw_in: u64 = decision.usage.input
@@ -456,6 +508,11 @@ pub fn scan_codex_line(
         out_tok,
         0,
     )
+    let first = cp.history.usage.len()
+    let n = cp.speed_runs.len()
+    let tail_tracked = n > 0 && cp.speed_runs[n - 1].end == first
+    let extend = from_journal && tail_tracked && pending.is_none() && cp.speed_runs[n - 1].pending.is_none()
+        && cp.speed_runs[n - 1].thread_id == thread && cp.speed_runs[n - 1].turn_id == turn
     core.cycles.add_history_usage(
         mut cp.history,
         observed_at_ms,
@@ -465,7 +522,18 @@ pub fn scan_codex_line(
         cached_in,
         out_tok,
         cost_usd,
+        extend || (!tail_tracked && !track),
     )
+    if extend {
+        cp.speed_runs[n - 1].end = cp.history.usage.len()
+    } else if track {
+        // A context-priced notification waits only for direct request detail.
+        // Without a journal key, SQLite cannot override its explicit context.
+        cp.speed_runs.push(ingest.checkpoint.SpeedRun {
+            thread_id: if from_journal { thread } else { "" },
+            turn_id: turn, first, end: cp.history.usage.len(), pending,
+        })
+    }
     true
 }
 
@@ -474,7 +542,7 @@ pub fn scan_codex_file(
     file_path: str,
     source_id: str,
     prev_cp: Option<ingest.checkpoint.FileCheckpoint>,
-    mut identities: Map<str, str>,
+    mut identities: core.accounting.IdentityIndex,
     journal_idx: ingest.speed_journal.SpeedJournalIndex,
     now_ms: i64,
 ) -> CodexScanOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
@@ -484,8 +552,13 @@ pub fn scan_codex_file(
     let fallback_ts_ms: i64 = if mtime_ns > 0 { mtime_ns / 1_000_000 } else { now_ms }
     let is_archive: bool = ingest.zstd_stream.is_codex_archive(file_path)
 
+    let repair = match prev_cp {
+        .Some(old) => old.needs_speed_index(journal_idx),
+        .None => false,
+    }
     if is_archive {
         let plan: ingest.checkpoint.ScanStartPlan = ingest.checkpoint.plan_archive_scan(prev_cp, file_size, mtime_ns)
+        if repair && prev_cp is .Some(old) { plan = .Rebase { generation: old.generation } }
         if plan is .Unchanged {
             let .Some(existing) = prev_cp else {
                 return CodexScanOutcome {
@@ -495,13 +568,16 @@ pub fn scan_codex_file(
                     events_added: 0,
                 }
             }
+            let retained = existing.clone()
+            retained.reconcile_speeds(journal_idx)
             return CodexScanOutcome {
-                checkpoint: existing.clone(),
+                checkpoint: retained,
                 skipped_unchanged: true,
                 bytes_read: 0,
                 events_added: 0,
             }
         }
+        if prev_cp is .Some(old) { identities.forget_previous(source_id, old.accounting.recent.view_of()) }
         let gen: u64 = match plan {
             .Rebase { generation } => generation,
             _ => 0,
@@ -598,6 +674,7 @@ pub fn scan_codex_file(
             pending_base_offset += split.consumed_bytes
         }
         cp.parsed_offset = pending_base_offset
+        if prev_cp is .Some(old) { ingest.legacy_speeds.preserve(old, mut cp, journal_idx) }
         return CodexScanOutcome {
             checkpoint: cp,
             skipped_unchanged: false,
@@ -613,6 +690,7 @@ pub fn scan_codex_file(
     }
 
     let plan: ingest.checkpoint.ScanStartPlan = ingest.checkpoint.plan_jsonl_scan(prev_cp, fd, file_size, mtime_ns)?
+    if repair && prev_cp is .Some(old) { plan = .Rebase { generation: old.generation } }
     if plan is .Unchanged {
         let .Some(existing) = prev_cp else {
             return CodexScanOutcome {
@@ -622,8 +700,10 @@ pub fn scan_codex_file(
                 events_added: 0,
             }
         }
+        let retained = existing.clone()
+        retained.reconcile_speeds(journal_idx)
         return CodexScanOutcome {
-            checkpoint: existing.clone(),
+            checkpoint: retained,
             skipped_unchanged: true,
             bytes_read: 0,
             events_added: 0,
@@ -646,6 +726,7 @@ pub fn scan_codex_file(
         },
         .Rebase { generation } => {
             start_offset = 0
+            if prev_cp is .Some(old) { identities.forget_previous(source_id, old.accounting.recent.view_of()) }
             ingest.checkpoint.FileCheckpoint {
                 source_id: source_id.clone(),
                 file_path: file_path.clone(),
@@ -657,6 +738,7 @@ pub fn scan_codex_file(
         .Unchanged => ingest.checkpoint.FileCheckpoint {},
     }
 
+    if start_offset > 0 { cp.reconcile_speeds(journal_idx) }
     let cursor: u64 = start_offset
     let bytes_read: u64 = 0
     let events_added: u64 = 0
@@ -724,6 +806,9 @@ pub fn scan_codex_file(
     cp.parsed_offset = final_offset
     cp.head_hash_4k = anchors.0
     cp.tail_hash_4k = anchors.1
+    if start_offset == 0 && prev_cp is .Some(old) {
+        ingest.legacy_speeds.preserve(old, mut cp, journal_idx)
+    }
 
     CodexScanOutcome {
         checkpoint: cp,

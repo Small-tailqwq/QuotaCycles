@@ -211,6 +211,43 @@ priv fn remember_key(mut state: CodexAccountingState, key: Option<str>) {
     }
 }
 
+/// Deduplication keys are global, but thousands of them can have the same
+/// owner. Store each source string once and use a dense ID for its entries.
+pub struct IdentityIndex {
+    priv sources: Map<str, u64>
+    priv owners: Map<str, u64>
+}
+
+pub fn IdentityIndex.new(expected: u64) -> IdentityIndex {
+    IdentityIndex { sources: Map.new(), owners: Map.with_capacity(expected) }
+}
+
+pub fn IdentityIndex.record(mut index: IdentityIndex, move key: str, source: str) {
+    let id = match index.sources.get_cloned(source) {
+        .Some(existing) => existing
+        .None => {
+            let next = index.sources.len()
+            index.sources.insert(source.clone(), next)
+            next
+        }
+    }
+    index.owners.insert(move key, id)
+}
+
+/// A rebase replaces this source's buckets. Its prior observation keys must
+/// not suppress those same requests when replaying the new file or archive.
+pub fn IdentityIndex.forget_previous(mut index: IdentityIndex, source: str, recent: [str]) {
+    for k in recent {
+        if index.owned_by(k, source) == .Some(true) { let _ = index.owners.remove(k) }
+    }
+}
+
+/// None for an unseen key, true for this source, false for a different source.
+priv fn IdentityIndex.owned_by(index: IdentityIndex, key: str, source: str) -> Option<bool> {
+    let .Some(owner) = index.owners.get_cloned(key) else { return .None }
+    .Some(index.sources.get_cloned(source) == .Some(owner))
+}
+
 /// Core v4 Codex token accounting state machine.
 /// Exact port of `codexUsageDecision` in `src/main/providers/codex/accounting.ts`.
 /// `identities` maps known global identity keys -> owning `source_id`.
@@ -219,7 +256,7 @@ pub fn codex_usage_decision(
     event: CodexEvent,
     source_id: str,
     physical_id: str,
-    identities: Map<str, str>,
+    identities: IdentityIndex,
 ) -> Option<CodexUsageDecision> {
     let structured: bool = false
     let timestamp_raw: str = ""
@@ -297,8 +334,8 @@ pub fn codex_usage_decision(
         .None
     }
 
-    let response_owner: Option<str> = match response_id {
-        .Some(rid) => identities.get_cloned(rid),
+    let response_owner: Option<bool> = match response_id {
+        .Some(rid) => identities.owned_by(rid, source_id),
         .None => .None,
     }
     let already_executed: bool = match response_id {
@@ -367,12 +404,12 @@ pub fn codex_usage_decision(
         .None
     }
 
-    let obs_owner: Option<str> = match observation_key {
-        .Some(ok) => identities.get_cloned(ok),
-        .None => .None,
+    let obs_owned: bool = match observation_key {
+        .Some(ok) => identities.owners.contains(ok),
+        .None => false,
     }
     let obs_repeated: bool = match observation_key {
-        .Some(ok) => state_has_recent(state, ok) || obs_owner.is_some(),
+        .Some(ok) => state_has_recent(state, ok) || obs_owned,
         .None => false,
     }
 
@@ -405,13 +442,10 @@ pub fn codex_usage_decision(
         }
     }
 
-    if obs_owner.is_some() && observation_key is .Some(ok) {
+    if obs_owned && observation_key is .Some(ok) {
         if total is .Some(t) {
             let last_owned_elsewhere: bool = match state.last_entry_id {
-                .Some(lid) => match identities.get_view(lid) {
-                    .Some(owner) => owner != source_id,
-                    .None => true,
-                },
+                .Some(lid) => identities.owned_by(lid, source_id) != .Some(true),
                 .None => true,
             }
             let forward: bool = match state.total {
@@ -444,7 +478,7 @@ pub fn codex_usage_decision(
 
     if response_id.is_none() && obs_repeated { return .None }
 
-    if response_owner is .Some(ro) && ro != source_id {
+    if response_owner == .Some(false) {
         if total is .Some(t) {
             let forward: bool = match state.total {
                 .Some(st) => vec_ge_io(t, st),
@@ -600,4 +634,17 @@ pub fn codex_usage_decision(
         observation_key,
         response_key: out_response_key,
     })
+}
+
+test "deduplication index distinguishes missing, same-source and cross-source usage" {
+    let ids = IdentityIndex.new(1)
+    assert ids.owned_by("a", "first") == .None
+    ids.record("a", "first")
+    ids.record("b", "first")
+    assert ids.sources.len() == 1 && ids.owners.len() == 2
+    assert ids.owned_by("a", "second") == .Some(false)
+    ids.record("a", "second")
+    assert ids.owned_by("a", "first") == .Some(false)
+    assert ids.owned_by("b", "first") == .Some(true)
+    assert ids.owned_by("a", "second") == .Some(true)
 }

@@ -1,0 +1,134 @@
+namespace ingest.legacy_speeds
+
+/// QuotaCycles v1 saved per-request speeds even after feedback logs rotated.
+/// A source ID and full token fingerprint are required. Never import any
+/// tokens, account identifiers, percentages or cycle totals from that index.
+priv fn key(
+    cp: ingest.checkpoint.FileCheckpoint,
+    i: u64,
+    mut run: u64,
+    include_turn: bool,
+) -> str {
+    while run < cp.speed_runs.len() && cp.speed_runs[run].end <= i { run += 1 }
+    let b = cp.history.usage[i]
+    let base = "${cp.source_id}\t${b.timestamp_ms / 1000}:${b.model}:${b.input}:${b.cached}:${b.output}"
+    if include_turn && run < cp.speed_runs.len() && cp.speed_runs[run].first <= i {
+        let r = cp.speed_runs[run]
+        return "$base\t${r.thread_id}\t${r.turn_id}"
+    }
+    base
+}
+
+priv fn match_saved(
+    mut cp: ingest.checkpoint.FileCheckpoint,
+    idx: ingest.speed_journal.SpeedJournalIndex,
+    saved: Map<str, core.types.CodexSpeed>,
+    include_turn: bool,
+) {
+    let positions: Map<str, u64> = Map.new()
+    let n = cp.history.usage.len()
+    let run = 0u64
+    for i in 0..n {
+        let fingerprint = key(cp, i, mut run, include_turn)
+        if !saved.contains(fingerprint) { continue }
+        // Ambiguous matches (including two turns in one second) are skipped.
+        let pos = if positions.contains(fingerprint) { n } else { i }
+        positions.insert(fingerprint, pos)
+    }
+    run = 0
+    for i in 0..n {
+        if cp.history.usage[i].speed != .Unknown { continue }
+        let fingerprint = key(cp, i, mut run, include_turn)
+        if positions.get_cloned(fingerprint) != .Some(i) { continue }
+        if run < cp.speed_runs.len() && cp.speed_runs[run].first <= i {
+            let r = cp.speed_runs[run]
+            if idx.observed(r.thread_id, r.turn_id).is_some() { continue }
+        }
+        if saved.get_cloned(fingerprint) is .Some(speed) { cp.history.usage[i].speed = speed }
+    }
+}
+
+/// Compression can replace the original rollout after the SQLite journal
+/// has expired. Preserve earlier confirmed tiers on exact one-to-one matches.
+pub fn preserve(
+    previous: ingest.checkpoint.FileCheckpoint,
+    mut fresh: ingest.checkpoint.FileCheckpoint,
+    idx: ingest.speed_journal.SpeedJournalIndex,
+) {
+    if previous.source_id != fresh.source_id || previous.history.account_hash != fresh.history.account_hash { return }
+    let saved: Map<str, core.types.CodexSpeed> = Map.new()
+    let include_turn = !previous.legacy_untracked
+    let run = 0u64
+    for i in 0..previous.history.usage.len() {
+        let b = previous.history.usage[i]
+        if b.speed == .Unknown { continue }
+        let fingerprint = key(previous, i, mut run, include_turn)
+        let speed = if saved.contains(fingerprint) { core.types.CodexSpeed.Unknown } else { b.speed }
+        saved.insert(fingerprint, speed)
+    }
+    if saved.len() > 0 { match_saved(mut fresh, idx, saved, include_turn) }
+}
+
+priv fn restore_rows(
+    mut checkpoints: Vec<ingest.checkpoint.FileCheckpoint>,
+    idx: ingest.speed_journal.SpeedJournalIndex,
+    rows: str,
+) {
+    let sources: Set<str> = Set.new()
+    let saved: Map<str, core.types.CodexSpeed> = Map.new()
+    for line in rows.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 || !parts[0].starts_with("codex:") { continue }
+        let speed = core.types.parse_codex_speed(parts[2])
+        if speed != .Fast && speed != .Ultrafast { continue }
+        let _ = sources.insert(parts[0].clone())
+        let fingerprint = "${parts[0]}\t${parts[1]}"
+        if saved.contains(fingerprint) { speed = .Unknown }
+        saved.insert(fingerprint, speed)
+    }
+    for cp in mut checkpoints {
+        if sources.contains(cp.source_id) { match_saved(mut cp, idx, saved, false) }
+    }
+}
+
+pub fn restore(
+    mut checkpoints: Vec<ingest.checkpoint.FileCheckpoint>,
+    idx: ingest.speed_journal.SpeedJournalIndex,
+    mut stamp: i64,
+) needs { std.sys.Env, std.sys.Fs, hemoquota.ffi.SqliteRo } {
+    if checkpoints.is_empty() { return }
+    let .Some(base) = std.sys.Env.var("APPDATA") else { return }
+    let db = std.path.join(std.path.join(base, "QuotaCycles"), "usage-index.sqlite")
+    let .Some(st) = (try std.sys.Fs.stat(db)).ok() else { return }
+    if st.modified.ns == stamp { return }
+    let .Some(rows) = hemoquota.ffi.SqliteRo.legacy_speeds(db) else { return }
+    restore_rows(mut checkpoints, idx, rows)
+    stamp = st.modified.ns
+}
+
+test "legacy speeds: require an unambiguous source and token match, keep explicit and conflicting tiers" {
+    let cp = ingest.checkpoint.FileCheckpoint { source_id: "codex:a", ..ingest.checkpoint.FileCheckpoint {} }
+    for i in [1i64, 2, 3, 4, 5, 6, 6] {
+        let speed = if i == 4 { core.types.CodexSpeed.Standard } else { core.types.CodexSpeed.Unknown }
+        core.cycles.add_history_usage(mut cp.history, i * 1000, "m", speed, 1, 2, 3, 0.25, false)
+    }
+    cp.speed_runs.push(ingest.checkpoint.SpeedRun {
+        thread_id: "a", turn_id: "t", first: 4, end: 5, pending: .None,
+    })
+    let journal = ingest.speed_journal.SpeedJournal {
+        entries: [ingest.speed_journal.SpeedTurnEntry { thread_id: "a", turn_id: "t", speed: .Unknown, conflicted: true }],
+        cursor_id: 1,
+    }
+    let rows = "codex:a\t1:m:1:2:3\tFast\ncodex:b\t2:m:1:2:3\tFast\ncodex:a\t3:m:1:2:4\tFast\ncodex:a\t4:m:1:2:3\tFast\ncodex:a\t5:m:1:2:3\tFast\ncodex:a\t6:m:1:2:3\tFast\n"
+    let cps: Vec<ingest.checkpoint.FileCheckpoint> = [cp]
+    for _ in 0..2 { restore_rows(mut cps, journal.build_index(), rows) }
+    let hist = cps[0].history
+    assert hist.usage.len() == 7
+    for i in 0..hist.usage.len() {
+        let b = hist.usage[i]
+        assert b.tokens == 6 && b.cost_usd == 0.25
+        if i == 0 { assert b.speed == .Fast }
+        else if i == 3 { assert b.speed == .Standard }
+        else { assert b.speed == .Unknown }
+    }
+}

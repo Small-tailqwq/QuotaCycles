@@ -14,9 +14,9 @@ enum {
 
 // Dynamically loads Windows system `winsqlite3.dll` (0 bytes binary overhead).
 // Opens `db_path` strictly read-only with busy_timeout=1000.
-// Reads Codex `logs` table (`target = 'feedback_tags'` and `id > after_id`) and extracts
+// Reads Codex `logs` table (`target = 'feedback_tags'` and `id >= after_id`) and extracts
 // `(id, thread_id, turn_id, service_tier)` rows as UTF-8 TSV lines ("id\tthread\tturn\ttier\n").
-// Always advances `*out_max_id` to the highest scanned row id (even if rows lacked service_tier).
+// Advances through malformed rows, but never past a valid row that did not fit.
 int32_t hq_codex_poll_speed_tags(
     const uint8_t *db_path_ptr, size_t db_path_len,
     int64_t after_id,
@@ -25,6 +25,12 @@ int32_t hq_codex_poll_speed_tags(
     uint64_t *out_len,
     uint32_t *out_row_count,
     int64_t *out_max_id
+);
+
+// Optional QuotaCycles migration. Read only accelerated Codex usage fingerprints.
+int32_t hq_codex_legacy_speeds(
+    const uint8_t *db_path_ptr, size_t db_path_len,
+    uint8_t *out_buf, size_t out_cap, uint64_t *out_len
 );
 
 // Opens Skydive `primary.sqlite3` strictly read-only and returns DISTINCT `created`

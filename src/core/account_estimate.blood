@@ -355,10 +355,11 @@ pub fn group_accounts(
     sky_by_account: Map<str, Vec<core.types.TimeInterval>>,
 ) -> Vec<AccountPlanSummary> {
     let grouped_keys: Vec<str> = []
-    let grouped_lists: Vec<Vec<core.cycles.CodexHistory>> = []
+    let grouped_lists: Vec<Vec<u64>> = []
     let uncertain_times: Vec<i64> = []
 
-    for h in histories {
+    for hi in 0..histories.len {
+        let h = histories[hi]
         if h.external { continue }
         if !h.account_scoped {
             for b in h.usage {
@@ -368,7 +369,7 @@ pub fn group_accounts(
         let .Some(acct) = h.account_hash else { continue }
         let found: bool = for i in 0..grouped_keys.len() {
             if grouped_keys[i] == acct {
-                grouped_lists[i].push(h.clone())
+                grouped_lists[i].push(hi)
                 break true
             }
         } else {
@@ -376,7 +377,7 @@ pub fn group_accounts(
         }
         if !found {
             grouped_keys.push(acct.clone())
-            grouped_lists.push([h.clone()])
+            grouped_lists.push([hi])
         }
     }
 
@@ -390,6 +391,7 @@ pub fn group_accounts(
         let acct_reset: Option<i64> = if is_current { active_reset } else { .None }
         let weeks: Vec<core.types.CycleReport> = core.cycles.replay_weeks(
             [],
+            histories,
             grouped_lists[gi].view_of(),
             now_ms,
             acct_reset,
@@ -397,8 +399,8 @@ pub fn group_accounts(
         )
 
         let all_samples: Vec<core.cycles.LimitSample> = []
-        for h in grouped_lists[gi] {
-            for s in h.limits { all_samples.push(s.clone()) }
+        for hi in grouped_lists[gi] {
+            for s in histories[hi].limits { all_samples.push(s.clone()) }
         }
 
         let uncertain: Set<i64> = Set.new()

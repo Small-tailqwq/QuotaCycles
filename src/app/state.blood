@@ -32,6 +32,7 @@ pub enum CodexSpeedTier {
     Standard,
     Fast,
     Ultrafast,
+    Mixed,
 }
 
 /// Provenance / connectivity state of a provider's quota snapshot.
@@ -261,7 +262,7 @@ pub struct AppSnapshot {
     pub config: AppConfig = AppConfig {}
     pub codex_plan_key: str = ""
     pub codex_plan_display: str = ""
-    pub codex_speed_tier: CodexSpeedTier = .Standard
+    pub codex_speed_tier: CodexSpeedTier = .Unknown
     pub codex_source: QuotaSourceKind = .Offline
     pub codex_status_text: str = ""
     pub codex_5h: CodexWindowView = CodexWindowView {}
@@ -576,7 +577,7 @@ pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
         config: AppConfig { lang, ..AppConfig {} },
         codex_plan_key: "pro100",
         codex_plan_display: "PRO 100",
-        codex_speed_tier: .Standard,
+        codex_speed_tier: .Mixed,
         codex_source: .LiveApi,
         codex_status_text: codex_status,
         codex_5h: CodexWindowView {
@@ -804,7 +805,6 @@ pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
 }
 
 /// Ephemeral data kept outside the versioned ledger snapshot.
-@derive(Copy)
 pub struct RuntimeInfo {
     pub short: core.forecast.Forecast = core.forecast.Forecast {}
     pub week: core.forecast.Forecast = core.forecast.Forecast {}

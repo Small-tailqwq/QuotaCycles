@@ -42,10 +42,23 @@ typedef struct {
 static TrayState g_tray = {0};
 static UINT taskbar_created;
 static DWORD ui_thread_id;
+// The main window is destroyed when hidden. Only its placement survives.
+static bool icon_pending = true;
+static WINDOWPLACEMENT dashboard_placement;
 
 // The Blood Win32 host waits for messages as well as frame and timer events.
-void hq_wake_ui(void) {
+static void hq_wake_ui(void) {
     PostThreadMessageW(ui_thread_id, WM_NULL, 0, 0);
+}
+
+// Worker only. A large refresh frees tens of thousands of small objects at
+// once. Return unused heap segments after that burst, leaving live pages alone.
+void hq_refresh_ready(uint64_t mapped_bytes) {
+    hq_wake_ui();
+    if (mapped_bytes >= 1024u * 1024u) {
+        HEAP_OPTIMIZE_RESOURCES_INFORMATION opt = { HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0 };
+        (void)HeapSetInformation(GetProcessHeap(), HeapOptimizeResources, &opt, sizeof(opt));
+    }
 }
 
 static void tray_push_action(uint32_t act) {
@@ -413,7 +426,19 @@ static LRESULT CALLBACK dashboard_scroll(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         if (delta % WHEEL_DELTA == 0 && delta >= -10922 && delta <= 10922)
             wp = MAKEWPARAM(LOWORD(wp), (WORD)(delta * 3));
     }
-    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, dashboard_scroll, id);
+    if (msg == WM_DESTROY) {
+        WINDOWPLACEMENT placement = {.length = sizeof(placement)};
+        if (GetWindowPlacement(hwnd, &placement)) {
+            placement.showCmd = placement.showCmd == SW_SHOWMAXIMIZED ||
+                (placement.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            placement.flags = 0;
+            dashboard_placement = placement;
+        }
+    }
+    if (msg == WM_NCDESTROY) {
+        icon_pending = true;
+        RemoveWindowSubclass(hwnd, dashboard_scroll, id);
+    }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
@@ -423,6 +448,7 @@ static BOOL CALLBACK set_dashboard_icon(HWND hwnd, LPARAM unused) {
     GetWindowTextW(hwnd, title, 32);
     if (wcscmp(title, L"HemoQuota") != 0) return TRUE;
     SetWindowSubclass(hwnd, dashboard_scroll, 1, 0);
+    if (dashboard_placement.length) SetWindowPlacement(hwnd, &dashboard_placement);
     HINSTANCE app = GetModuleHandleW(NULL);
     HICON large = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_SHARED);
     HICON small = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_SHARED);
@@ -432,8 +458,9 @@ static BOOL CALLBACK set_dashboard_icon(HWND hwnd, LPARAM unused) {
 }
 
 uint32_t hq_tray_poll_action(void) {
-    static bool icon_pending = true;
-    if (icon_pending) icon_pending = EnumThreadWindows(GetCurrentThreadId(), set_dashboard_icon, 0) != FALSE;
+    if (icon_pending && (InterlockedCompareExchange(&menu_state, 0, 0) & 2)) {
+        icon_pending = EnumThreadWindows(GetCurrentThreadId(), set_dashboard_icon, 0) != FALSE;
+    }
     if (!g_tray.lock_init) return HQ_TRAY_ACT_NONE;
     uint32_t act = HQ_TRAY_ACT_NONE;
     EnterCriticalSection(&g_tray.lock);

@@ -26,6 +26,7 @@ pub struct SpeedJournal {
 /// O(1) in-memory lookup index over `SpeedJournal.entries` (keyed by `"thread_id\0turn_id"`).
 pub struct SpeedJournalIndex {
     priv map: Map<str, core.types.CodexSpeed>
+    priv reprice_threads: Set<str>
 }
 
 priv fn speed_map_key(thread_id: str, turn_id: str) -> str {
@@ -39,23 +40,35 @@ priv fn speed_map_key(thread_id: str, turn_id: str) -> str {
 /// Build an O(1) hash index from persisted `SpeedJournal` entries once per refresh pass.
 pub fn SpeedJournal.build_index(j: SpeedJournal) -> SpeedJournalIndex {
     let map: Map<str, core.types.CodexSpeed> = Map.new()
+    let reprice_threads: Set<str> = Set.new()
     for e in j.entries {
         let resolved: core.types.CodexSpeed = if e.conflicted { .Unknown } else { e.speed }
         map.insert(speed_map_key(e.thread_id, e.turn_id), resolved)
+        if resolved != .Standard { let _ = reprice_threads.insert(e.thread_id.clone()) }
     }
-    SpeedJournalIndex { map }
+    SpeedJournalIndex { map, reprice_threads }
+}
+
+pub fn SpeedJournalIndex.needs_history(idx: SpeedJournalIndex, thread_id: str) -> bool {
+    idx.reprice_threads.contains(thread_id)
 }
 
 /// Empty O(1) index (for headless scans or benchmarks without SQLite speed tags).
 pub fn SpeedJournalIndex.empty() -> SpeedJournalIndex {
-    SpeedJournalIndex { map: Map.new() }
+    SpeedJournalIndex { map: Map.new(), reprice_threads: Set.new() }
 }
 
 /// O(1) lookup of resolved speed for `(thread_id, turn_id)`.
 pub fn SpeedJournalIndex.lookup(idx: SpeedJournalIndex, thread_id: str, turn_id: str) -> core.types.CodexSpeed {
-    if thread_id.is_empty() || turn_id.is_empty() { return .Unknown }
+    idx.observed(thread_id, turn_id) ?? .Unknown
+}
+
+/// A missing tag must not erase an earlier result when SQLite rotates. A
+/// conflicting tag, on the other hand, explicitly invalidates the old speed.
+pub fn SpeedJournalIndex.observed(idx: SpeedJournalIndex, thread_id: str, turn_id: str) -> Option<core.types.CodexSpeed> {
+    if thread_id.is_empty() || turn_id.is_empty() { return .None }
     let key: str = speed_map_key(thread_id, turn_id)
-    idx.map.get_cloned(key) ?? .Unknown
+    idx.map.get_cloned(key)
 }
 
 /// Record one observed `(thread_id, turn_id, service_tier)` tag into the journal using an O(1) index.
@@ -89,6 +102,14 @@ priv fn record_indexed(
     })
     pos_map.insert(key, next_idx)
     true
+}
+
+/// Index the full poll before trimming. The scanner still needs early turns
+/// from a large backlog even when they cannot all fit in the saved journal.
+pub fn SpeedJournal.index_for_scan(mut j: SpeedJournal) -> SpeedJournalIndex {
+    let idx = j.build_index()
+    trim_journal(mut j)
+    idx
 }
 
 /// Cap retained journal entries at 4096 (FIFO drop oldest) so `ledger.bin` stays compact.
@@ -125,12 +146,11 @@ pub fn poll_speed_journal(
         if !batch.available { break }
 
         // Handle log DB rotation/replacement: if max_id regressed, reset cursor to 0 and continue draining.
-        if batch.max_id > 0 && batch.max_id < prev_cursor {
+        if batch.max_id < prev_cursor {
             j.cursor_id = 0
             continue
         }
 
-        let row_count: u64 = batch.rows.len()
         for row in batch.rows {
             if record_indexed(mut j, mut pos_map, row.thread_id, row.turn_id, row.service_tier) {
                 changed += 1
@@ -139,12 +159,11 @@ pub fn poll_speed_journal(
         if batch.max_id > j.cursor_id {
             j.cursor_id = batch.max_id
         }
-        if row_count < SPEED_POLL_BATCH_LIMIT.to_u64() || j.cursor_id <= prev_cursor {
+        if !batch.more || j.cursor_id <= prev_cursor {
             break
         }
     }
 
-    trim_journal(mut j)
     changed
 }
 
@@ -155,4 +174,16 @@ test "speed_journal: conflict resolves to Unknown" {
     assert j.build_index().lookup("th1", "turn1") == .Fast
     assert record_indexed(mut j, mut pos_map, "th1", "turn1", "default")
     assert j.build_index().lookup("th1", "turn1") == .Unknown
+}
+
+test "speed_journal: price a full backlog before evicting old turn keys" {
+    let j = SpeedJournal {}
+    for i in 0..4100 {
+        j.entries.push(SpeedTurnEntry {
+            thread_id: "th", turn_id: "t$i", speed: if i == 0 { .Fast } else { .Standard }, conflicted: false,
+        })
+    }
+    let idx = j.index_for_scan()
+    assert idx.lookup("th", "t0") == .Fast && idx.lookup("th", "t4099") == .Standard
+    assert j.entries.len() == 4096 && j.entries[0].turn_id == "t4"
 }

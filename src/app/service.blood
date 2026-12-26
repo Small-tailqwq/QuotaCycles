@@ -8,6 +8,7 @@ pub struct AppService {
     pub ledger_path: str
     pub config: app.state.AppConfig
     pub ledger: store.snapshot.PersistedLedger
+    pub last_save: store.snapshot.SaveStatus = .Failed
     pub codex_schedule: hemoquota.net.CodexPollSchedule
     pub claude_schedule: hemoquota.net.ClaudePollSchedule
     pub last_codex_res: Option<hemoquota.net.CodexUsageResult>
@@ -74,6 +75,7 @@ pub fn AppService.update_config(
 pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
     let _removed: bool = store.snapshot.reset_ledger(svc.ledger_path)
     svc.ledger = store.snapshot.PersistedLedger {}
+    svc.last_save = .Failed
     svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
     svc.claude_schedule = hemoquota.net.ClaudePollSchedule {}
     svc.last_codex_res = .None
@@ -212,10 +214,12 @@ priv fn build_burn_curve(
     mut api: app.state.ApiView,
     cycle_start: i64,
     cycle_end: i64,
+    business: bool,
     checkpoints: [ingest.checkpoint.FileCheckpoint],
     active_account: Option<str>,
     now_ms: i64,
-) -> Vec<f64> {
+) -> (Vec<f64>, app.state.CodexSpeedTier) {
+    let observed: app.state.CodexSpeedTier = .Unknown
     let buckets: Vec<f64> = Vec.with_capacity(16)
     for _ in 0..16 { buckets.push(0.0); api.burn.push(0.0) }
     let span_ms: i64 = core.types.DAY_MS
@@ -231,12 +235,19 @@ priv fn build_burn_curve(
                 api.saved += std.num.max<f64>(0.0, uncached - actual)
             }
             if b.timestamp_ms < start_ms || b.timestamp_ms >= now_ms { continue }
+            // The badge summarizes confirmed speeds in the displayed 24h.
+            // Unknown rows are still explicitly flagged on the model breakdown.
+            if b.speed != .Unknown && b.tokens > 0 {
+                let tier = b.speed.to_view()
+                if observed == .Unknown { observed = tier }
+                else if observed != tier { observed = .Mixed }
+            }
             let idx_i64: i64 = (b.timestamp_ms - start_ms) / step_ms
             if idx_i64 >= 0 && idx_i64 < 16 {
                 let cm: core.types.CycleModel = core.types.CycleModel {
                     model: b.model.clone(),
                     speed: b.speed,
-                    business: false,
+                    business,
                     has_counts: true,
                     input: b.input,
                     cached: b.cached,
@@ -266,7 +277,7 @@ priv fn build_burn_curve(
             buckets[i] = buckets[i] / max_v
         }
     }
-    buckets
+    (buckets, observed)
 }
 
 priv fn build_codex_window_view(
@@ -310,10 +321,11 @@ priv fn build_codex_window_view(
             .Some(mc) => (mc.multiplier, mc.used, mc.cache, false),
             .None => (1u64, 0.0, 0.0, true),
         }
-        // Merge display rows sharing (model, multiplier) so e.g. Standard 1x and Unknown 1x
-        // never appear as duplicate rows while preserving exact C-point math and unknown flag.
+        // Standard and untagged traffic share a 1x row. Keep confirmed Fast
+        // traffic visible even on Business, where its multiplier is also 1x.
         let merged: bool = for ri in 0..rows.len() {
-            if rows[ri].model == m.model && rows[ri].multiplier == mult && rows[ri].unpriced == unpriced {
+            if rows[ri].model == m.model && rows[ri].multiplier == mult && rows[ri].unpriced == unpriced
+                && (rows[ri].speed == .Fast) == (m.speed == .Fast) {
                 rows[ri].input_tokens += m.input
                 rows[ri].cached_tokens += m.cached
                 rows[ri].output_tokens += m.output
@@ -481,10 +493,11 @@ pub fn AppService.refresh(
     let codex_home: str = hemoquota.net.codex_home_dir()
     let p_mode: u32 = proxy_mode_u32(svc.config.proxy_mode)
 
+    let speed_changes = 0u64
     // 1. Poll Codex speed tags from logs_2.sqlite (gracefully no-ops if DLL or DB absent).
     if svc.config.codex_enabled {
         let logs_db: str = std.path.join(codex_home, "logs_2.sqlite")
-        let _ = ingest.speed_journal.poll_speed_journal(mut svc.ledger.speed_journal, logs_db)
+        speed_changes = ingest.speed_journal.poll_speed_journal(mut svc.ledger.speed_journal, logs_db)
     }
 
     // 2. Discover & incrementally scan Codex JSONL / .jsonl.zst logs with O(1) 8 KB anchor checkpoints.
@@ -499,26 +512,37 @@ pub fn AppService.refresh(
         let discovered: Vec<(str, str)> = ingest.codex_scanner.discover_codex_files(roots.view_of())
         scan_total = discovered.len()
 
+        let journal_idx = svc.ledger.speed_journal.index_for_scan()
         // Rebuild in-memory identity lookup map from existing checkpoints.
-        let identities: Map<str, str> = Map.new()
+        let key_count: u64 = 0
+        for cp in svc.ledger.checkpoints { key_count += cp.accounting.recent.len() }
+        let identities = core.accounting.IdentityIndex.new(key_count)
         for cp in svc.ledger.checkpoints {
             for k in cp.accounting.recent {
-                identities.insert(k.clone(), cp.source_id.clone())
+                identities.record(k.clone(), cp.source_id)
             }
         }
 
-        let journal_idx: ingest.speed_journal.SpeedJournalIndex = svc.ledger.speed_journal.build_index()
         let by_source: Map<str, u64> = Map.new()
         for i in 0..svc.ledger.checkpoints.len() {
             by_source.insert(svc.ledger.checkpoints[i].source_id.clone(), i)
         }
         let next_cps: Vec<ingest.checkpoint.FileCheckpoint> = Vec.with_capacity(discovered.len())
         for pair in discovered {
-            let sid: str = pair.0.clone()
-            let fpath: str = pair.1.clone()
+            let sid = pair.0
+            let fpath = pair.1
             let prev_opt: Option<ingest.checkpoint.FileCheckpoint> = .None
             if by_source.get_view(sid) is .Some(idx) {
-                prev_opt = .Some(svc.ledger.checkpoints[idx].clone())
+                // Discovery emits one entry per source. Move its history directly
+                // across warm scans instead of cloning it twice and opening the file.
+                let prev = std.mem.take(mut svc.ledger.checkpoints[idx])
+                if !prev.needs_speed_index(journal_idx) && (try std.sys.Fs.stat(fpath)).ok() is .Some(st) && prev.unchanged(ingest.zstd_stream.is_codex_archive(fpath), st.len, st.modified.ns) {
+                    if speed_changes > 0 { prev.reconcile_speeds(journal_idx) }
+                    scan_cached += 1
+                    next_cps.push(move prev)
+                    continue
+                }
+                prev_opt = .Some(move prev)
             }
             let outcome_opt: Option<ingest.codex_scanner.CodexScanOutcome> = try {
                 .Some(ingest.codex_scanner.scan_codex_file(
@@ -540,16 +564,17 @@ pub fn AppService.refresh(
                     | std.compress.zstd.Error.ChecksumMismatch
                     | std.compress.zstd.Error.Truncated => .None
             }
-            match outcome_opt {
+            match move outcome_opt {
                 .Some(out) => {
                     if out.skipped_unchanged { scan_cached += 1 }
-                    next_cps.push(out.checkpoint)
+                    next_cps.push(std.mem.take(mut out.checkpoint))
                 },
                 .None => {
-                    if prev_opt is .Some(prev) { next_cps.push(prev) }
+                    if move prev_opt is .Some(prev) { next_cps.push(move prev) }
                 },
             }
         }
+        ingest.legacy_speeds.restore(mut next_cps, journal_idx, mut svc.ledger.legacy_speed_stamp)
         svc.ledger.checkpoints = next_cps
     }
 
@@ -877,8 +902,10 @@ pub fn AppService.refresh(
 
     // 7. Multi-week Codex account C-point learning & trend points.
     let histories: Vec<core.cycles.CodexHistory> = Vec.with_capacity(svc.ledger.checkpoints.len())
-    for cp in svc.ledger.checkpoints {
-        histories.push(cp.history.clone())
+    // Temporarily lend the histories to the per-account grouping pass without
+    // duplicating all of the token buckets and model names.
+    for cp in mut svc.ledger.checkpoints {
+        histories.push(std.mem.take(mut cp.history))
     }
     let active_reset_opt: Option<i64> = if codex_7d_reset > now_ms { .Some(codex_7d_reset) } else { .None }
     let account_summaries: Vec<core.account_estimate.AccountPlanSummary> = core.account_estimate.group_accounts(
@@ -888,6 +915,9 @@ pub fn AppService.refresh(
         active_reset_opt,
         sky_by_acct,
     )
+    for i in 0..histories.len() {
+        svc.ledger.checkpoints[i].history = std.mem.take(mut histories[i])
+    }
 
     let api = app.state.ApiView {}
     let all_estimates: Vec<app.state.AccountEstimateView> = []
@@ -1112,7 +1142,10 @@ pub fn AppService.refresh(
         })
     }
     let norm_plan: str = core.account_estimate.normalize_plan(codex_plan_raw)
-    let burn_curve: Vec<f64> = build_burn_curve(mut api, codex_7d_view.start_ms, codex_7d_view.resets_at_ms, svc.ledger.checkpoints.view_of(), active_acct_hash, now_ms)
+    let (burn_curve, speed_tier) = build_burn_curve(
+        mut api, codex_7d_view.start_ms, codex_7d_view.resets_at_ms,
+        core.types.is_business_plan(codex_plan_raw), svc.ledger.checkpoints.view_of(), active_acct_hash, now_ms,
+    )
     svc.api = move api
     let scan_elapsed: u64 = timer.elapsed_ms()
 
@@ -1124,7 +1157,7 @@ pub fn AppService.refresh(
         config: svc.config,
         codex_plan_key: norm_plan.clone(),
         codex_plan_display: app.state.format_plan_display(norm_plan),
-        codex_speed_tier: .Standard,
+        codex_speed_tier: speed_tier,
         codex_source: codex_st.0,
         codex_status_text: codex_st.1,
         codex_5h: codex_5h_view,
@@ -1155,6 +1188,7 @@ pub fn AppService.refresh(
     } catch {
         std.sys.IoError { .. } => .Failed
     }
+    svc.last_save = saved
     svc.info.ledger_error = saved == .Failed || saved == .TooLarge
     svc.info.compact = saved == .Compact
     snap
@@ -1182,7 +1216,7 @@ pub fn bench_scan_dir(dir: str, now_ms: i64) -> BenchScanStats needs { std.sys.F
 
     // Pass 1: cold scan from offset 0 into in-memory checkpoints.
     let cold_timer: std.time.Timer = std.time.Timer.start()
-    let cold_ids: Map<str, str> = Map.new()
+    let cold_ids = core.accounting.IdentityIndex.new(0)
     let checkpoints: Vec<ingest.checkpoint.FileCheckpoint> = Vec.with_capacity(discovered.len())
     let cold_bytes: u64 = 0
     let cold_events: u64 = 0
@@ -1303,6 +1337,17 @@ priv fn convert_claude_local(s: ingest.claude_scanner.ClaudeLocalSummary) -> app
 
 /// Format a strictly non-secret live telemetry summary for `--dump-live-summary`.
 pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
+    let codex_tokens = 0u64
+    let fast_tokens = 0u64
+    let fast_c = 0.0
+    for row in s.codex_7d.models {
+        codex_tokens += row.total_tokens
+        if row.speed == .Fast {
+            fast_tokens += row.total_tokens
+            fast_c += row.used_c
+        }
+    }
+    let full_c = match s.codex_7d.est_full_c { .Some(v) => "$v", .None => "none" }
     let mean_s: str = match s.codex_estimate.mean_c { .Some(v) => "${v.to_i64()}", .None => "none" }
     let med_s: str = match s.codex_estimate.median_c { .Some(v) => "${v.to_i64()}", .None => "none" }
     let p75_s: str = match s.codex_estimate.optimistic_p75_c { .Some(v) => "${v.to_i64()}", .None => "none" }
@@ -1330,7 +1375,7 @@ pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
             }
         }
     }
-    "codex files=${s.scan_files_total} cached=${s.scan_files_cached} scan_ms=${s.last_scan_ms} plan=${s.codex_plan_key} 7d_pct=${s.codex_7d.used_pct.to_i64()} 7d_used_c=${s.codex_7d.used_c.to_i64()} 7d_models=${s.codex_7d.models.len()} valid_cycles=${s.codex_estimate.valid_cycle_count} mean_c=${mean_s} med_c=${med_s} p75_c=${p75_s} trend_pts=${s.codex_estimate.points.len()} estimates_n=${s.codex_estimates.len()} est=[${est_list}] | claude plan=${s.claude_plan_display} src=${s.claude_source} local_files=${s.claude_local.files_total} 5h_tok=${s.claude_local.window_5h.total_tokens} 5h_usd_cents=${cl_5h_c} 7d_tok=${s.claude_local.window_7d.total_tokens} 7d_usd_cents=${cl_7d_c} | ag connected=${s.antigravity.connected} src=${s.antigravity.source_kind} status=${s.antigravity.status_code} plan=${s.antigravity.plan_name} acct=${s.antigravity.account_label} groups=${s.antigravity.rows.len()} g5_usd=${ag_g5_usd} g7_usd=${ag_g7_usd}"
+    "codex files=${s.scan_files_total} cached=${s.scan_files_cached} scan_ms=${s.last_scan_ms} plan=${s.codex_plan_key} 7d_pct=${s.codex_7d.used_pct.to_i64()} 7d_used_c=${s.codex_7d.used_c.to_i64()} 7d_codex_tok=$codex_tokens 7d_fast_tok=$fast_tokens 7d_fast_c=$fast_c 7d_full_c=$full_c 7d_models=${s.codex_7d.models.len()} valid_cycles=${s.codex_estimate.valid_cycle_count} mean_c=${mean_s} med_c=${med_s} p75_c=${p75_s} trend_pts=${s.codex_estimate.points.len()} estimates_n=${s.codex_estimates.len()} est=[${est_list}] | claude plan=${s.claude_plan_display} src=${s.claude_source} local_files=${s.claude_local.files_total} 5h_tok=${s.claude_local.window_5h.total_tokens} 5h_usd_cents=${cl_5h_c} 7d_tok=${s.claude_local.window_7d.total_tokens} 7d_usd_cents=${cl_7d_c} | ag connected=${s.antigravity.connected} src=${s.antigravity.source_kind} status=${s.antigravity.status_code} plan=${s.antigravity.plan_name} acct=${s.antigravity.account_label} groups=${s.antigravity.rows.len()} g5_usd=${ag_g5_usd} g7_usd=${ag_g7_usd}"
 }
 
 /// Pick the newest local-log Codex 5h/7d rate-limit observation and plan across checkpoints.

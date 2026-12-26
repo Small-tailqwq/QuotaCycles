@@ -4,6 +4,7 @@ param(
     [string]$Profile = "release",
     [string]$OutPath = "",
     [switch]$GuiSubsystem,
+    [switch]$D3D12,
     [switch]$SkipCheck
 )
 
@@ -24,6 +25,7 @@ if ([string]::IsNullOrWhiteSpace($OutPath)) {
     }
 }
 
+$OutPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutPath)
 Push-Location $repoRoot
 try {
     if (-not $SkipCheck) {
@@ -41,8 +43,30 @@ try {
 
     Write-Host "[HemoQuota] blood $($args -join ' ')"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    & blood @args
-    $exitCode = $LASTEXITCODE
+    if ($D3D12) {
+        & blood @args
+        $exitCode = $LASTEXITCODE
+    } else {
+        . (Join-Path $PSScriptRoot "prepare-ui.ps1")
+        $target = (New-Item -ItemType Directory -Force -Path "$repoRoot/target").FullName
+        $name = "build-" + [Guid]::NewGuid().ToString("N")
+        $stage = (New-Item -ItemType Directory -Path (Join-Path $target $name)).FullName
+        try {
+            New-HemoQuotaBuildTree -Root $repoRoot -Stage $stage
+            Push-Location $stage
+            try {
+                & blood @args --db (Join-Path $stage "store")
+                $exitCode = $LASTEXITCODE
+            } finally {
+                Pop-Location
+            }
+        } finally {
+            $resolved = (Resolve-Path -LiteralPath $stage).Path
+            if ((Split-Path -Parent $resolved) -eq $target -and (Split-Path -Leaf $resolved) -eq $name) {
+                Remove-Item -LiteralPath $resolved -Recurse -Force
+            }
+        }
+    }
     $sw.Stop()
     if ($exitCode -ne 0) { throw "blood build failed with exit $exitCode" }
 

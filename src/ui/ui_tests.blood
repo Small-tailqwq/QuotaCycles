@@ -23,6 +23,14 @@ test "formatters render C-points, percentages, USD, and bilingual durations clea
     assert fmt_duration_ms(0i64, true) == "已重置"
 }
 
+test "speed labels show observed tiers and suppress C multipliers for API prices" {
+    assert label_speed(.Zh, .Fast, false, false) == "极速 2×"
+    assert label_speed(.En, .Fast, false, true) == "Fast"
+    assert label_speed(.En, .Fast, true, false) == "Fast 1×"
+    assert label_speed(.Zh, .Mixed, false, false) == "混合档位"
+    assert label_speed(.Zh, .Unknown, false, false) == "速度未知"
+}
+
 test "dashboard ZH and EN demo views render cleanly through FakeShell" {
     for lang in [app.state.Lang.Zh, app.state.Lang.En] {
         let s = UiState.from_snapshot(app.state.demo_snapshot(lang), false)

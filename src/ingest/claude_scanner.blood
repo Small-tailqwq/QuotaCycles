@@ -392,17 +392,7 @@ priv fn scan_claude_file_incremental(
     prev_opt: Option<ClaudeFileCheckpoint>,
     min_ts_ms: i64,
     fallback_ts_ms: i64,
-) -> (ClaudeFileCheckpoint, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if prev_opt is .Some(prev) {
-        if prev.file_size == file_size && prev.mtime_ns == mtime_ns && prev.parsed_offset <= file_size {
-            let kept: Vec<ClaudeRequestRecord> = []
-            for r in prev.records {
-                if r.timestamp_ms >= min_ts_ms { kept.push(r.clone()) }
-            }
-            return (ClaudeFileCheckpoint { records: kept, ..prev.clone() }, true)
-        }
-    }
-
+) -> ClaudeFileCheckpoint needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
     defer {
         let _ = try std.sys.Fs.close(move fd)
@@ -469,18 +459,15 @@ priv fn scan_claude_file_incremental(
     }
 
     let anchors: (str, str) = ingest.checkpoint.compute_anchor_hashes_fd(fd, final_offset)?
-    (
-        ClaudeFileCheckpoint {
-            file_path: file_path.clone(),
-            file_size,
-            mtime_ns,
-            head_hash_4k: anchors.0,
-            tail_hash_4k: anchors.1,
-            parsed_offset: final_offset,
-            records: recs,
-        },
-        false,
-    )
+    ClaudeFileCheckpoint {
+        file_path: file_path.clone(),
+        file_size,
+        mtime_ns,
+        head_hash_4k: anchors.0,
+        tail_hash_4k: anchors.1,
+        parsed_offset: final_offset,
+        records: recs,
+    }
 }
 
 priv fn add_to_window_stats(mut ws: ClaudeLocalWindowStats, rec: ClaudeRequestRecord) {
@@ -551,21 +538,27 @@ pub fn scan_claude_local_usage(
         let fp: str = item.0
         let fsz: u64 = item.1
         let f_mt: i64 = item.2
-        let prev_opt: Option<ClaudeFileCheckpoint> = match prev_idx.get_view(fp) {
-            .Some(idx) => .Some(prev_cps[idx].clone())
-            .None => .None
+        let prev_opt: Option<ClaudeFileCheckpoint> = .None
+        if prev_idx.get_view(fp) is .Some(idx) {
+            let prev = std.mem.take(mut prev_cps[idx])
+            if prev.file_size == fsz && prev.mtime_ns == f_mt && prev.parsed_offset <= fsz {
+                prev.records.retain(|r| r.timestamp_ms >= min_ts_ms)
+                next_cps.push(move prev)
+                cached_count += 1
+                continue
+            }
+            prev_opt = .Some(move prev)
         }
         let fb_ts: i64 = if f_mt > 0i64 { f_mt / 1_000_000i64 } else { now_ms }
-        let res_opt: Option<(ClaudeFileCheckpoint, bool)> = try {
+        let res_opt: Option<ClaudeFileCheckpoint> = try {
             .Some(scan_claude_file_incremental(fp, fsz, f_mt, prev_opt, min_ts_ms, fb_ts)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
-        if res_opt is .Some((cp, skipped)) {
-            if skipped { cached_count += 1u64 }
-            next_cps.push(cp)
-        } else if prev_opt is .Some(prev) {
-            next_cps.push(prev)
+        if move res_opt is .Some(cp) {
+            next_cps.push(move cp)
+        } else if move prev_opt is .Some(prev) {
+            next_cps.push(move prev)
         }
     }
 

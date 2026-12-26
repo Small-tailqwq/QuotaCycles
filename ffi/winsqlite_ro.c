@@ -219,9 +219,11 @@ int32_t hq_codex_poll_speed_tags(
     }
     g_sql.busy_timeout(db, 1000);
 
+    // Replay one boundary row. A replacement DB can reuse the cursor ID;
+    // journal updates for unchanged (thread, turn, speed) are idempotent.
     static const char *SQL =
         "SELECT id, thread_id, feedback_log_body FROM logs "
-        "WHERE target = 'feedback_tags' AND id > ?1 "
+        "WHERE target = 'feedback_tags' AND id >= ?1 "
         "AND instr(feedback_log_body, ' tags_json=') > 0 "
         "AND instr(feedback_log_body, 'service_tier') > 0 "
         "ORDER BY id ASC LIMIT ?2";
@@ -235,10 +237,11 @@ int32_t hq_codex_poll_speed_tags(
     g_sql.bind_int64(stmt, 2, (int64_t)max_rows);
 
     size_t pos = 0;
-    uint32_t count = 0;
+    uint32_t scanned = 0;
     int64_t max_id = after_id;
-
-    while (g_sql.step(stmt) == SQLITE_ROW_CODE) {
+    while ((rc = g_sql.step(stmt)) == SQLITE_ROW_CODE) {
+        const int64_t previous = max_id;
+        scanned++;
         int64_t row_id = g_sql.col_int64(stmt, 0);
         const char *thread = (const char *)g_sql.col_text(stmt, 1);
         int thread_len = g_sql.col_bytes(stmt, 1);
@@ -261,7 +264,13 @@ int32_t hq_codex_poll_speed_tags(
         if (id_len <= 0) continue;
 
         size_t line_len = (size_t)id_len + 1 + (size_t)thread_len + 1 + turn_len + 1 + tier_len + 1;
-        if (pos + line_len > out_cap) break;
+        if (line_len > out_cap || memchr(thread, '\t', thread_len) ||
+            memchr(thread, '\r', thread_len) || memchr(thread, '\n', thread_len)) continue;
+        if (line_len > out_cap - pos) {
+            max_id = previous;
+            scanned = max_rows; // Drain again from this boundary.
+            break;
+        }
 
         memcpy(out_buf + pos, id_str, (size_t)id_len); pos += (size_t)id_len;
         out_buf[pos++] = '\t';
@@ -271,15 +280,82 @@ int32_t hq_codex_poll_speed_tags(
         out_buf[pos++] = '\t';
         memcpy(out_buf + pos, tier, tier_len); pos += tier_len;
         out_buf[pos++] = '\n';
-        count++;
     }
 
     g_sql.finalize(stmt);
+    // An empty incremental SELECT cannot itself report a regressed sequence.
+    // Check the actual rowid high-water mark after rotation or replacement.
+    if (rc == SQLITE_DONE_CODE && scanned == 0 && after_id > 0) {
+        stmt = NULL;
+        if (g_sql.prepare_v2(db, "SELECT max(id) FROM logs", -1, &stmt, NULL) == SQLITE_OK_CODE && stmt) {
+            if (g_sql.step(stmt) == SQLITE_ROW_CODE) {
+                const int64_t last = g_sql.col_int64(stmt, 0);
+                if (last < after_id) max_id = last;
+            }
+            g_sql.finalize(stmt);
+        }
+    }
     g_sql.close_v2(db);
+    if (rc != SQLITE_ROW_CODE && rc != SQLITE_DONE_CODE) return HQ_SQLITE_ERR_QUERY;
 
     *out_len = (uint64_t)pos;
-    *out_row_count = count;
+    *out_row_count = scanned;
     *out_max_id = max_id;
+    return HQ_SQLITE_OK;
+}
+
+int32_t hq_codex_legacy_speeds(
+    const uint8_t *db_path_ptr, size_t db_path_len,
+    uint8_t *out_buf, size_t out_cap, uint64_t *out_len
+) {
+    if (!out_len || !out_buf || !out_cap) return HQ_SQLITE_ERR_BAD_ARG;
+    *out_len = 0;
+    if (!ensure_sqlite()) return HQ_SQLITE_UNAVAILABLE;
+    char *uri = build_ro_uri(db_path_ptr, db_path_len);
+    if (!uri) return HQ_SQLITE_ERR_BAD_ARG;
+    sqlite3 *db = NULL;
+    int rc = g_sql.open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+    free(uri);
+    if (rc != SQLITE_OK_CODE || !db) {
+        if (db) g_sql.close_v2(db);
+        return HQ_SQLITE_ERR_OPEN;
+    }
+    // Do not import usage or totals. Return only unambiguous identities and
+    // their observed tier, newest first, bounded even for very large archives.
+    static const char *SQL =
+        "SELECT source_id,printf('%lld:%s:%lld:%lld:%lld',timestamp_ms/1000,"
+        "model,input_tokens,cache_read_tokens,output_tokens),speed "
+        "FROM usage_entry WHERE provider='codex' AND speed IN ('Fast','Ultrafast') "
+        "AND length(source_id) BETWEEN 7 AND 128 AND length(model) BETWEEN 1 AND 96 "
+        "AND timestamp_ms>0 AND input_tokens>=0 AND output_tokens>=0 AND cache_read_tokens>=0 "
+        "ORDER BY timestamp_ms DESC LIMIT 32768";
+    sqlite3_stmt *stmt = NULL;
+    g_sql.busy_timeout(db, 200);
+    if (g_sql.prepare_v2(db, SQL, -1, &stmt, NULL) != SQLITE_OK_CODE || !stmt) {
+        g_sql.close_v2(db);
+        return HQ_SQLITE_ERR_QUERY;
+    }
+    size_t pos = 0;
+    while ((rc = g_sql.step(stmt)) == SQLITE_ROW_CODE) {
+        size_t begin = pos;
+        for (int col = 0; col < 3; col++) {
+            const char *v = (const char *)g_sql.col_text(stmt, col);
+            int n = g_sql.col_bytes(stmt, col);
+            if (!v || n <= 0 || (size_t)n >= out_cap - pos || memchr(v, 0, n) ||
+                memchr(v, '\n', n) || memchr(v, '\r', n) || memchr(v, '\t', n)) {
+                pos = begin;
+                break;
+            }
+            memcpy(out_buf + pos, v, (size_t)n);
+            pos += (size_t)n;
+            out_buf[pos++] = col == 2 ? '\n' : '\t';
+        }
+        if (out_cap - pos < 512) break;
+    }
+    g_sql.finalize(stmt);
+    g_sql.close_v2(db);
+    if (rc != SQLITE_DONE_CODE && rc != SQLITE_ROW_CODE) return HQ_SQLITE_ERR_QUERY;
+    *out_len = (uint64_t)pos;
     return HQ_SQLITE_OK;
 }
 

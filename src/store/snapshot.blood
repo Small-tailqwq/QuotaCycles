@@ -3,8 +3,8 @@ namespace store.snapshot
 /// Magic header for HemoQuota packed binary ledger (`HQL1`).
 pub const LEDGER_MAGIC: [u8; 4] = b"HQL1"
 
-/// Binary schema version byte (bumped to 4 for Antigravity USD + 3P toggle schema).
-pub const LEDGER_VERSION: u8 = 4u8
+/// V5 retains turn-to-bucket ranges for delayed Codex speed tags. V4 is read in place.
+pub const LEDGER_VERSION: u8 = 5u8
 
 /// Maximum accepted ledger file size (32 MiB — actual target stays compact).
 pub const MAX_LEDGER_BYTES: u64 = 33_554_432
@@ -39,6 +39,7 @@ pub struct PersistedLedger {
     pub cached_codex_7d_reset_ms: i64 = 0
     pub cached_codex_captured_ms: i64 = 0
     pub last_snapshot: Option<app.state.AppSnapshot> = .None
+    pub legacy_speed_stamp: i64 = 0
 }
 
 /// Default binary ledger path (`%APPDATA%\HemoQuota\ledger.bin`).
@@ -57,20 +58,21 @@ pub fn encode_ledger(ledger: PersistedLedger) -> Vec<u8> {
     bind.derive.vec_from_buf(move out)
 }
 
-/// Decode `PersistedLedger` from canonical bytes, verifying magic, version, and trailing-byte exhaustion.
-pub fn decode_ledger(bytes: [u8]) -> Option<PersistedLedger> {
+priv fn ledger_reader(bytes: [u8]) -> Option<bind.Reader> {
+    if bytes.len < 5 || (bytes[4] != LEDGER_VERSION && bytes[4] != 4u8) { return .None }
     let reader: bind.Reader = try {
         bind.reader_with_limit(bytes, MAX_LEDGER_BYTES)?
-    } catch {
-        bind.TooLarge { .. } => return .None
-    }
-    let ok_hdr: bool = try {
-        bind.expect_header(bytes, mut reader, LEDGER_MAGIC, LEDGER_VERSION)?
-        true
-    } catch {
-        std.Malformed { .. } => false
-    }
-    if !ok_hdr { return .None }
+    } catch { bind.TooLarge { .. } => return .None }
+    try {
+        bind.expect_header(bytes, mut reader, LEDGER_MAGIC, bytes[4])?
+        .Some(reader)
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// Verify the header, schema and trailing-byte exhaustion.
+pub fn decode_ledger(bytes: [u8]) -> Option<PersistedLedger> {
+    let .Some(reader) = ledger_reader(bytes) else { return .None }
+    if bytes[4] == 4u8 { return decode_v4(bytes, move reader) }
     let ledger: PersistedLedger = try {
         let v: PersistedLedger = bind.Pack.unpack(bytes, mut reader)?
         bind.finished(bytes, reader)?
@@ -81,8 +83,63 @@ pub fn decode_ledger(bytes: [u8]) -> Option<PersistedLedger> {
     .Some(ledger)
 }
 
+// Only HemoQuota writes this file, always via write_atomic. A read map pins the
+// published file even if a second instance subsequently replaces its directory entry.
+priv fn map_ledger(path: str) -> std.ReadMap needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > MAX_LEDGER_BYTES { return std.ReadMap.empty() }
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+}
+
+/// The map is consumed even if the OS has already invalidated its handle.
+pub fn release_map(move saved: std.ReadMap) {
+    let _ = (try std.ReadMap.close(move saved)).ok()
+}
+
+priv fn matches_generation(bytes: [u8], saved_at_ms: i64) -> bool {
+    let .Some(reader) = ledger_reader(bytes) else { return false }
+    try {
+        let stamp: i64 = bind.Pack.unpack(bytes, mut reader)?
+        stamp == saved_at_ms
+    } catch { std.Malformed { .. } => false }
+}
+
+/// Drop only reconstructible scan indexes after a full successful save. Retain
+/// live history, credentials scheduling and UI summaries independently of the map.
+pub fn park_indexes(path: str, mut ledger: PersistedLedger, status: SaveStatus) -> std.ReadMap needs { std.sys.Fs } {
+    if status != .Saved || (ledger.checkpoints.is_empty() && ledger.claude_checkpoints.is_empty() && ledger.speed_journal.entries.is_empty()) {
+        return std.ReadMap.empty()
+    }
+    let saved = map_ledger(path)
+    if !matches_generation(saved.view_of(), ledger.saved_at_ms) {
+        release_map(move saved)
+        return std.ReadMap.empty()
+    }
+    ledger.checkpoints = []
+    ledger.claude_checkpoints = []
+    ledger.speed_journal = ingest.speed_journal.SpeedJournal {}
+    move saved
+}
+
+/// Always consume the mapping before a refresh, cache reset or shutdown. If the
+/// cache is invalid the scanners can rebuild their indexes from source files.
+pub fn resume_indexes(mut ledger: PersistedLedger, move saved: std.ReadMap) {
+    defer { release_map(move saved) }
+    if saved.len() == 0 { return }
+    let .Some(data) = decode_ledger(saved.view_of()) else { return }
+    if data.saved_at_ms != ledger.saved_at_ms { return }
+    ledger.checkpoints = std.mem.take(mut data.checkpoints)
+    ledger.claude_checkpoints = std.mem.take(mut data.claude_checkpoints)
+    ledger.speed_journal = std.mem.take(mut data.speed_journal)
+}
+
 /// Load `PersistedLedger` from disk, returning a fresh empty ledger if missing or corrupt.
 pub fn load_ledger(path: str) -> PersistedLedger needs { std.sys.Fs } {
+    let mapped = map_ledger(path)
+    defer { release_map(move mapped) }
+    if mapped.len() > 0 { return decode_ledger(mapped.view_of()) ?? PersistedLedger {} }
+    // File systems without mapping support still work through the bounded read.
     let bytes: Vec<u8> = try {
         if std.sys.Fs.stat(path)?.len > MAX_LEDGER_BYTES { return PersistedLedger {} }
         std.sys.Fs.read(path)?
@@ -129,6 +186,7 @@ priv fn save_bounded(path: str, ledger: PersistedLedger, limit: u64) -> SaveStat
         cached_codex_7d_reset_ms: ledger.cached_codex_7d_reset_ms,
         cached_codex_captured_ms: ledger.cached_codex_captured_ms,
         last_snapshot: ledger.last_snapshot.clone(),
+        legacy_speed_stamp: 0,
     }
     let compact = encode_ledger(reduced)
     if compact.len() > limit { return .TooLarge }

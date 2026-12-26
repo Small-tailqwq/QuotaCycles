@@ -1,0 +1,91 @@
+namespace store.snapshot
+
+/// Frozen checkpoint layout from v4. Keep its cached history and cursors, and
+/// mark just the old Codex buckets that lack turn ranges for selective repair.
+@derive(Default, bind.Pack)
+priv struct CheckpointV4 {
+    source_id: str = ""
+    file_path: str = ""
+    is_archive: bool = false
+    file_size: u64 = 0
+    mtime_ns: i64 = 0
+    head_hash_4k: str = ""
+    tail_hash_4k: str = ""
+    parsed_offset: u64 = 0
+    generation: u64 = 0
+    raw_model: str = ""
+    speed_turn: str = ""
+    turn_tier: str = ""
+    last_valid_ts_ms: i64 = 0
+    accounting: core.accounting.CodexAccountingState = core.accounting.CodexAccountingState {}
+    history: core.cycles.CodexHistory = core.cycles.CodexHistory {}
+    live_5h_pct: Option<f64> = .None
+    live_5h_reset_ms: i64 = 0
+    live_5h_ts_ms: i64 = 0
+    live_7d_pct: Option<f64> = .None
+    live_7d_reset_ms: i64 = 0
+    live_7d_ts_ms: i64 = 0
+    live_plan: str = ""
+}
+
+priv fn decode_v4(bytes: [u8], move reader: bind.Reader) -> Option<PersistedLedger> {
+    try {
+        let stamp: i64 = bind.Pack.unpack(bytes, mut reader)?
+        let old: Vec<CheckpointV4> = bind.Pack.unpack(bytes, mut reader)?
+        let checkpoints: Vec<ingest.checkpoint.FileCheckpoint> = Vec.with_capacity(old.len())
+        for c in move old {
+            let legacy_untracked = !c.history.usage.is_empty()
+            checkpoints.push(ingest.checkpoint.FileCheckpoint {
+                source_id: c.source_id,
+                file_path: c.file_path,
+                is_archive: c.is_archive,
+                file_size: c.file_size,
+                mtime_ns: c.mtime_ns,
+                head_hash_4k: c.head_hash_4k,
+                tail_hash_4k: c.tail_hash_4k,
+                parsed_offset: c.parsed_offset,
+                generation: c.generation,
+                raw_model: c.raw_model,
+                speed_turn: c.speed_turn,
+                turn_tier: c.turn_tier,
+                last_valid_ts_ms: c.last_valid_ts_ms,
+                accounting: c.accounting,
+                history: c.history,
+                live_5h_pct: c.live_5h_pct,
+                live_5h_reset_ms: c.live_5h_reset_ms,
+                live_5h_ts_ms: c.live_5h_ts_ms,
+                live_7d_pct: c.live_7d_pct,
+                live_7d_reset_ms: c.live_7d_reset_ms,
+                live_7d_ts_ms: c.live_7d_ts_ms,
+                live_plan: c.live_plan,
+                speed_runs: [],
+                legacy_untracked,
+            })
+        }
+        let ledger = PersistedLedger {
+            saved_at_ms: stamp,
+            checkpoints,
+            codex_5h_rows: bind.Pack.unpack(bytes, mut reader)?,
+            codex_7d_rows: bind.Pack.unpack(bytes, mut reader)?,
+            claude_5h_rows: bind.Pack.unpack(bytes, mut reader)?,
+            claude_7d_rows: bind.Pack.unpack(bytes, mut reader)?,
+            cycle_reports: bind.Pack.unpack(bytes, mut reader)?,
+            speed_journal: bind.Pack.unpack(bytes, mut reader)?,
+            skydive_profiles: bind.Pack.unpack(bytes, mut reader)?,
+            claude_checkpoints: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_auth_hash: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_plan: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_5h_pct: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_5h_reset_ms: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_7d_pct: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_7d_reset_ms: bind.Pack.unpack(bytes, mut reader)?,
+            cached_codex_captured_ms: bind.Pack.unpack(bytes, mut reader)?,
+            last_snapshot: bind.Pack.unpack(bytes, mut reader)?,
+            legacy_speed_stamp: 0,
+        }
+        bind.finished(bytes, reader)?
+        .Some(ledger)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}

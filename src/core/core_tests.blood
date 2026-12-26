@@ -150,7 +150,7 @@ test "skydive: weekly minutes, interval merge 60s gap, and net pct" {
 
 test "accounting v4: delta, offset alignment, fork inheritance, and counter reset segment bump" {
     let st: core.accounting.CodexAccountingState = core.accounting.new_accounting_state(0)
-    let ids: Map<str, str> = Map.new()
+    let ids = core.accounting.IdentityIndex.new(0)
 
     // Forked session ignores inherited prefix before created_ms.
     let _ = core.accounting.codex_usage_decision(

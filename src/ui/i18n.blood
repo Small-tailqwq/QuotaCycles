@@ -46,6 +46,7 @@ pub struct UiState {
     pub unit_error: bool = false
     pub api: app.state.ApiView = app.state.ApiView {}
     pub scroll_offset: f32 = 0.0
+    pub restore_scroll: bool = false
     pub scroll_thumb: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     pub scroll_until: u64 = 0
     pub info: app.state.RuntimeInfo = app.state.RuntimeInfo {}
@@ -67,6 +68,18 @@ pub struct UiState {
     pub odo_5h: ui.kit.Odometer
     pub odo_7d: ui.kit.Odometer
     pub last_frame_ns: u64 = 0u64
+}
+
+/// Retain only the dashboard scroll position while its native scene is closed.
+pub fn UiState.show_dashboard(mut s: UiState, visible: bool) {
+    if visible {
+        s.page = .Dashboard
+    } else {
+        s.restore_scroll = s.page == .Dashboard && s.scroll_offset > 0.0
+        s.scroll_until = 0
+    }
+    s.dashboard_visible = visible
+    s.bump_rev()
 }
 
 pub fn UiState.from_snapshot(move snap: app.state.AppSnapshot, pulse_anim: bool) -> UiState {
@@ -195,10 +208,11 @@ pub fn color_source(src: app.state.QuotaSourceKind) -> ui.Color {
     }
 }
 
-pub fn label_speed(lang: app.state.Lang, tier: app.state.CodexSpeedTier) -> str {
+priv fn label_speed(lang: app.state.Lang, tier: app.state.CodexSpeedTier, business: bool, usd: bool) -> str {
     match tier {
-        .Standard => t(lang, "标准 1×", "Standard 1×"),
-        .Fast => t(lang, "极速 2×", "Fast 2×"),
+        .Standard => if usd { t(lang, "标准", "Standard") } else { t(lang, "标准 1×", "Standard 1×") },
+        .Fast => if usd { t(lang, "极速", "Fast") } else if business { t(lang, "极速 1×", "Fast 1×") } else { t(lang, "极速 2×", "Fast 2×") },
+        .Mixed => t(lang, "混合档位", "Mixed speeds"),
         .Ultrafast => t(lang, "超速", "Ultrafast"),
         .Unknown => t(lang, "速度未知", "Speed ?"),
     }
@@ -353,9 +367,7 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             s.bump_rev()
         }
         .FocusDashboard => {
-            s.dashboard_visible = true
-            s.page = .Dashboard
-            s.bump_rev()
+            s.show_dashboard(true)
         }
         .HideScroll(deadline) => {
             if s.scroll_until == deadline { s.scroll_until = 0 }
@@ -367,8 +379,7 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             match win {
                 .Main => {
                     if s.tray_active && !s.snap.is_demo {
-                        s.dashboard_visible = false
-                        s.bump_rev()
+                        s.show_dashboard(false)
                     } else {
                         cmds.quit()
                     }

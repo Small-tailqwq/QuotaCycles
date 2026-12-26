@@ -1,8 +1,10 @@
 # HemoQuota
 
-在 Windows 托盘查看 Codex、Claude Code 和 Antigravity 的剩余额度、用量与重置时间。HemoQuota 是 QuotaCycles 的 Blood 原生重写版，使用 Direct3D 12 和 DirectWrite 绘制界面。
+在 Windows 托盘查看 Codex、Claude Code 和 Antigravity 的剩余额度、用量与重置时间。HemoQuota 是 QuotaCycles 的 Blood 原生重写版，默认使用 Win32 位图和 DirectWrite 绘制界面。
 
 [下载 Windows x64 版](https://github.com/Small-tailqwq/HemoQuota/releases/latest) · [旧版 QuotaCycles v1.2.0](https://github.com/Small-tailqwq/HemoQuota/releases/tag/v1.2.0) · [许可](LICENSE)
+
+> `main` 分支已修复 Fast 用量统计并降低托盘内存占用。已发布的 `v2.1.0` 不包含这两项改动，想体验新版功能可[从源码构建](#从源码构建)。
 
 ## 开始使用
 
@@ -25,10 +27,12 @@
 
 ### Codex 的额度估算
 
+- Fast（极速）的原始 Token 数不变。个人套餐按请求把 C 点乘 2，Team / Business 按 1 倍。缓存读取只计一次，推理 Token 已包含在输出中。API 等价美元按模型和实际 Token 计算，不乘 C 点倍率。
+- 速度标签可能比用量晚到。HemoQuota 会按会话和轮次补算，24 小时内用过多个已知档位时显示「混合档位」。缺失或冲突的速度按 1 倍估算，界面会提示。
 - 本期净消耗低于 5% 时，如果当前账号、套餐和主力模型至少有两期有效历史，7 天窗口用最近最多 6 个有效周期的均值作为「历史参考」。预计剩余为历史均值减去本期已用量。历史参考不会作为新样本重复计入。
 - 净消耗达到 5% 后改用本期用量除以净消耗比例估算满额。缺少可靠样本时会提示校准中。
 - 在主窗口顶部或托盘右键菜单切换「API 等价美元」。仅 Codex 改用 API 费用估值，Claude 和 Antigravity 不受影响。按模型、输入、缓存与输出 Token 分别计价，历史满额逐期重算。美元估值供比较使用，不是可用现金余额。
-- 单位偏好保存在 `%APPDATA%\HemoQuota\codex-unit.txt`，不更改原有账本格式。
+- 单位偏好保存在 `%APPDATA%\HemoQuota\codex-unit.txt`。
 
 <details>
 <summary>查看 Codex API 等价美元演示</summary>
@@ -53,7 +57,15 @@
 
 ## 数据和网络
 
+升级时会自动读取 v4 账本，并保存含轮次索引的 v5 账本。若本机仍有 `%APPDATA%\QuotaCycles\usage-index.sqlite`，应用只读查询旧版加速档位，按日志来源、秒级时间、模型和输入、缓存、输出 Token 数唯一匹配。不会把旧版用量再加一次。
+
 应用读取本机登录信息及用量日志，通过服务商接口或本机服务查询额度。默认仅使用本机回环代理访问外部额度接口。设置中的自动代理模式可能直连。配置和账本保存在 `%APPDATA%\HemoQuota`。请勿将这些文件、凭据或未脱敏的诊断输出放进公开 Issue。
+
+## 内存与刷新
+
+纯托盘模式只保留托盘图标、统计摘要和后台任务。打开主窗口或悬浮条才创建对应的绘图资源，关闭后释放。重新打开主窗口时恢复本次运行中的位置、尺寸和滚动位置。
+
+后台每分钟检查本地用量。完整账本保存成功后，程序通过只读文件映射保留日志索引，下次刷新再展开。保存失败或只能写入精简账本时，程序会保留内存中的索引。首次扫描和定时刷新时，内存会短暂升高。
 
 ## 从源码构建
 
@@ -67,7 +79,9 @@ blood lint
 ./target/HemoQuota.exe --demo
 ```
 
-构建脚本会运行 blood check 并嵌入应用图标。演示模式使用示例数据。可用以下命令导出演示图或测试指定目录的扫描速度。
+构建脚本会运行 `blood check`，并在独立构建目录为锁定版本的 Blood UI 选择轻量绘图实现。原始依赖缓存保持不变。需要原版 Direct3D 12 渲染器时，可用 `./scripts/build.ps1 -GuiSubsystem -D3D12`。直接运行 `blood build` 使用上游渲染器，也会跳过图标和应用清单处理。
+
+演示模式使用示例数据。可用以下命令导出演示图或测试指定目录的扫描速度。
 
 ```powershell
 ./target/HemoQuota.exe --headless-render dashboard.png --demo --lang zh --width 540 --height 1220
@@ -77,3 +91,15 @@ blood lint
 ## 来源
 
 本项目由 [Small-tailqwq](https://github.com/Small-tailqwq) 独立维护，源自 [jeongwookie/WhereMyTokens](https://github.com/jeongwookie/WhereMyTokens/tree/b858239e5fbea1a2164b8dcc1d5195ad16dc360e)。采用 [MIT 许可](LICENSE)。与上述服务商无官方关联。
+
+## 复测内存
+
+在 Windows x64 上执行以下命令。可省略 `-BaselinePath` 单独测当前构建。
+
+```powershell
+./scripts/measure-memory.ps1 -BaselinePath 'C:\path\to\old\HemoQuota.exe' -SecondsPerView 135 -CsvPath ./target/memory.csv
+```
+
+脚本依次启动每个版本，分别测试纯托盘、主窗口和关闭回托盘。它会复制当前配置与账本到临时目录，读取真实日志，沿用原有代理和额度查询设置。测量期间请勿操作测试实例。结束后脚本关闭自己启动的进程并清理副本。
+
+每个阶段前 5 秒只计入采样峰值。其余样本统计私有工作集的中位数和 P95、总工作集与提交量的中位数、占整机的平均 CPU 百分比。汇总内存单位为 MiB，CSV 中的原始内存单位为字节。主窗口使用软件绘制，持续滚动时会增加 CPU 用量。

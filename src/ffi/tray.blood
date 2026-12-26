@@ -54,11 +54,24 @@ pub fn tray_shutdown() needs { TraySys } {
 
 /// Posts to an immutable UI thread ID initialized before the worker is forked.
 pub shareable extern service UiWake {
-    priv fn wake() = "hq_wake_ui"
+    priv fn ready(mapped_bytes: u64) = "hq_refresh_ready"
 }
 
-pub fn wake_ui() needs { UiWake } { UiWake.wake() }
+pub fn refresh_ready(mapped_bytes: u64) needs { UiWake } { UiWake.ready(mapped_bytes) }
 
-pub fn tray_set_menu(english: bool, dashboard: bool, hud: bool, usd: bool) needs { TraySys } {
-    TraySys.set_menu(if english { 1u32 } else { 0u32 }, if dashboard { 1u32 } else { 0u32 }, if hud { 1u32 } else { 0u32 }, if usd { 1u32 } else { 0u32 })
+@derive(Copy)
+pub struct TrayMenu {
+    pub english: bool
+    pub dashboard: bool
+    pub hud: bool
+    pub usd: bool
+}
+
+pub fn tray_set_menu(menu: TrayMenu) needs { TraySys } {
+    TraySys.set_menu(
+        if menu.english { 1u32 } else { 0u32 },
+        if menu.dashboard { 1u32 } else { 0u32 },
+        if menu.hud { 1u32 } else { 0u32 },
+        if menu.usd { 1u32 } else { 0u32 },
+    )
 }

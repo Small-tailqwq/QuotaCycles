@@ -44,9 +44,10 @@ pub enum CodexSpeed {
 
 /// Parse a Codex `service_tier` string into `CodexSpeed`.
 pub fn parse_codex_speed(tier: str) -> CodexSpeed {
-    if tier == "default" || tier == "standard" { return .Standard }
-    if tier == "priority" || tier == "fast" { return .Fast }
-    if tier == "ultrafast" { return .Ultrafast }
+    if tier.is_empty() { return .Unknown }
+    if eq_trimmed_ascii_ci(tier, "default") || eq_trimmed_ascii_ci(tier, "standard") { return .Standard }
+    if eq_trimmed_ascii_ci(tier, "priority") || eq_trimmed_ascii_ci(tier, "fast") { return .Fast }
+    if eq_trimmed_ascii_ci(tier, "ultrafast") { return .Ultrafast }
     .Unknown
 }
 
