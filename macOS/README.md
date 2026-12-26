@@ -42,7 +42,9 @@ The start and any locked endpoint persist locally in `codex-pins.json` beside th
 
 [GitHub Actions](https://github.com/Small-tailqwq/HemoQuota/actions/workflows/macos.yml) runs the offline suite on Apple silicon and builds a universal ZIP. Both Apple silicon and Intel runners extract the same archive, verify both slices and the ad-hoc signature, and run the packaged executable against synthetic logs. Download **HemoQuota-macOS-universal.zip** from a successful run within 14 days. GUI checks run separately on a Mac with a graphical session.
 
-Use an Apple silicon Mac with macOS 15+ and Xcode Command Line Tools 16.3+ including Git and Clang. Run from the repository root.
+Pushes and pull requests use macOS 26 on Apple silicon and macOS 15 on Intel. If the default build runner is busy, choose **Run workflow → Apple silicon runner → macos-15** to run on a different image.
+
+For a local build, use an Apple silicon Mac with macOS 15+ and Xcode Command Line Tools 16.3+ including Git and Clang. Run from the repository root.
 
 ```sh
 ./scripts/build-macos.sh
